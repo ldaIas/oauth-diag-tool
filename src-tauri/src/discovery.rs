@@ -10,7 +10,10 @@
 use serde::Serialize;
 use std::time::Duration;
 
+use crate::net::{self, Net, Redirects};
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_REDIRECTS: usize = 10;
 
 const PRM_WELL_KNOWN: &str = "/.well-known/oauth-protected-resource";
 
@@ -259,8 +262,17 @@ struct Fetched {
     body: String,
 }
 
+/// A request without credentials.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    Get,
+    /// An MCP `initialize`, the request MCP clients use to provoke the challenge from Streamable
+    /// HTTP endpoints that reject GET.
+    Initialize,
+}
+
 struct Discovery {
-    client: reqwest::Client,
+    net: Net,
     trace: Vec<DiscoveryStep>,
 }
 
@@ -273,48 +285,70 @@ impl Discovery {
         self.trace.push(DiscoveryStep { url: url.to_string(), status, outcome: outcome.into() });
     }
 
-    /// GET without credentials. A transport failure is recorded in the trace and yields None.
+    /// A transport failure is recorded in the trace and yields None.
     async fn get(&mut self, url: &str) -> Option<Fetched> {
-        log::info!("discovery GET {}", url);
-        let request = self.client.get(url);
-        self.send(url, request).await
+        self.ask(url, Ask::Get).await
     }
 
-    /// POSTs an MCP `initialize` without credentials, the request MCP clients use to provoke
-    /// the challenge from Streamable HTTP endpoints that reject GET.
-    async fn post_initialize(&mut self, url: &str) -> Option<Fetched> {
-        log::info!("discovery POST initialize {}", url);
-        let request = self
-            .client
-            .post(url)
-            .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
-            .json(&mcp_initialize_request());
-        self.send(url, request).await
-    }
-
-    async fn send(&mut self, url: &str, request: reqwest::RequestBuilder) -> Option<Fetched> {
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(e) => {
-                self.record(url, 0, format!("request failed: {}", e));
-                return None;
+    /// Sends the request, and for guarded callers checks and follows each redirect itself.
+    async fn ask(&mut self, url: &str, mut ask: Ask) -> Option<Fetched> {
+        let mut url = url.to_string();
+        for _ in 0..=MAX_REDIRECTS {
+            log::info!("discovery request to {}", url);
+            let response = match self.send(&url, ask).await {
+                Ok(response) => response,
+                Err(e) => {
+                    self.record(&url, 0, format!("request failed: {}", e));
+                    return None;
+                }
+            };
+            let status = response.status().as_u16();
+            if let Some(next) = self.redirect(&url, &response) {
+                self.record(&url, status, format!("redirects to {}", next));
+                if ask == Ask::Initialize && matches!(status, 301..=303) {
+                    ask = Ask::Get;
+                }
+                url = next;
+                continue;
             }
-        };
-        let status = response.status().as_u16();
-        let www_authenticate = response
-            .headers()
-            .get_all(reqwest::header::WWW_AUTHENTICATE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .map(str::to_string)
-            .collect();
-        match response.text().await {
-            Ok(body) => Some(Fetched { status, www_authenticate, body }),
-            Err(e) => {
-                self.record(url, status, format!("failed to read body: {}", e));
-                None
-            }
+            let www_authenticate = response
+                .headers()
+                .get_all(reqwest::header::WWW_AUTHENTICATE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(str::to_string)
+                .collect();
+            return match net::read_text(response).await {
+                Ok(body) => Some(Fetched { status, www_authenticate, body }),
+                Err(e) => {
+                    self.record(&url, status, format!("failed to read body: {}", e));
+                    None
+                }
+            };
         }
+        self.record(&url, 0, "too many redirects");
+        None
+    }
+
+    async fn send(&self, url: &str, ask: Ask) -> Result<reqwest::Response, String> {
+        let client = self.net.client(url, Redirects::Anywhere, REQUEST_TIMEOUT).await?;
+        let request = match ask {
+            Ask::Get => client.get(url),
+            Ask::Initialize => client
+                .post(url)
+                .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+                .json(&mcp_initialize_request()),
+        };
+        request.send().await.map_err(|e| crate::auth_client::request_error_detail(&e))
+    }
+
+    fn redirect(&self, url: &str, response: &reqwest::Response) -> Option<String> {
+        if !self.net.is_guarded() {
+            return None;
+        }
+        let location = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok());
+        let from = reqwest::Url::parse(url).ok()?;
+        net::redirect_target(&from, response.status().as_u16(), location).map(String::from)
     }
 
     /// Fetches a JSON object document. Anything else is recorded in the trace and yields None.
@@ -346,7 +380,7 @@ impl Discovery {
     async fn probe_resource(&mut self, resource_url: &str, kind: ResourceKind) -> (Option<String>, Option<String>) {
         let (method, fetched) = match kind {
             ResourceKind::Resource => ("GET", self.get(resource_url).await),
-            ResourceKind::Mcp => ("POST initialize", self.post_initialize(resource_url).await),
+            ResourceKind::Mcp => ("POST initialize", self.ask(resource_url, Ask::Initialize).await),
         };
         let Some(fetched) = fetched else {
             return (None, None);
@@ -506,12 +540,8 @@ pub enum ResourceKind {
 
 /// Discovers authorization server metadata, starting from `resource_url` when it is
 /// non-empty and from `issuer_url` otherwise.
-pub async fn discover(resource_url: &str, kind: ResourceKind, issuer_url: &str) -> Result<ServerMetadataResponse, DiscoveryFailure> {
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|e| DiscoveryFailure { error: e.to_string(), trace: Vec::new() })?;
-    let mut d = Discovery { client, trace: Vec::new() };
+pub async fn discover(net: &Net, resource_url: &str, kind: ResourceKind, issuer_url: &str) -> Result<ServerMetadataResponse, DiscoveryFailure> {
+    let mut d = Discovery { net: net.clone(), trace: Vec::new() };
     match run(&mut d, resource_url, kind, issuer_url).await {
         Ok(response) => Ok(ServerMetadataResponse { trace: d.trace, ..response }),
         Err(error) => Err(DiscoveryFailure { error, trace: d.trace }),
@@ -767,7 +797,7 @@ mod tests {
                 );
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-            let result = discover(&format!("{base}/mcp"), ResourceKind::Resource, "").await.ok().unwrap();
+            let result = discover(&Net::default(), &format!("{base}/mcp"), ResourceKind::Resource, "").await.ok().unwrap();
 
             assert_eq!(result.issuer_url, base);
             assert_eq!(result.token_endpoint, format!("{base}/token"));
@@ -807,7 +837,7 @@ mod tests {
                 );
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-            let result = discover(&format!("{base}/mcp"), ResourceKind::Resource, "").await.ok().unwrap();
+            let result = discover(&Net::default(), &format!("{base}/mcp"), ResourceKind::Resource, "").await.ok().unwrap();
 
             assert_eq!(result.scopes_supported, "prm_scope");
             assert_eq!(result.challenge_scope, "");
@@ -829,7 +859,7 @@ mod tests {
             );
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-            let result = discover("", ResourceKind::Resource, &base).await.ok().unwrap();
+            let result = discover(&Net::default(), "", ResourceKind::Resource, &base).await.ok().unwrap();
 
             assert_eq!(result.authorization_endpoint, format!("{base}/authorize"));
             assert_eq!(result.scopes_supported, "as_scope");
@@ -849,7 +879,7 @@ mod tests {
             ))
             .await;
 
-            let failure = discover(&format!("{base}/mcp"), ResourceKind::Resource, "").await.err().unwrap();
+            let failure = discover(&Net::default(), &format!("{base}/mcp"), ResourceKind::Resource, "").await.err().unwrap();
 
             assert!(failure.error.contains("RFC 9728"));
             assert!(failure.trace.iter().any(|s| s.url.contains("oauth-protected-resource/mcp") && s.status == 200));
@@ -859,7 +889,7 @@ mod tests {
         async fn missing_metadata_everywhere_lists_every_attempt() {
             let base = serve(Router::new()).await;
 
-            let failure = discover(&format!("{base}/mcp"), ResourceKind::Resource, "").await.err().unwrap();
+            let failure = discover(&Net::default(), &format!("{base}/mcp"), ResourceKind::Resource, "").await.err().unwrap();
 
             assert!(failure.error.contains("No protected resource metadata"));
             // The GET probe plus the path-insertion and root well-known URLs.
@@ -880,7 +910,7 @@ mod tests {
             ))
             .await;
 
-            let failure = discover(&format!("{base}/mcp"), ResourceKind::Resource, "").await.err().unwrap();
+            let failure = discover(&Net::default(), &format!("{base}/mcp"), ResourceKind::Resource, "").await.err().unwrap();
 
             assert_eq!(
                 failure.error,
@@ -925,7 +955,7 @@ mod tests {
                 );
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-            let result = discover(&format!("{base}/mcp"), ResourceKind::Mcp, "").await.ok().unwrap();
+            let result = discover(&Net::default(), &format!("{base}/mcp"), ResourceKind::Mcp, "").await.ok().unwrap();
 
             assert_eq!(result.issuer_url, base);
             assert!(!result.trace.iter().any(|s| s.outcome.starts_with("GET")));

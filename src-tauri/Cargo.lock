@@ -2400,6 +2400,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "form_urlencoded",
+ "futures-core",
  "hyper",
  "hyper-util",
  "jsonwebtoken",

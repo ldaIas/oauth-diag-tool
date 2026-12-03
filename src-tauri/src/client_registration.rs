@@ -8,6 +8,7 @@
 
 use crate::auth_client::{self, AuthResponse};
 use crate::cimd::{self, ClientIdKind};
+use crate::net::{Net, Redirects};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -173,16 +174,14 @@ pub fn registration_request(client_name: &str, redirect_uri: &str, method: Token
     body
 }
 
-/// POSTs the registration request. Any HTTP answer, including RFC 7591 error bodies, is a response.
-pub async fn register_client(registration_endpoint: &str, body: &Value) -> Result<AuthResponse, String> {
+/// POSTs the registration request. Any HTTP answer, including RFC 7591 error bodies and
+/// redirects, is a response.
+pub async fn register_client(net: &Net, registration_endpoint: &str, body: &Value) -> Result<AuthResponse, String> {
     let endpoint = reqwest::Url::parse(registration_endpoint.trim())
         .ok()
         .filter(|url| url.scheme() == "http" || url.scheme() == "https")
         .ok_or_else(|| format!("\"{}\" is not an http(s) registration endpoint URL", registration_endpoint.trim()))?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = net.client(endpoint.as_str(), Redirects::None, net.timeout).await?;
     let response = client
         .post(endpoint)
         .json(body)
@@ -192,7 +191,7 @@ pub async fn register_client(registration_endpoint: &str, body: &Value) -> Resul
     auth_client::build_auth_response(response).await
 }
 
-#[derive(Debug, Serialize, specta::Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckResult {
     pub passed: bool,
@@ -237,7 +236,7 @@ fn check_document(client_id: &str, doc: &Value, callback_url: &str) -> Vec<Check
 
 /// Fetches (or, for a locally served document, generates) the client's metadata document
 /// and runs the server's validation rules plus a check for this app's callback URL.
-pub async fn verify_client_document(subject: &DocumentSubject<'_>) -> Vec<CheckResult> {
+pub async fn verify_client_document(net: &Net, subject: &DocumentSubject<'_>) -> Vec<CheckResult> {
     let callback_url = auth_client::callback_url();
     let url = match cimd::classify_client_id(subject.client_id, true) {
         ClientIdKind::MetadataDocument(url) => url,
@@ -255,7 +254,12 @@ pub async fn verify_client_document(subject: &DocumentSubject<'_>) -> Vec<CheckR
         checks.push(pass("Checked the document generated from this configuration; this app serves it on the callback port during authorization"));
         client_metadata_document(subject.client_id, subject.client_name, &callback_url, subject.scopes)
     } else {
-        match cimd::fetch_document(&cimd::http_client(), &url).await {
+        let client = net.client(url.as_str(), Redirects::None, cimd::FETCH_TIMEOUT).await;
+        let fetched = match client {
+            Ok(client) => cimd::fetch_document(&client, &url).await,
+            Err(reason) => Err(reason),
+        };
+        match fetched {
             Ok(fetched) => {
                 checks.push(pass(format!("Fetched {} and it is a JSON object", url)));
                 fetched.doc
@@ -408,7 +412,7 @@ mod tests {
 
     #[tokio::test]
     async fn register_client_rejects_non_http_endpoints() {
-        let err = register_client("ftp://x.test/register", &json!({})).await.unwrap_err();
+        let err = register_client(&Net::default(), "ftp://x.test/register", &json!({})).await.unwrap_err();
         assert!(err.contains("not an http(s)"), "{err}");
     }
 
@@ -426,7 +430,7 @@ mod tests {
         );
         let base = serve(router).await;
         let body = registration_request("c", "r", TokenAuthMethod::None, "");
-        let response = register_client(&format!("{base}/register"), &body).await.unwrap();
+        let response = register_client(&Net::default(), &format!("{base}/register"), &body).await.unwrap();
         assert_eq!(response.status_code, 400);
         assert!(response.body.contains("invalid_redirect_uri"));
     }
@@ -455,7 +459,7 @@ mod tests {
     #[tokio::test]
     async fn verify_passes_for_a_valid_hosted_document() {
         let url = serve_doc(|_, _| {}).await;
-        let checks = verify_client_document(&subject(&url)).await;
+        let checks = verify_client_document(&Net::default(), &subject(&url)).await;
         assert_eq!(checks.len(), 4, "{checks:?}");
         assert!(checks.iter().all(|c| c.passed), "{checks:?}");
     }
@@ -463,7 +467,7 @@ mod tests {
     #[tokio::test]
     async fn verify_fails_when_the_callback_url_is_not_registered() {
         let url = serve_doc(|doc, _| doc["redirect_uris"] = json!(["http://localhost:1/other"])).await;
-        let checks = verify_client_document(&subject(&url)).await;
+        let checks = verify_client_document(&Net::default(), &subject(&url)).await;
         let last = checks.last().unwrap();
         assert!(!last.passed);
         assert!(last.message.contains("not listed"), "{}", last.message);
@@ -473,7 +477,7 @@ mod tests {
     #[tokio::test]
     async fn verify_reports_the_servers_rejection_reasons() {
         let url = serve_doc(|doc, _| doc["token_endpoint_auth_method"] = json!("client_secret_basic")).await;
-        let checks = verify_client_document(&subject(&url)).await;
+        let checks = verify_client_document(&Net::default(), &subject(&url)).await;
         let last = checks.last().unwrap();
         assert!(!last.passed);
         assert!(last.message.contains("shared secret"), "{}", last.message);
@@ -482,14 +486,14 @@ mod tests {
     #[tokio::test]
     async fn verify_reports_a_client_id_mismatch() {
         let url = serve_doc(|doc, _| doc["client_id"] = json!("https://other.example/doc.json")).await;
-        let checks = verify_client_document(&subject(&url)).await;
+        let checks = verify_client_document(&Net::default(), &subject(&url)).await;
         assert!(!checks.last().unwrap().passed);
         assert!(checks.last().unwrap().message.contains("client_id in document"));
     }
 
     #[tokio::test]
     async fn verify_reports_an_unreachable_document_and_stops() {
-        let checks = verify_client_document(&subject("http://127.0.0.1:1/doc.json")).await;
+        let checks = verify_client_document(&Net::default(), &subject("http://127.0.0.1:1/doc.json")).await;
         assert_eq!(checks.len(), 2);
         assert!(!checks[1].passed);
     }
@@ -497,7 +501,7 @@ mod tests {
     #[tokio::test]
     async fn verify_rejects_client_ids_that_cannot_be_document_urls() {
         for client_id in ["not a url", "https://example.com", "http://example.com/doc.json", ""] {
-            let checks = verify_client_document(&subject(client_id)).await;
+            let checks = verify_client_document(&Net::default(), &subject(client_id)).await;
             assert_eq!(checks.len(), 1, "{client_id}");
             assert!(!checks[0].passed, "{client_id}");
         }
@@ -507,7 +511,7 @@ mod tests {
     async fn verify_checks_the_generated_document_for_the_local_url_without_http() {
         let url = local_document_url(9);
         let local = DocumentSubject { config_id: 9, client_id: &url, client_name: "Local", scopes: "a b", serve_locally: true };
-        let checks = verify_client_document(&local).await;
+        let checks = verify_client_document(&Net::default(), &local).await;
         assert!(checks.iter().all(|c| c.passed), "{checks:?}");
         assert!(checks[1].message.contains("generated"));
     }
