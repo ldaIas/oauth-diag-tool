@@ -943,12 +943,16 @@ mod tests {
 
     #[tokio::test]
     async fn connection_refused_tells_open_and_closed_ports_apart() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://127.0.0.1:{}/token", listener.local_addr().unwrap().port());
-        let target = loopback_target(&url).unwrap();
-        assert!(!connection_refused(&target).await);
-        drop(listener);
-        assert!(connection_refused(&target).await);
+        let mut refused = false;
+        // Another test can take a port as soon as it is closed, so one refusal is enough.
+        for _ in 0..10 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = loopback_target(&format!("http://{}/token", listener.local_addr().unwrap())).unwrap();
+            assert!(!connection_refused(&target).await);
+            drop(listener);
+            refused |= connection_refused(&target).await;
+        }
+        assert!(refused);
     }
 
     #[tokio::test]
