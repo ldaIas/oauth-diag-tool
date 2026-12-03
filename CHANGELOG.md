@@ -4,6 +4,7 @@
 - Name the problem when a 401 challenge's `resource_metadata` is not an absolute http(s) URL, instead of showing "builder error" [PR](https://github.com/ldaIas/oauth-diag-tool/pull/39)
 - Add a settings menu in the header with a light mode switch [PR](https://github.com/ldaIas/oauth-diag-tool/pull/41)
 - Shared client operations, redacted in-memory results and access tokens in the backend, as groundwork for an in-app MCP server [PR](https://github.com/ldaIas/oauth-diag-tool/pull/42)
+- Add a read-only MCP server, turned on in the settings menu, so AI tools can look at servers, configs and recent results with secrets hidden [PR](https://github.com/ldaIas/oauth-diag-tool/pull/43)
 
 ## [0.1.2] - 2026-11-18
 - Add a per-server Public URL that replaces the loopback issuer in metadata, challenges and tokens, so a server can be used through a tunnel [PR](https://github.com/ldaIas/oauth-diag-tool/pull/31)
