@@ -995,3 +995,16 @@ fn a_switch_between_the_check_and_the_start_leaves_nothing_running() {
         assert_eq!(site.hits(), 1);
     }
 }
+
+#[test]
+fn a_config_is_not_changed_while_its_login_runs() {
+    let app = app(idle_browser());
+    let site = Site::token();
+    let id = app.site_config(&site, "authorization_code");
+    let run = app.run_approved("start_login", id);
+    app.until(&run, "waiting_for_user");
+    assert!(app.error("update_client_config", json!({ "configId": id, "name": "x" })).contains("is running"));
+    assert!(app.error("refresh_token", json!({ "configId": id })).contains("is running"));
+    app.ok("cancel_login", json!({ "runId": run["runId"] }));
+    assert_eq!(app.ok("update_client_config", json!({ "configId": id, "name": "x" }))["status"], "done");
+}
