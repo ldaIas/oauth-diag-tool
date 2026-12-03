@@ -1,6 +1,6 @@
 [default]
 description = "Default app permissions - allows all custom commands"
-permissions = ["allow-create-server-config", "allow-get-server-configs", "allow-delete-server-config", "allow-add-client-to-server", "allow-delete-client", "allow-get-client-configs", "allow-create-client-config", "allow-update-client-config", "allow-delete-client-config", "allow-update-server-settings", "allow-add-user-to-server", "allow-update-user", "allow-delete-user", "allow-start-server", "allow-stop-server", "allow-restart-server", "allow-get-callback-url", "allow-authorize-client", "allow-refresh-token", "allow-cancel-authorization", "allow-fetch-server-metadata", "allow-call-resource", "allow-probe-mcp", "allow-register-client", "allow-verify-client-document"]
+permissions = ["allow-create-server-config", "allow-get-server-configs", "allow-delete-server-config", "allow-add-client-to-server", "allow-delete-client", "allow-get-client-configs", "allow-create-client-config", "allow-update-client-config", "allow-delete-client-config", "allow-update-server-settings", "allow-add-user-to-server", "allow-update-user", "allow-delete-user", "allow-start-server", "allow-stop-server", "allow-restart-server", "allow-get-callback-url", "allow-authorize-client", "allow-refresh-token", "allow-cancel-authorization", "allow-fetch-server-metadata", "allow-call-resource", "allow-probe-mcp", "allow-register-client", "allow-verify-client-document", "allow-get-control-mcp-status", "allow-set-control-mcp-enabled", "allow-set-control-mcp-port", "allow-replace-control-mcp-key"]
 
 [[permission]]
 identifier = "allow-create-server-config"
@@ -126,3 +126,23 @@ commands.allow = ["verify_client_document"]
 identifier = "allow-restart-server"
 description = "Allow restarting OAuth servers"
 commands.allow = ["restart_server"]
+
+[[permission]]
+identifier = "allow-get-control-mcp-status"
+description = "Allow reading the control MCP server's settings and state"
+commands.allow = ["get_control_mcp_status"]
+
+[[permission]]
+identifier = "allow-set-control-mcp-enabled"
+description = "Allow turning the control MCP server on and off"
+commands.allow = ["set_control_mcp_enabled"]
+
+[[permission]]
+identifier = "allow-set-control-mcp-port"
+description = "Allow changing the control MCP server's port"
+commands.allow = ["set_control_mcp_port"]
+
+[[permission]]
+identifier = "allow-replace-control-mcp-key"
+description = "Allow replacing the control MCP server's access key"
+commands.allow = ["replace_control_mcp_key"]

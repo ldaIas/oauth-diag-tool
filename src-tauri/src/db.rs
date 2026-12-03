@@ -73,6 +73,13 @@ const SCHEMA: &str = "
         token_for_mcp INTEGER NOT NULL DEFAULT 0
     );
 
+    CREATE TABLE IF NOT EXISTS control_mcp_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL,
+        port INTEGER NOT NULL,
+        key_hash TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS schema_version (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         version INTEGER NOT NULL
@@ -115,6 +122,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (17, "ALTER TABLE oauth_client_configs ADD COLUMN mcp_url TEXT NOT NULL DEFAULT '';
           ALTER TABLE oauth_client_configs ADD COLUMN token_for_mcp INTEGER NOT NULL DEFAULT 0;"),
     (18, "ALTER TABLE server_configs ADD COLUMN public_url TEXT NOT NULL DEFAULT '';"),
+    (19, "CREATE TABLE IF NOT EXISTS control_mcp_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL,
+        port INTEGER NOT NULL,
+        key_hash TEXT NOT NULL
+    );"),
 ];
 
 const LATEST_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -271,6 +284,7 @@ mod tests {
             "auth_server_clients",
             "oauth_client_configs",
             "server_users",
+            "control_mcp_settings",
             "schema_version",
         ] {
             assert!(table_exists(&conn, table).unwrap(), "missing table {table}");
@@ -280,7 +294,7 @@ mod tests {
     #[test]
     fn latest_version_reflects_last_migration() {
         // Pins the intentional version-2 gap: last entry decides, not array length.
-        assert_eq!(LATEST_VERSION, 18);
+        assert_eq!(LATEST_VERSION, 19);
     }
 
     #[test]
@@ -571,6 +585,36 @@ mod tests {
             .query_row("SELECT public_url FROM server_configs WHERE config_name = 'old'", [], |row| row.get(0))
             .unwrap();
         assert_eq!(public_url, "");
+    }
+
+    #[test]
+    fn upgrade_from_version_eighteen_adds_the_control_mcp_settings() {
+        let conn = open_test_connection();
+        conn.execute_batch(
+            "DROP TABLE control_mcp_settings;
+             UPDATE schema_version SET version = 18 WHERE id = 1;
+             INSERT INTO server_configs (config_name, auth_server_url, token_url)
+             VALUES ('old', 'http://localhost:9500', 'http://localhost:9500/token');
+             INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret)
+             VALUES ('kept', '', '', '', 'c', 's');",
+        )
+        .unwrap();
+
+        init_connection(&conn).unwrap();
+
+        assert_eq!(schema_version(&conn), LATEST_VERSION);
+        let counts: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM server_configs), (SELECT COUNT(*) FROM oauth_client_configs),
+                        (SELECT COUNT(*) FROM control_mcp_settings)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 1, 0));
+        conn.execute("INSERT INTO control_mcp_settings (id, enabled, port, key_hash) VALUES (1, 0, 1, '')", []).unwrap();
+        let second = conn.execute("INSERT INTO control_mcp_settings (id, enabled, port, key_hash) VALUES (2, 0, 1, '')", []);
+        assert!(second.is_err(), "there is a single row of settings");
     }
 
     #[test]

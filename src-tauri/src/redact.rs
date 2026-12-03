@@ -27,6 +27,9 @@ const MIN_LITERAL: usize = 8;
 /// only when they mix letters and digits.
 const MIN_SHORT_LITERAL: usize = 5;
 
+/// The shortest part of a known secret that counts as one at the end of cut-off text.
+const MIN_CUT_PART: usize = 4;
+
 /// Protocol vocabulary that people also use as test secrets. Hiding these everywhere would
 /// wreck the output; under a secret name they are hidden like any other value.
 const PROTOCOL_WORDS: &[&str] = &[
@@ -39,7 +42,7 @@ const PROTOCOL_WORDS: &[&str] = &[
 const SECRET_NAMES: &[&str] = &[
     "authcode", "authorization", "authorizationcode", "authreqid", "code", "codeverifier", "cookie", "cookie2",
     "credentials", "devicecode", "idtokenhint", "jwt", "mcpsessionid", "otp", "proxyauthorization", "pwd", "samlresponse",
-    "sessionid", "setcookie", "setcookie2", "totp", "usercode", "verificationuricomplete",
+    "sessionid", "setcookie", "setcookie2", "totp", "usercode", "userdata", "verificationuricomplete",
 ];
 
 const SECRET_SUFFIXES: &[&str] = &[
@@ -393,6 +396,23 @@ impl Redactor {
     /// Any text, including URLs, form bodies and HTML.
     pub fn text(&self, text: &str) -> String {
         self.text_at(text, 0)
+    }
+
+    /// For text that was cut off before this redactor saw it: removes an ending that may be the
+    /// first part of a known secret.
+    pub fn hide_cut_end(&self, text: &str) -> String {
+        let cut = self
+            .literals
+            .iter()
+            .filter_map(|literal| {
+                let parts = (MIN_CUT_PART..literal.len()).rev().filter(|end| literal.is_char_boundary(*end));
+                parts.map(|end| &literal[..end]).find(|part| text.ends_with(part)).map(str::len)
+            })
+            .max();
+        match cut {
+            Some(len) => format!("{}{}", &text[..text.len() - len], PLACEHOLDER),
+            None => text.to_string(),
+        }
     }
 
     fn json_at(&self, value: &Value, parent: &str, depth: usize) -> Value {
@@ -964,5 +984,14 @@ mod tests {
         found.sort();
         assert_eq!(found, ["a1", "b2"]);
         assert!(secrets_in_json("not json").is_empty());
+    }
+
+    #[test]
+    fn a_cut_off_known_secret_is_removed_from_the_end() {
+        let r = Redactor::new(["plantedliteral01"]);
+        for len in MIN_CUT_PART..16 {
+            assert_eq!(r.hide_cut_end(&format!("x {}", &"plantedliteral01"[..len])), format!("x {PLACEHOLDER}"));
+        }
+        assert_eq!(r.hide_cut_end("x planted elsewhere"), "x planted elsewhere");
     }
 }

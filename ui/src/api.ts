@@ -1,7 +1,7 @@
 // Copyright 2026 Sam Sovereign
 // SPDX-License-Identifier: Apache-2.0
 
-import { commands, type ServerConfig, type TokenAuthMethod } from "./bindings";
+import { commands, type ControlMcpChange_Serialize, type ControlMcpStatus, type ServerConfig, type TokenAuthMethod } from "./bindings";
 import {
   toAuthOutcome,
   toMetadataOutcome,
@@ -61,6 +61,11 @@ export interface Api {
   registerClient(registrationEndpoint: string, clientName: string, scopes: string, method: TokenAuthMethod): Promise<AuthOutcome>;
   /** Fetches or generates the config's client metadata document and checks it. */
   verifyClientDocument(id: number): Promise<VerifyOutcome>;
+  /** The control MCP server's calls return their errors, which the settings menu shows. */
+  getControlMcpStatus(): Promise<CommandResult<ControlMcpStatus>>;
+  setControlMcpEnabled(enabled: boolean): Promise<CommandResult<ControlMcpChange_Serialize>>;
+  setControlMcpPort(port: number): Promise<CommandResult<ControlMcpStatus>>;
+  replaceControlMcpKey(): Promise<CommandResult<ControlMcpChange_Serialize>>;
 }
 
 /** `typedError` rethrows JS `Error`s (IPC or serialization failures), so fold those into the error arm too. */
@@ -187,5 +192,9 @@ export function createApi(callbacks: ApiCallbacks): Api {
     async verifyClientDocument(id) {
       return toVerifyOutcome(await unreported("verify_client_document", () => commands.verifyClientDocument(id)));
     },
+    getControlMcpStatus: () => unreported("get_control_mcp_status", () => commands.getControlMcpStatus()),
+    setControlMcpEnabled: (enabled) => unreported("set_control_mcp_enabled", () => commands.setControlMcpEnabled(enabled)),
+    setControlMcpPort: (port) => unreported("set_control_mcp_port", () => commands.setControlMcpPort(port)),
+    replaceControlMcpKey: () => unreported("replace_control_mcp_key", () => commands.replaceControlMcpKey()),
   };
 }

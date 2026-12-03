@@ -2,15 +2,42 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useEffect, useId, useRef, useState } from "react";
+import { useControlMcp } from "../hooks/useControlMcp";
 import { useTheme } from "../hooks/useTheme";
+import { ControlMcpSettings } from "./ControlMcpSettings";
 
 /** The hamburger button in the header and the app settings panel it opens. */
 export function SettingsMenu() {
   const { theme, toggleTheme } = useTheme();
+  const controlMcp = useControlMcp();
   const [open, setOpen] = useState(false);
+  const [keyWarning, setKeyWarning] = useState(false);
   const container = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const panelId = useId();
+
+  function openMenu() {
+    setOpen(true);
+    controlMcp.open();
+  }
+
+  /** Stays open while a new key has not been copied, because closing forgets it. */
+  function close(): boolean {
+    if (controlMcp.newKey !== null && !controlMcp.newKey.copied) {
+      setKeyWarning(true);
+      return false;
+    }
+    controlMcp.forgetKey();
+    setKeyWarning(false);
+    setOpen(false);
+    return true;
+  }
+
+  // The listeners outlive renders, so they call the newest `close`.
+  const latestClose = useRef(close);
+  useEffect(() => {
+    latestClose.current = close;
+  });
 
   useEffect(() => {
     if (!open) {
@@ -18,12 +45,11 @@ export function SettingsMenu() {
     }
     function closeOnOutsidePress(e: PointerEvent) {
       if (e.target instanceof Node && !container.current?.contains(e.target)) {
-        setOpen(false);
+        latestClose.current();
       }
     }
     function closeOnEscape(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        setOpen(false);
+      if (e.key === "Escape" && latestClose.current()) {
         button.current?.focus();
       }
     }
@@ -45,7 +71,7 @@ export function SettingsMenu() {
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         title="Settings"
-        onClick={() => setOpen(!open)}
+        onClick={() => (open ? close() : openMenu())}
       >
         <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
           <path d="M2 4h12M2 8h12M2 12h12" />
@@ -63,6 +89,10 @@ export function SettingsMenu() {
             Light mode
             <span className="switch-track" aria-hidden="true" />
           </button>
+          <ControlMcpSettings
+            ui={controlMcp}
+            keyWarning={keyWarning && controlMcp.newKey !== null && !controlMcp.newKey.copied}
+          />
         </div>
       )}
     </div>

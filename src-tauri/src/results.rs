@@ -231,6 +231,12 @@ impl ResultStore {
         list.truncate(MAX_RESULTS);
     }
 
+    pub fn get(&self, id: u64) -> Option<StoredResult> {
+        let entries = self.0.lock().ok()?;
+        let mut all = entries.by_config.values().flatten().chain(&entries.without_config);
+        all.find(|result| result.id == id).cloned()
+    }
+
     pub fn remove_config(&self, config_id: i64) {
         if let Ok(mut entries) = self.0.lock() {
             entries.by_config.remove(&config_id);
@@ -238,14 +244,12 @@ impl ResultStore {
     }
 
     /// Newest first.
-    #[allow(dead_code)] // Only tests read the store.
     pub fn for_config(&self, config_id: i64) -> Vec<StoredResult> {
         let entries = self.0.lock().ok();
         entries.and_then(|e| e.by_config.get(&config_id).map(|list| list.iter().cloned().collect())).unwrap_or_default()
     }
 
     /// Discovery and registration results, newest first.
-    #[allow(dead_code)] // Only tests read the store.
     pub fn without_config(&self) -> Vec<StoredResult> {
         self.0.lock().map(|entries| entries.without_config.iter().cloned().collect()).unwrap_or_default()
     }
@@ -285,7 +289,12 @@ mod tests {
         assert_eq!(store.for_config(2).len(), 1);
         assert!(chrono::DateTime::parse_from_rfc3339(&store.for_config(2)[0].timestamp).is_ok());
 
+        let newest = store.for_config(1)[0].id;
+        assert_eq!(store.get(newest).unwrap().config_id, Some(1));
+        assert_eq!(store.get(store.without_config()[3].id).unwrap().config_id, None);
+        assert!(store.get(1).is_none(), "results that were pushed out are gone");
         store.remove_config(1);
+        assert!(store.get(newest).is_none());
         assert!(store.for_config(1).is_empty());
         assert_eq!(store.for_config(2).len(), 1);
         assert_eq!(store.without_config().len(), MAX_RESULTS);

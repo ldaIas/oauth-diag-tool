@@ -67,6 +67,34 @@ Client Configurations let you store and test OAuth client details against any OA
 - For configs with a stored refresh token, "Refresh" exchanges it for new tokens; rotated refresh tokens are persisted automatically.
 - Auth results appear in an expandable section on the configuration card.
 
+### Connecting AI Tools
+
+The app has a built-in MCP server that lets AI tools on your computer, such as Claude Code, look at your setup and help explain problems, for example why a login failed. It is off by default and read-only.
+
+**Turning it on:**
+1. Open the settings menu (top right) and turn on **MCP server for AI tools**.
+2. Choose **Copy setup command** and run it in a terminal. It looks like this:
+
+   ```bash
+   claude mcp add --transport http oauth-diag-tool http://127.0.0.1:5767/mcp --header "Authorization: Bearer <access key>"
+   ```
+
+The access key is shown only once; the app stores just a hash of it. If you lose it, use **Replace key**, which also stops the old key from working, then run `claude mcp remove oauth-diag-tool` and the new command. The key stays in your shell history and in the AI tool's settings, so treat both as private.
+
+Other MCP clients can connect to the same URL with the same `Authorization` header. The port can be changed in the settings menu. If another program is using it, the menu says so.
+
+**What AI tools can see:**
+- Servers: names, URLs, settings, whether they are running, the number of users, and their clients without secrets.
+- Client configurations: names, URLs, client IDs, scopes, and which parameters are sent. Extra parameter values are shown only for common harmless names such as `prompt`.
+- The newest results of logins, refreshes, resource calls, MCP probes, document checks, discovery, and registration, kept in memory until the app closes. This includes what outside servers sent back.
+
+**What they cannot see or do:**
+- Client secrets, tokens, authorization codes, passwords, user data, the app's server users, and signing keys. Credentials and unknown query values in URLs are hidden too.
+- They cannot change anything, start servers, run logins, or send requests.
+
+Hiding works on known secrets, names, and typical shapes. Something secret that looks like ordinary text, such as a short password repeated in an error message or a token inside a URL path, can still be visible. Text from outside servers could also try to mislead an AI tool, so it is labelled as untrusted.
+
+The server listens on 127.0.0.1 only, requires the key for every request, and refuses requests from web pages.
 
 ## Development Setup
 

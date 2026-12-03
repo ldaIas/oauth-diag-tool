@@ -30,6 +30,10 @@ impl AccessTokens {
         self.0.lock().ok()?.get(&config_id).cloned()
     }
 
+    pub fn all(&self) -> Vec<String> {
+        self.0.lock().map(|tokens| tokens.values().cloned().collect()).unwrap_or_default()
+    }
+
     pub fn remove(&self, config_id: i64) {
         if let Ok(mut tokens) = self.0.lock() {
             tokens.remove(&config_id);

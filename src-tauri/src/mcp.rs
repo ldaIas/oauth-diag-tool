@@ -1,9 +1,10 @@
 // Copyright 2026 Sam Sovereign
 // SPDX-License-Identifier: Apache-2.0
 
-//! Minimal stateless MCP (Streamable HTTP, JSON responses only) protocol logic for the local
-//! server's `/mcp` endpoint. Everything here is pure: the HTTP layer authenticates the request
-//! and passes the result in as an [`McpContext`].
+//! Minimal stateless MCP (Streamable HTTP, JSON responses only) protocol logic, shared by the
+//! local servers' `/mcp` endpoint and the app's control server through [`McpServer`]. Also the
+//! tools of `/mcp`. Everything here is pure: the HTTP layer authenticates the request and, for
+//! `/mcp`, passes the result in as an [`McpContext`].
 
 use serde_json::{json, Value};
 
@@ -15,7 +16,17 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-/// What the authenticated request lets the tools see.
+/// What sets one MCP server apart from another.
+pub trait McpServer {
+    fn name(&self) -> &'static str;
+    fn instructions(&self) -> &'static str;
+    /// The `tools/list` array.
+    fn tools(&self) -> Value;
+    /// A `tools/call` result, or None when there is no such tool.
+    fn call(&self, name: &str, arguments: Option<&Value>) -> Option<Value>;
+}
+
+/// What the authenticated request lets the tools of `/mcp` see.
 pub struct McpContext {
     /// The JSON `/resource` returns for the same token
     pub whoami: Value,
@@ -53,7 +64,7 @@ pub fn parse_error() -> Value {
     error_reply(Value::Null, PARSE_ERROR, "Parse error")
 }
 
-pub fn handle_message(message: &Value, context: &McpContext) -> Outcome {
+pub fn handle_message(message: &Value, server: &dyn McpServer) -> Outcome {
     if message.is_array() {
         return Outcome::Reply(error_reply(Value::Null, INVALID_REQUEST, "Batch requests are not supported"));
     }
@@ -83,10 +94,10 @@ pub fn handle_message(message: &Value, context: &McpContext) -> Outcome {
 
     let params = object.get("params");
     let outcome = match method {
-        "initialize" => initialize(params),
+        "initialize" => initialize(params, server),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => call_tool(params, context),
+        "tools/list" => Ok(json!({ "tools": server.tools() })),
+        "tools/call" => call_tool(params, server),
         _ => Err((METHOD_NOT_FOUND, format!("Method not found: {}", method))),
     };
     Outcome::Reply(match outcome {
@@ -95,7 +106,7 @@ pub fn handle_message(message: &Value, context: &McpContext) -> Outcome {
     })
 }
 
-fn initialize(params: Option<&Value>) -> Result<Value, (i64, String)> {
+fn initialize(params: Option<&Value>, server: &dyn McpServer) -> Result<Value, (i64, String)> {
     let requested = params
         .and_then(|p| p.get("protocolVersion"))
         .and_then(Value::as_str)
@@ -104,8 +115,8 @@ fn initialize(params: Option<&Value>) -> Result<Value, (i64, String)> {
     Ok(json!({
         "protocolVersion": version,
         "capabilities": { "tools": {} },
-        "serverInfo": { "name": "oauth-diag-tool", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Diagnostic MCP server. Call whoami to see the identity behind your token, or echo to check a round trip.",
+        "serverInfo": { "name": server.name(), "version": env!("CARGO_PKG_VERSION") },
+        "instructions": server.instructions(),
     }))
 }
 
@@ -129,27 +140,45 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn text_result(text: String, is_error: bool) -> Value {
+pub fn text_result(text: String, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
 }
 
-fn call_tool(params: Option<&Value>, context: &McpContext) -> Result<Value, (i64, String)> {
+fn call_tool(params: Option<&Value>, server: &dyn McpServer) -> Result<Value, (i64, String)> {
     let name = params
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
         .ok_or((INVALID_PARAMS, "name is required".to_string()))?;
     let arguments = params.and_then(|p| p.get("arguments"));
-    match name {
-        "whoami" => {
-            let text = serde_json::to_string_pretty(&context.whoami).unwrap_or_default();
-            Ok(text_result(text, false))
+    server.call(name, arguments).ok_or_else(|| (INVALID_PARAMS, format!("Unknown tool: {}", name)))
+}
+
+impl McpServer for McpContext {
+    fn name(&self) -> &'static str {
+        "oauth-diag-tool"
+    }
+
+    fn instructions(&self) -> &'static str {
+        "Diagnostic MCP server. Call whoami to see the identity behind your token, or echo to check a round trip."
+    }
+
+    fn tools(&self) -> Value {
+        tool_definitions()
+    }
+
+    fn call(&self, name: &str, arguments: Option<&Value>) -> Option<Value> {
+        match name {
+            "whoami" => {
+                let text = serde_json::to_string_pretty(&self.whoami).unwrap_or_default();
+                Some(text_result(text, false))
+            }
+            "echo" => Some(match arguments.and_then(|a| a.get("message")).and_then(Value::as_str) {
+                Some(message) => text_result(message.to_string(), false),
+                // Bad tool arguments are execution errors the model can see and correct.
+                None => text_result("message must be a string".to_string(), true),
+            }),
+            _ => None,
         }
-        "echo" => Ok(match arguments.and_then(|a| a.get("message")).and_then(Value::as_str) {
-            Some(message) => text_result(message.to_string(), false),
-            // Bad tool arguments are execution errors the model can see and correct.
-            None => text_result("message must be a string".to_string(), true),
-        }),
-        _ => Err((INVALID_PARAMS, format!("Unknown tool: {}", name))),
     }
 }
 

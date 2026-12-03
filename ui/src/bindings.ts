@@ -30,6 +30,10 @@ export const commands = {
 	probeMcp: (id: number, accessToken: string) => typedError<ProbeReport, string>(__TAURI_INVOKE("probe_mcp", { id, accessToken })),
 	registerClient: (registrationEndpoint: string, clientName: string, scopes: string, tokenAuthMethod: TokenAuthMethod) => typedError<AuthResponse, string>(__TAURI_INVOKE("register_client", { registrationEndpoint, clientName, scopes, tokenAuthMethod })),
 	verifyClientDocument: (id: number) => typedError<CheckResult[], string>(__TAURI_INVOKE("verify_client_document", { id })),
+	getControlMcpStatus: () => typedError<ControlMcpStatus, string>(__TAURI_INVOKE("get_control_mcp_status")),
+	setControlMcpEnabled: (enabled: boolean) => typedError<ControlMcpChange_Serialize, string>(__TAURI_INVOKE("set_control_mcp_enabled", { enabled })),
+	setControlMcpPort: (port: number) => typedError<ControlMcpStatus, string>(__TAURI_INVOKE("set_control_mcp_port", { port })),
+	replaceControlMcpKey: () => typedError<ControlMcpChange_Serialize, string>(__TAURI_INVOKE("replace_control_mcp_key")),
 };
 
 /** Events */
@@ -130,6 +134,41 @@ export type ClientMetadataFetched_Serialize = {
 	message: string,
 	clientName: string | null,
 	timestamp: string,
+};
+
+/**
+ *  A key is present only in the answer to the request that made it. No `Debug`, so it cannot
+ *  be printed by accident.
+ */
+export type ControlMcpChange = ControlMcpChange_Serialize | ControlMcpChange_Deserialize;
+
+/**
+ *  A key is present only in the answer to the request that made it. No `Debug`, so it cannot
+ *  be printed by accident.
+ */
+export type ControlMcpChange_Deserialize = {
+	status: ControlMcpStatus,
+	newKey?: string | null,
+};
+
+/**
+ *  A key is present only in the answer to the request that made it. No `Debug`, so it cannot
+ *  be printed by accident.
+ */
+export type ControlMcpChange_Serialize = {
+	status: ControlMcpStatus,
+	newKey: string | null,
+};
+
+export type ControlMcpRun = { state: "stopped" } | { state: "running" } | 
+/**  Turned on, but not listening. */
+{ state: "failed"; error: string };
+
+export type ControlMcpStatus = {
+	enabled: boolean,
+	port: number,
+	hasKey: boolean,
+	run: ControlMcpRun,
 };
 
 export type DiscoveryFailure = {

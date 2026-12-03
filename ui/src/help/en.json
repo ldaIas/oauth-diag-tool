@@ -69,6 +69,11 @@
     "registerClient": "Sends a registration request to the discovered registration endpoint with this configuration's name, this app's callback URL, the authorization code and refresh token grants, the chosen auth method, and the scopes. On success the client ID, and the secret if one was issued, are filled in here; save to keep them. Pull metadata first to discover the endpoint.",
     "registrationResponse": "The status, headers, and body the registration endpoint returned. Errors carry an RFC 7591 error code and description."
   },
+  "controlMcp": {
+    "enabled": "Lets AI tools on this computer, such as Claude Code, read your servers, client configurations and recent results. They cannot change anything, and secrets are hidden. The server listens on 127.0.0.1 only and needs an access key. It is separate from the /mcp endpoint of your OAuth servers.",
+    "port": "The local port AI tools connect to. After changing it, set up your AI tools again.",
+    "setupCommand": "Run it in a terminal to connect Claude Code. The command contains the access key, which then stays in your shell history and in Claude Code's settings. If the server is already set up there, run \"claude mcp remove oauth-diag-tool\" first."
+  },
   "paramSection": {
     "authorize": "Parameters sent to the authorization endpoint. Uncheck one to leave it out and see how the server reacts.",
     "token": "Parameters sent when exchanging the authorization code. Uncheck one to leave it out and see how the server reacts.",
