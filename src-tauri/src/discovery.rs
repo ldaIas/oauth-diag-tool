@@ -147,6 +147,19 @@ fn parse_http_url(raw: &str, what: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
+/// RFC 9728 section 5.1: a challenge's `resource_metadata` is a URL. Discovery only follows an
+/// absolute http(s) one; a value with no scheme (`host/path`) or a relative path is rejected
+/// with a message naming the problem instead of the HTTP client's own error.
+fn challenge_metadata_url(raw: &str) -> Result<reqwest::Url, String> {
+    match reqwest::Url::parse(raw) {
+        Ok(url) if (url.scheme() == "http" || url.scheme() == "https") && url.has_host() => Ok(url),
+        _ => Err(format!(
+            "The 401 challenge's resource_metadata \"{}\" is not an absolute http(s) URL (RFC 9728 section 5.1)",
+            raw
+        )),
+    }
+}
+
 /// RFC 8414 section 3: the well-known segment goes between the host and any issuer path.
 pub fn metadata_url(issuer_url: &str) -> Result<String, String> {
     let mut url = parse_http_url(issuer_url, "issuer URL")?;
@@ -349,6 +362,9 @@ impl Discovery {
         let metadata_url = bearer_param(&fetched.www_authenticate, "resource_metadata");
         let scope = bearer_param(&fetched.www_authenticate, "scope");
         let outcome = match &metadata_url {
+            Some(url) if challenge_metadata_url(url).is_err() => {
+                format!("{}: 401 challenge resource_metadata is not an absolute http(s) URL: {}", method, url)
+            }
             Some(url) => format!("{}: 401 challenge points to {}", method, url),
             None => format!("{}: 401 challenge has no resource_metadata", method),
         };
@@ -362,6 +378,7 @@ impl Discovery {
         challenge_url: Option<String>,
     ) -> Result<serde_json::Value, String> {
         if let Some(url) = challenge_url {
+            challenge_metadata_url(&url)?;
             return self
                 .get_json(&url)
                 .await
@@ -654,6 +671,25 @@ mod tests {
     }
 
     #[test]
+    fn challenge_metadata_url_accepts_only_absolute_http_urls() {
+        for ok in ["https://mcp.example.com/.well-known/oauth-protected-resource", "http://127.0.0.1:9500/prm"] {
+            assert!(challenge_metadata_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "mcp.example.com/.well-known/oauth-protected-resource",
+            // Parses with "mcp.example.com" as the scheme.
+            "mcp.example.com:8443/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource",
+            "ftp://mcp.example.com/prm",
+            "",
+        ] {
+            let error = challenge_metadata_url(bad).unwrap_err();
+            assert!(error.contains(&format!("\"{bad}\"")), "{error}");
+            assert!(error.contains("RFC 9728 section 5.1"), "{error}");
+        }
+    }
+
+    #[test]
     fn same_resource_ignores_only_a_root_trailing_slash() {
         assert!(same_resource("https://example.com/mcp", "https://example.com/mcp"));
         assert!(same_resource("https://example.com", "https://example.com/"));
@@ -829,6 +865,31 @@ mod tests {
             // The GET probe plus the path-insertion and root well-known URLs.
             assert_eq!(failure.trace.len(), 3);
             assert!(!failure.trace.iter().any(|s| s.outcome.contains("POST")));
+        }
+
+        #[tokio::test]
+        async fn a_challenge_without_an_absolute_metadata_url_fails_without_a_request() {
+            let base = serve(Router::new().route(
+                "/mcp",
+                get(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        [("www-authenticate", r#"Bearer resource_metadata="mcp.example.com/.well-known/oauth-protected-resource""#)],
+                    )
+                }),
+            ))
+            .await;
+
+            let failure = discover(&format!("{base}/mcp"), ResourceKind::Resource, "").await.err().unwrap();
+
+            assert_eq!(
+                failure.error,
+                r#"The 401 challenge's resource_metadata "mcp.example.com/.well-known/oauth-protected-resource" is not an absolute http(s) URL (RFC 9728 section 5.1)"#
+            );
+            assert_eq!(failure.trace.len(), 1);
+            assert_eq!(failure.trace[0].status, 401);
+            assert!(failure.trace[0].outcome.contains("not an absolute http(s) URL"));
+            assert!(!failure.trace.iter().any(|s| s.outcome.contains("builder error")));
         }
 
         #[tokio::test]

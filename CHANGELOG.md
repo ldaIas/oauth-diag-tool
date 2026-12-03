@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Name the problem when a 401 challenge's `resource_metadata` is not an absolute http(s) URL, instead of showing "builder error" [PR](https://github.com/ldaIas/oauth-diag-tool/pull/39)
 
 ## [0.1.2] - 2026-11-18
 - Add a per-server Public URL that replaces the loopback issuer in metadata, challenges and tokens, so a server can be used through a tunnel [PR](https://github.com/ldaIas/oauth-diag-tool/pull/31)
