@@ -43,6 +43,8 @@ pub struct PromptChange {
     pub after: String,
     /// Scheme, host and port of a new URL, as the app will understand it.
     pub destination: Option<String>,
+    /// False for something to know, which has no value before.
+    pub is_change: bool,
 }
 
 /// A waiting change, for the app's dialog.

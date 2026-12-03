@@ -2,17 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The control MCP server: lets AI tools on this machine read what the app knows and, in full
-//! control, change configurations and servers. It listens on 127.0.0.1 only, is off and read-only
+//! control, change configurations and servers and run logins and tests. It listens on 127.0.0.1 only, is off and read-only
 //! by default, and has nothing to do with the `/mcp` test endpoint of the OAuth servers. This
 //! module owns its lifecycle and the user's decisions about waiting changes.
 //!
-//! Lock order: `inner` before the database, and the approvals last. Nothing here needs an async
+//! Lock order: `inner` before the database, and the approvals, runs and grants last. Nothing here needs an async
 //! context. Listeners are notified without locks held.
 
 mod approvals;
 mod arguments;
 mod changes;
 mod http;
+mod operations;
+mod runs;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -26,9 +28,14 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 
 use crate::actions::AppContext;
+use crate::auth_client::AuthResponse;
+use crate::client_registration::CheckResult;
+use crate::mcp_probe::ProbeReport;
 use approvals::{Approvals, Status};
 use changes::{Change, Target};
 use http::Access;
+use operations::{Grants, Operation};
+use runs::{RunKind, Runs};
 use settings::{KeyHash, Settings};
 use tools::ToolError;
 
@@ -65,6 +72,17 @@ pub struct ControlMcpChange {
     pub new_key: Option<String>,
 }
 
+/// How a run ended, as the window shows it. Raw, because the window is the user's.
+#[derive(Clone, Debug, PartialEq, Serialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ToolRunOutcome {
+    Response { response: AuthResponse },
+    Probe { report: ProbeReport },
+    Checks { checks: Vec<CheckResult> },
+    Failed { error: String },
+    Cancelled,
+}
+
 /// What changed through the control MCP server, for the UI.
 #[derive(Clone, Debug, PartialEq, Serialize, specta::Type, tauri_specta::Event)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -73,6 +91,9 @@ pub enum ControlMcpNotice {
     Server { server_id: i64 },
     ClientConfig { config_id: i64, tokens_cleared: bool },
     Approvals,
+    /// Only for runs of a configuration.
+    RunStarted { run_id: i64, config_id: i64, run_kind: RunKind, opens_browser: bool },
+    RunFinished { run_id: i64, config_id: i64, run_kind: RunKind, outcome: ToolRunOutcome },
 }
 
 /// The app around the control MCP server.
@@ -86,6 +107,8 @@ pub trait Listener: Send + Sync {
 pub struct Shared {
     access: Access,
     approvals: Approvals,
+    runs: Arc<Runs>,
+    grants: Grants,
     listener: Arc<dyn Listener>,
 }
 
@@ -112,13 +135,18 @@ impl Shared {
             (Some(Target::Config { id, tokens_cleared }), _) => {
                 ControlMcpNotice::ClientConfig { config_id: *id, tokens_cleared: *tokens_cleared }
             }
+            (Some(Target::Run(_)), _) => return,
             (None, Change::RestartServer { id }) => ControlMcpNotice::Server { server_id: *id },
             (None, _) => return,
         };
         self.listener.notify(notice);
     }
 
-    fn cancel_approvals(&self) {
+    /// For the end of full control or of a key. Callers have saved it before, under the database
+    /// lock, so nothing new can start.
+    fn end_tool_access(&self) {
+        self.runs.cancel_all();
+        self.grants.clear();
         if self.approvals.cancel_all() {
             self.listener.notify(ControlMcpNotice::Approvals);
         }
@@ -167,7 +195,13 @@ impl ControlMcp {
     pub fn new(ctx: Arc<AppContext>, listener: Arc<dyn Listener>) -> Result<Self, String> {
         let runtime = ctx.running.lock().map_err(|e| e.to_string())?.handle();
         let approvals = Approvals::starting_after(chrono::Utc::now().timestamp());
-        let shared = Arc::new(Shared { access: Access::default(), approvals, listener });
+        let shared = Arc::new(Shared {
+            access: Access::default(),
+            approvals,
+            runs: Arc::new(Runs::starting_after(chrono::Utc::now().timestamp())),
+            grants: Grants::default(),
+            listener,
+        });
         Ok(Self { ctx, runtime, shared, inner: Mutex::default() })
     }
 
@@ -265,7 +299,7 @@ impl ControlMcp {
         if let Ok(mut inner) = self.lock() {
             Self::end(&mut inner);
         }
-        self.shared.cancel_approvals();
+        self.shared.end_tool_access();
     }
 
     /// Applies to a running server at once.
@@ -275,7 +309,7 @@ impl ControlMcp {
         settings.access_mode = access_mode;
         let saved = self.save(&settings);
         if access_mode == AccessMode::ReadOnly {
-            self.shared.cancel_approvals();
+            self.shared.end_tool_access();
         }
         saved?;
         Ok(Self::describe(&inner, &settings))
@@ -320,15 +354,23 @@ impl ControlMcp {
                 return fail(Status::Cancelled, readable(error));
             }
             if changes::busy(&self.ctx, &requested.change) {
-                return Err("A login or token request is running for this configuration. Approve again when it is done.".to_string());
+                return Err(match &requested.change {
+                    Change::Run(Operation::Login { .. }) => "Another login or token request is running. Approve again when it is done.",
+                    _ => "A login or token request is running for this configuration. Approve again when it is done.",
+                }
+                .to_string());
             }
-            let plan = match changes::plan(&self.ctx, &conn, &requested.change) {
+            let plan = match changes::plan(&self.ctx, &self.shared, &requested.key, &conn, &requested.change) {
                 Ok(plan) if plan.fingerprint == requested.fingerprint => plan,
                 _ => return fail(Status::Stale, "Something this change depends on is different now, so nothing was done.".to_string()),
             };
             approvals.set(id, Status::Applying);
-            match changes::apply(&self.ctx, &conn, plan, app.clone()) {
-                Ok(progress) => (requested.change, progress),
+            let grants = plan.grants.clone();
+            match changes::apply(&self.ctx, &self.shared, requested.key, &conn, plan, app.clone()) {
+                Ok(progress) => {
+                    self.shared.grants.add(requested.key, &grants);
+                    (requested.change, progress)
+                }
                 Err(error) => {
                     let message = readable(error);
                     return fail(Status::Failed(message.clone()), message);
@@ -371,7 +413,7 @@ impl ControlMcp {
             Self::end(&mut inner);
             inner.error = None;
             let saved = self.save(&settings);
-            self.shared.cancel_approvals();
+            self.shared.end_tool_access();
             saved?;
         }
         Ok(ControlMcpChange { status: Self::describe(&inner, &settings), new_key })
@@ -416,7 +458,7 @@ impl ControlMcp {
         let hash = settings::hash_key(&key);
         settings.key_hash = Some(hash);
         self.save(&settings)?;
-        self.shared.cancel_approvals();
+        self.shared.end_tool_access();
         if inner.running.is_some() {
             self.shared.access.set(Some(hash));
         } else if settings.enabled {
@@ -429,6 +471,7 @@ impl ControlMcp {
 impl Drop for ControlMcp {
     fn drop(&mut self) {
         self.shared.access.set(None);
+        self.shared.runs.cancel_all();
         if let Ok(inner) = self.inner.get_mut() {
             if let Some(running) = inner.running.take() {
                 running.task.abort();

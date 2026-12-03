@@ -11,16 +11,19 @@ use std::collections::BTreeMap;
 
 use super::approvals::is_deceptive;
 use super::changes::{Change, ConfigPatch, DisabledPatch, SettingsPatch};
+use super::operations::Operation;
 use super::settings::MIN_PORT;
 use super::tools::ToolError;
 use crate::auth_server::{normalize_public_url, MAX_TOKEN_EXPIRY_SECS};
 use crate::client_registration::{RegistrationMode, TokenAuthMethod};
+use crate::discovery::ResourceKind;
 
 const MAX_NAME: usize = 100;
 const MAX_URL: usize = 2000;
 const MAX_VALUE: usize = 2000;
 const MAX_PARAM_NAME: usize = 100;
 pub const MAX_PARAMS: usize = 50;
+pub const MAX_WAIT_SECONDS: u64 = 5;
 
 pub const GRANT_TYPES: [&str; 2] = ["authorization_code", "client_credentials"];
 const REGISTRATION_MODES: [&str; 3] = ["preregistered", "cimd", "dcr"];
@@ -112,6 +115,15 @@ pub fn settings_properties() -> Value {
         "allowHttpClientIdUrls": flag("Accept http client ID URLs on localhost"),
         "mcpEnabled": flag("Serve the /mcp test endpoint"),
         "publicUrl": { "type": "string", "maxLength": MAX_URL, "description": "Origin of a tunnel or proxy to this server; empty for none" },
+    })
+}
+
+pub fn discovery_properties() -> Value {
+    let url = |description: &str| json!({ "type": "string", "maxLength": MAX_URL, "description": description });
+    json!({
+        "resourceUrl": url("A protected resource to start from"),
+        "mcpUrl": url("An MCP endpoint to start from"),
+        "issuerUrl": url("An authorization server's issuer to start from"),
     })
 }
 
@@ -332,6 +344,31 @@ impl<'a> Args<'a> {
             public_url: self.public_url()?,
         };
         Ok(Change::UpdateServer { id, patch })
+    }
+
+    /// The seconds to wait, for the tools that can.
+    pub fn wait_seconds(&self) -> Result<u64, ToolError> {
+        match self.map.get("waitSeconds") {
+            None => Ok(0),
+            Some(value) => match value.as_u64().filter(|seconds| *seconds <= MAX_WAIT_SECONDS) {
+                Some(seconds) => Ok(seconds),
+                None => invalid(format!("waitSeconds must be a whole number from 0 to {MAX_WAIT_SECONDS}")),
+            },
+        }
+    }
+
+    pub fn discovery(&self) -> Result<Operation, ToolError> {
+        let given = [self.url("resourceUrl")?, self.url("mcpUrl")?, self.url("issuerUrl")?];
+        let (resource_url, kind, issuer_url) = match given {
+            [Some(url), None, None] => (url, ResourceKind::Resource, String::new()),
+            [None, Some(url), None] => (url, ResourceKind::Mcp, String::new()),
+            [None, None, Some(url)] => (String::new(), ResourceKind::Resource, url),
+            _ => return invalid("Give exactly one of resourceUrl, mcpUrl and issuerUrl".to_string()),
+        };
+        if resource_url.is_empty() && issuer_url.is_empty() {
+            return invalid("The URL must not be empty".to_string());
+        }
+        Ok(Operation::Discover { resource_url, kind, issuer_url, found: None })
     }
 
     pub fn new_server(&self) -> Result<Change, ToolError> {

@@ -245,7 +245,8 @@ impl OwnPorts {
 
 fn own_server(url: &Url) -> Result<Host, String> {
     let path = url.path();
-    let open = matches!(path, "/token" | "/resource" | "/mcp") || path.starts_with("/.well-known/");
+    // Nothing is served at the root, but it is the issuer URL.
+    let open = matches!(path, "/" | "/token" | "/resource" | "/mcp") || path.starts_with("/.well-known/");
     if open && url.query().is_none() {
         Ok(Host::OwnServer)
     } else {
