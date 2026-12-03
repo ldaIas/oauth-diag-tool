@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use crate::auth_client::ClientConfig;
 use crate::auth_server::{OAuthClient, Registration, ServerConfig};
-use crate::client_registration;
+use crate::client_registration::{credential_style, CredentialStyle, RegistrationMode, TokenAuthMethod};
 use crate::redact::{is_secret_name, Redactor, PLACEHOLDER};
 use crate::results::{StoredOutcome, StoredProbeStep, StoredResult, StoredText, StoredTraceStep, StoredCheck};
 use crate::secrets;
@@ -89,7 +89,7 @@ pub struct ClientConfigSummary {
     id: i64,
     name: String,
     grant_type: String,
-    registration_mode: client_registration::RegistrationMode,
+    registration_mode: RegistrationMode,
     issuer_url: String,
     client_id: String,
     has_client_secret: bool,
@@ -111,7 +111,8 @@ pub struct ClientConfigView {
     token_requested_for: String,
     scopes: String,
     scopes_supported: String,
-    token_auth_method: client_registration::TokenAuthMethod,
+    /// How token requests authenticate, whatever the saved method says in modes that ignore it.
+    token_auth_method: &'static str,
     serves_client_metadata_document: bool,
     extra_params: BTreeMap<String, String>,
     /// Parameters the user unchecked, which are therefore not sent.
@@ -292,7 +293,7 @@ impl Viewer {
             token_requested_for: self.url(target),
             scopes: self.text(&config.scopes),
             scopes_supported: self.text(&config.scopes_supported),
-            token_auth_method: config.token_auth_method,
+            token_auth_method: effective_auth_method(config.registration_mode, config.token_auth_method),
             serves_client_metadata_document: config.serve_client_metadata,
             extra_params: self.params(&config.extra_params),
             disabled_params: DisabledParams {
@@ -414,6 +415,14 @@ impl Viewer {
     }
 }
 
+fn effective_auth_method(mode: RegistrationMode, method: TokenAuthMethod) -> &'static str {
+    match credential_style(mode, method) {
+        CredentialStyle::Public => "none",
+        CredentialStyle::Post => "client_secret_post",
+        CredentialStyle::Basic => "client_secret_basic",
+    }
+}
+
 /// The OAuth error in a response body.
 fn body_error(body: &str) -> Option<String> {
     let value: Value = serde_json::from_str(body).ok()?;
@@ -471,6 +480,16 @@ pub fn shorten(outcome: &mut StoredOutcome, limit: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_auth_method_is_the_one_requests_use() {
+        use RegistrationMode::*;
+        assert_eq!(effective_auth_method(Preregistered, TokenAuthMethod::None), "client_secret_post");
+        assert_eq!(effective_auth_method(Cimd, TokenAuthMethod::ClientSecretBasic), "none");
+        assert_eq!(effective_auth_method(Dcr, TokenAuthMethod::None), "none");
+        assert_eq!(effective_auth_method(Dcr, TokenAuthMethod::ClientSecretBasic), "client_secret_basic");
+        assert_eq!(effective_auth_method(Dcr, TokenAuthMethod::ClientSecretPost), "client_secret_post");
+    }
 
     #[test]
     fn urls_keep_their_place_and_lose_their_secrets() {
