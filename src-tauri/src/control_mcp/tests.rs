@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! End-to-end tests over real loopback HTTP. Those of the tools that change something are in
-//! `tests/write.rs`, and those of the tools that send requests in `tests/runs.rs`.
+//! `tests/write.rs`, those of the tools that send requests in `tests/runs.rs`, and those of the
+//! activity list in `tests/activity.rs`.
 
+mod activity;
 mod runs;
 mod write;
 
@@ -605,6 +607,9 @@ fn no_planted_secret_appears_in_any_output() {
 
     let before = dump(&app);
     let outputs = every_output(&app);
+    let activity = activity::shown(&app);
+    assert!(activity.contains("\"name\":\"name password=[REDACTED]\"") && activity.contains("config secret=[REDACTED]"), "{activity}");
+    let outputs = outputs + &activity;
     assert!(outputs.contains("kept-visible") && outputs.contains("\"succeeded\": false"));
     assert!(outputs.contains("\"prompt\": \"token=[REDACTED]\""), "{outputs}");
     if let Some(at) = outputs.find("PLANTED") {
@@ -638,6 +643,7 @@ fn every_output(app: &App) -> String {
         }
     }
     add("explain_field", json!({ "field": "server.name" }));
+    app.call("start_server", json!({ "serverId": 1 }));
     out
 }
 

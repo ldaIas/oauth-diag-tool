@@ -34,6 +34,7 @@ export function recordToolChange(changes: ToolChanges, notice: ControlMcpNotice)
     case "approvals":
     case "runStarted":
     case "runFinished":
+    case "activity":
       return changes;
     default: {
       const exhaustive: never = notice;
