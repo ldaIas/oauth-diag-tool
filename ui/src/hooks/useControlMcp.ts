@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useState } from "react";
-import type { ControlMcpStatus } from "../bindings";
-import { confirmReplaceKey } from "../confirmDelete";
+import type { AccessMode, ControlMcpStatus } from "../bindings";
+import { confirmFullControl, confirmReplaceKey } from "../confirmDelete";
 import type { CommandResult } from "../lib/authResult";
-import { parsePort, REPLACE_KEY_MESSAGE, setupCommand } from "../lib/controlMcp";
+import { FULL_CONTROL_MESSAGE, parsePort, REPLACE_KEY_MESSAGE, setupCommand } from "../lib/controlMcp";
 import { useAppState } from "../state";
 
 /** A key that was just made. It lives only here, and cannot be read back from the backend. */
@@ -67,6 +67,12 @@ export function useControlMcp() {
       void load();
     },
     setEnabled: (enabled: boolean) => change(() => api.setControlMcpEnabled(enabled), applyChange),
+    /** Read-only needs no confirmation, because it only takes rights away. */
+    async setAccessMode(mode: AccessMode) {
+      if (mode === "readOnly" || (await confirmFullControl(FULL_CONTROL_MESSAGE))) {
+        await change(() => api.setControlMcpAccessMode(mode), setStatus);
+      }
+    },
     async replaceKey() {
       if (await confirmReplaceKey(REPLACE_KEY_MESSAGE)) {
         await change(() => api.replaceControlMcpKey(), applyChange);

@@ -1,7 +1,7 @@
 // Copyright 2026 Sam Sovereign
 // SPDX-License-Identifier: Apache-2.0
 
-import { commands, type ControlMcpChange_Serialize, type ControlMcpStatus, type ServerConfig, type TokenAuthMethod } from "./bindings";
+import { commands, type AccessMode, type ControlMcpChange_Serialize, type ControlMcpStatus, type ServerConfig, type TokenAuthMethod } from "./bindings";
 import {
   toAuthOutcome,
   toMetadataOutcome,
@@ -11,6 +11,7 @@ import {
   type MetadataOutcome,
   type VerifyOutcome,
 } from "./lib/authResult";
+import type { WaitingApproval } from "./lib/approvals";
 import type { MetadataSource } from "./lib/clientConfigForm";
 import { toProbeOutcome, type ProbeOutcome } from "./lib/mcpProbe";
 import { parseClientConfig, toClientConfigInput } from "./lib/convert";
@@ -66,6 +67,11 @@ export interface Api {
   setControlMcpEnabled(enabled: boolean): Promise<CommandResult<ControlMcpChange_Serialize>>;
   setControlMcpPort(port: number): Promise<CommandResult<ControlMcpStatus>>;
   replaceControlMcpKey(): Promise<CommandResult<ControlMcpChange_Serialize>>;
+  setControlMcpAccessMode(mode: AccessMode): Promise<CommandResult<ControlMcpStatus>>;
+  /** Changes from AI tools that wait for the user, oldest first. */
+  getWaitingApprovals(): Promise<CommandResult<WaitingApproval[]>>;
+  approveChange(id: number): Promise<CommandResult<null>>;
+  denyChange(id: number): Promise<CommandResult<null>>;
 }
 
 /** `typedError` rethrows JS `Error`s (IPC or serialization failures), so fold those into the error arm too. */
@@ -195,6 +201,10 @@ export function createApi(callbacks: ApiCallbacks): Api {
     getControlMcpStatus: () => unreported("get_control_mcp_status", () => commands.getControlMcpStatus()),
     setControlMcpEnabled: (enabled) => unreported("set_control_mcp_enabled", () => commands.setControlMcpEnabled(enabled)),
     setControlMcpPort: (port) => unreported("set_control_mcp_port", () => commands.setControlMcpPort(port)),
+    setControlMcpAccessMode: (mode) => unreported("set_control_mcp_access_mode", () => commands.setControlMcpAccessMode(mode)),
+    getWaitingApprovals: () => reported("get_waiting_approvals", () => commands.getWaitingApprovals()),
+    approveChange: (id) => unreported("approve_change", () => commands.approveChange(id)),
+    denyChange: (id) => unreported("deny_change", () => commands.denyChange(id)),
     replaceControlMcpKey: () => unreported("replace_control_mcp_key", () => commands.replaceControlMcpKey()),
   };
 }

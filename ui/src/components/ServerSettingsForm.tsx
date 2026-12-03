@@ -4,6 +4,7 @@
 import { helpText, type HelpKey } from "../lib/help";
 import { validateSettings, type SettingsEdit } from "../lib/serverSettings";
 import { HelpTip } from "./HelpTip";
+import { ToolChangeWarning } from "./ToolChangeWarning";
 import { FieldLabel } from "./shared";
 
 interface ServerSettingsFormProps {
@@ -11,15 +12,19 @@ interface ServerSettingsFormProps {
   saved: boolean;
   /** The draft differs from what is stored. */
   changed: boolean;
+  /** An AI tool changed the server after the draft was made. */
+  changedByTool: boolean;
+  onReload: () => void;
   onEdit: (patch: Partial<SettingsEdit>) => void;
   onSave: () => void;
 }
 
-export function ServerSettingsForm({ edit, saved, changed, onEdit, onSave }: ServerSettingsFormProps) {
+export function ServerSettingsForm({ edit, saved, changed, changedByTool, onReload, onEdit, onSave }: ServerSettingsFormProps) {
   const errors = validateSettings(edit);
   const valid = Object.keys(errors).length === 0;
   return (
     <div className="settings-form">
+      {changed && changedByTool && <ToolChangeWarning subject="server" onReload={onReload} />}
       <div className="settings-hint">
         Saved changes apply the next time the server starts. Each start invalidates the tokens the server issued earlier.
       </div>

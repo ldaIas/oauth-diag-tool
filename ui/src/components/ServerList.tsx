@@ -180,6 +180,8 @@ function ServerCard({ server, ui, onImportClient }: ServerCardProps) {
             edit={settingsEdit}
             saved={ui.savedSettings.has(server.id)}
             changed={settingsChanged(settingsEdit, server)}
+            changedByTool={ui.settingsChangedByTool(server.id)}
+            onReload={() => ui.reloadSettings(server.id)}
             onEdit={(patch) => ui.editSettings(server.id, patch)}
             onSave={() => void ui.saveSettings(server.id)}
           />

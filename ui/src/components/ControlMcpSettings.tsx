@@ -2,10 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useId, useState } from "react";
+import type { AccessMode } from "../bindings";
 import type { ControlMcpUi } from "../hooks/useControlMcp";
 import { portChanged, setupCommand, stateLabel } from "../lib/controlMcp";
 import { helpText } from "../lib/help";
 import { HelpTip } from "./HelpTip";
+
+const ACCESS_MODES: readonly { mode: AccessMode; label: string }[] = [
+  { mode: "readOnly", label: "Only look (read-only)" },
+  { mode: "fullControl", label: "Also change things (full control)" },
+];
 
 /** The MCP server part of the settings menu. */
 export function ControlMcpSettings({ ui, keyWarning }: { ui: ControlMcpUi; keyWarning: boolean }) {
@@ -42,6 +48,23 @@ export function ControlMcpSettings({ ui, keyWarning }: { ui: ControlMcpUi; keyWa
             </button>
           )}
         </div>
+        <fieldset className="control-mcp-mode" disabled={ui.busy}>
+          <legend>
+            <span className="detail-label">AI tools may</span>
+            <HelpTip text={helpText("controlMcp.accessMode")} />
+          </legend>
+          {ACCESS_MODES.map(({ mode, label }) => (
+            <label key={mode}>
+              <input
+                type="radio"
+                name={`${portId}-mode`}
+                checked={status.accessMode === mode}
+                onChange={() => void ui.setAccessMode(mode)}
+              />
+              {label}
+            </label>
+          ))}
+        </fieldset>
         <form
           className="control-mcp-port"
           onSubmit={(e) => {

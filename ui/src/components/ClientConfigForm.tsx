@@ -21,6 +21,7 @@ import { useAppState } from "../state";
 import { DiscoveryTraceView } from "./AuthResults";
 import { HelpTip } from "./HelpTip";
 import { RegistrationFields } from "./RegistrationFields";
+import { ToolChangeWarning } from "./ToolChangeWarning";
 import { FieldLabel, FormInput } from "./shared";
 
 interface ClientConfigFormProps {
@@ -28,13 +29,16 @@ interface ClientConfigFormProps {
   metadataError: string | null;
   discoveryTrace: readonly DiscoveryStep[];
   pullingMetadata: boolean;
+  /** An AI tool changed the config after the form was opened. */
+  changedByTool: boolean;
+  onReload: () => void;
   onPullMetadata: () => void;
   onChange: (model: ClientConfigFormModel) => void;
   onSubmit: (model: ClientConfigFormModel) => void;
   onCancel: () => void;
 }
 
-export function ClientConfigForm({ model, metadataError, discoveryTrace, pullingMetadata, onPullMetadata, onChange, onSubmit, onCancel }: ClientConfigFormProps) {
+export function ClientConfigForm({ model, metadataError, discoveryTrace, pullingMetadata, changedByTool, onReload, onPullMetadata, onChange, onSubmit, onCancel }: ClientConfigFormProps) {
   const { callbackUrl } = useAppState();
   const editing = model.editingId !== null;
   const discoverFrom = activeDiscoverFrom(model);
@@ -74,6 +78,7 @@ export function ClientConfigForm({ model, metadataError, discoveryTrace, pulling
     <div className="form-overlay">
       <div className="form-panel">
         <div className="form-title">{editing ? "Edit Client Configuration" : "New Client Configuration"}</div>
+        {changedByTool && <ToolChangeWarning subject="configuration" onReload={onReload} />}
         {metadataError !== null && model.useServerMetadata && (
           <div className="error-banner" role="alert">
             <span className="error-banner-text">{metadataError}</span>

@@ -1,10 +1,12 @@
 // Copyright 2026 Sam Sovereign
 // SPDX-License-Identifier: Apache-2.0
 
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createApi, type Api } from "./api";
 import { events, type ResourceAccessInfo_Serialize, type ServerConfig } from "./bindings";
 import { keepServers, recordMetadataFetch, type ClientMetadataFetch } from "./lib/serverEvents";
+import { reloadDelayMs, type WaitingApproval } from "./lib/approvals";
+import { NO_TOOL_CHANGES, recordToolChange, type ToolChanges } from "./lib/toolChanges";
 import type { ParsedClientConfig } from "./lib/types";
 
 export type ResourceAccess = ResourceAccessInfo_Serialize;
@@ -18,6 +20,10 @@ export interface AppState {
   resourceAccess: Readonly<Record<number, ResourceAccess>>;
   /** The most recent client metadata document fetches per server id, newest first. */
   clientMetadataFetches: Readonly<Record<number, readonly ClientMetadataFetch[]>>;
+  /** Changes from AI tools that wait for the user, oldest first. */
+  approvals: readonly WaitingApproval[];
+  reloadApprovals(): Promise<void>;
+  toolChanges: ToolChanges;
   api: Api;
   showError(message: string): void;
   dismissError(): void;
@@ -77,6 +83,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [clientMetadataFetches, setClientMetadataFetches] = useState<
     Readonly<Record<number, readonly ClientMetadataFetch[]>>
   >({});
+  const [approvals, setApprovals] = useState<readonly WaitingApproval[]>([]);
+  const [toolChanges, setToolChanges] = useState(NO_TOOL_CHANGES);
   // Mirrors `clientConfigs` so async results can read and patch the latest list synchronously.
   const clientConfigsRef = useRef<ParsedClientConfig[]>([]);
 
@@ -124,6 +132,47 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     return listenTo("server-users-changed", events.serverUsersChanged, () => void api.loadServerConfigs(), setLastError);
   }, [api]);
 
+  const reloadApprovals = useCallback(async () => {
+    const result = await api.getWaitingApprovals();
+    if (result.status === "ok") {
+      setApprovals(result.data);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    // A change counts once the new values are loaded, so that a form opened meanwhile is seen as outdated.
+    return listenTo("control-mcp-notice", events.controlMcpNotice, (notice) => {
+      switch (notice.kind) {
+        case "server":
+          void api.loadServerConfigs().then(() => setToolChanges((prev) => recordToolChange(prev, notice)));
+          break;
+        case "clientConfig":
+          void api.loadClientConfigs().then(() => setToolChanges((prev) => recordToolChange(prev, notice)));
+          break;
+        case "approvals":
+          void reloadApprovals();
+          break;
+        default: {
+          const exhaustive: never = notice;
+          return exhaustive;
+        }
+      }
+    }, setLastError);
+  }, [api, reloadApprovals]);
+
+  useEffect(() => {
+    void reloadApprovals();
+  }, [reloadApprovals]);
+
+  useEffect(() => {
+    const delay = reloadDelayMs(approvals);
+    if (delay === null) {
+      return;
+    }
+    const timer = window.setTimeout(() => void reloadApprovals(), delay);
+    return () => window.clearTimeout(timer);
+  }, [approvals, reloadApprovals]);
+
   const value: AppState = {
     servers,
     clientConfigs,
@@ -131,6 +180,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     lastError,
     resourceAccess,
     clientMetadataFetches,
+    approvals,
+    reloadApprovals,
+    toolChanges,
     api,
     showError: setLastError,
     dismissError: () => setLastError(null),
