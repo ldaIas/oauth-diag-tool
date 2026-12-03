@@ -12,6 +12,7 @@ import {
   type VerifyOutcome,
 } from "./lib/authResult";
 import type { WaitingApproval } from "./lib/approvals";
+import type { ActivityEntry } from "./lib/controlMcpActivity";
 import type { MetadataSource } from "./lib/clientConfigForm";
 import { toProbeOutcome, type ProbeOutcome } from "./lib/mcpProbe";
 import { parseClientConfig, toClientConfigInput } from "./lib/convert";
@@ -69,6 +70,8 @@ export interface Api {
   replaceControlMcpKey(): Promise<CommandResult<ControlMcpChange_Serialize>>;
   setControlMcpAccessMode(mode: AccessMode): Promise<CommandResult<ControlMcpStatus>>;
   /** Changes from AI tools that wait for the user, oldest first. */
+  getControlMcpActivity(): Promise<CommandResult<ActivityEntry[]>>;
+  clearControlMcpActivity(): Promise<CommandResult<null>>;
   getWaitingApprovals(): Promise<CommandResult<WaitingApproval[]>>;
   approveChange(id: number): Promise<CommandResult<null>>;
   denyChange(id: number): Promise<CommandResult<null>>;
@@ -202,6 +205,8 @@ export function createApi(callbacks: ApiCallbacks): Api {
     setControlMcpEnabled: (enabled) => unreported("set_control_mcp_enabled", () => commands.setControlMcpEnabled(enabled)),
     setControlMcpPort: (port) => unreported("set_control_mcp_port", () => commands.setControlMcpPort(port)),
     setControlMcpAccessMode: (mode) => unreported("set_control_mcp_access_mode", () => commands.setControlMcpAccessMode(mode)),
+    getControlMcpActivity: () => unreported("get_control_mcp_activity", () => commands.getControlMcpActivity()),
+    clearControlMcpActivity: () => unreported("clear_control_mcp_activity", () => commands.clearControlMcpActivity()),
     getWaitingApprovals: () => reported("get_waiting_approvals", () => commands.getWaitingApprovals()),
     approveChange: (id) => unreported("approve_change", () => commands.approveChange(id)),
     denyChange: (id) => unreported("deny_change", () => commands.denyChange(id)),

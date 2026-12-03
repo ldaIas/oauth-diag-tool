@@ -3,6 +3,7 @@
 
 import { useEffect, useId, useRef, useState } from "react";
 import { useControlMcp } from "../hooks/useControlMcp";
+import { useControlMcpActivity } from "../hooks/useControlMcpActivity";
 import { useTheme } from "../hooks/useTheme";
 import { ControlMcpSettings } from "./ControlMcpSettings";
 
@@ -10,6 +11,7 @@ import { ControlMcpSettings } from "./ControlMcpSettings";
 export function SettingsMenu() {
   const { theme, toggleTheme } = useTheme();
   const controlMcp = useControlMcp();
+  const activity = useControlMcpActivity();
   const [open, setOpen] = useState(false);
   const [keyWarning, setKeyWarning] = useState(false);
   const container = useRef<HTMLDivElement>(null);
@@ -19,6 +21,7 @@ export function SettingsMenu() {
   function openMenu() {
     setOpen(true);
     controlMcp.open();
+    void activity.load();
   }
 
   /** Stays open while a new key has not been copied, because closing forgets it. */
@@ -61,21 +64,24 @@ export function SettingsMenu() {
     };
   }, [open]);
 
+  const label = activity.recent ? "Settings (an AI tool was active in the last minute)" : "Settings";
+
   return (
     <div className="settings-menu" ref={container}>
       <button
         ref={button}
         type="button"
         className="settings-menu-button"
-        aria-label="Settings"
+        aria-label={label}
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        title="Settings"
+        title={label}
         onClick={() => (open ? close() : openMenu())}
       >
         <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
           <path d="M2 4h12M2 8h12M2 12h12" />
         </svg>
+        {activity.recent && <span className="settings-menu-activity" aria-hidden="true" />}
       </button>
       {open && (
         <div id={panelId} className="settings-menu-panel" role="group" aria-label="Settings">
@@ -91,6 +97,7 @@ export function SettingsMenu() {
           </button>
           <ControlMcpSettings
             ui={controlMcp}
+            activity={activity}
             keyWarning={keyWarning && controlMcp.newKey !== null && !controlMcp.newKey.copied}
           />
         </div>
