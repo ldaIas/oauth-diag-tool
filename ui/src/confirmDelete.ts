@@ -3,12 +3,20 @@
 
 import { confirm } from "@tauri-apps/plugin-dialog";
 
-/** A dialog that cannot be shown counts as a refusal, so nothing is deleted unconfirmed. */
-export async function confirmDelete(message: string): Promise<boolean> {
+/** A dialog that cannot be shown counts as a refusal, so nothing happens unconfirmed. */
+async function ask(message: string, title: string, okLabel: string): Promise<boolean> {
   try {
-    return await confirm(message, { title: "Confirm delete", kind: "warning", okLabel: "Delete", cancelLabel: "Cancel" });
+    return await confirm(message, { title, kind: "warning", okLabel, cancelLabel: "Cancel" });
   } catch (err) {
-    console.error("delete confirmation failed:", err);
+    console.error("confirmation failed:", err);
     return false;
   }
+}
+
+export function confirmDelete(message: string): Promise<boolean> {
+  return ask(message, "Confirm delete", "Delete");
+}
+
+export function confirmReplaceKey(message: string): Promise<boolean> {
+  return ask(message, "Replace access key", "Replace");
 }

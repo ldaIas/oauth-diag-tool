@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tauri command definitions and app setup. Commands are thin wrappers around the shared
-//! `AppContext`: client operations delegate to `actions`, and the rest lock what they need and
-//! call `auth_server` or `auth_client`. New commands must also be listed in `permissions/default.toml`.
+//! `AppContext` and the control MCP server: client operations and server starts and stops
+//! delegate to `actions`, and the rest lock what they need and call `auth_server` or
+//! `auth_client`. New commands must also be listed in `permissions/default.toml`.
 
 mod access_tokens;
 mod actions;
@@ -11,6 +12,7 @@ mod auth_client;
 mod auth_server;
 mod cimd;
 mod client_registration;
+mod control_mcp;
 mod db;
 mod dcr;
 mod discovery;
@@ -19,16 +21,19 @@ mod mcp_probe;
 mod oauth_server;
 mod redact;
 mod results;
+mod secrets;
 
+use std::sync::Arc;
 use tauri::Manager;
 
 use actions::AppContext;
 use auth_server::RunningServers;
+use control_mcp::{ControlMcp, ControlMcpChange, ControlMcpStatus};
 
 #[tauri::command]
 #[specta::specta]
 fn create_server_config(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     config_name: String,
     auth_server_url: String,
     token_url: String,
@@ -40,9 +45,10 @@ fn create_server_config(
 #[tauri::command]
 #[specta::specta]
 fn get_server_configs(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
 ) -> Result<Vec<auth_server::ServerConfig>, String> {
     let conn = ctx.db.lock().map_err(|e| e.to_string())?;
+    ctx.remember_secrets(&conn);
     let running = ctx.running.lock().map_err(|e| e.to_string())?;
     auth_server::get_all(&conn, &running)
 }
@@ -50,7 +56,7 @@ fn get_server_configs(
 #[tauri::command]
 #[specta::specta]
 fn delete_server_config(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
 ) -> Result<(), String> {
     let conn = ctx.db.lock().map_err(|e| e.to_string())?;
@@ -61,7 +67,7 @@ fn delete_server_config(
 #[tauri::command]
 #[specta::specta]
 fn add_client_to_server(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     auth_server_id: i64,
 ) -> Result<(), String> {
     let conn = ctx.db.lock().map_err(|e| e.to_string())?;
@@ -71,7 +77,7 @@ fn add_client_to_server(
 #[tauri::command]
 #[specta::specta]
 fn delete_client(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
 ) -> Result<(), String> {
     let conn = ctx.db.lock().map_err(|e| e.to_string())?;
@@ -81,16 +87,17 @@ fn delete_client(
 #[tauri::command]
 #[specta::specta]
 fn get_client_configs(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
 ) -> Result<Vec<auth_client::ClientConfig>, String> {
     let conn = ctx.db.lock().map_err(|e| e.to_string())?;
+    ctx.remember_secrets(&conn);
     auth_client::get_all(&conn)
 }
 
 #[tauri::command]
 #[specta::specta]
 fn create_client_config(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     config: auth_client::ClientConfigInput,
 ) -> Result<(), String> {
     let conn = ctx.db.lock().map_err(|e| e.to_string())?;
@@ -100,7 +107,7 @@ fn create_client_config(
 #[tauri::command]
 #[specta::specta]
 fn update_client_config(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
     config: auth_client::ClientConfigInput,
 ) -> Result<(), String> {
@@ -111,7 +118,7 @@ fn update_client_config(
 #[tauri::command]
 #[specta::specta]
 fn delete_client_config(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
 ) -> Result<(), String> {
     actions::delete_client_config(&ctx, id)
@@ -120,7 +127,7 @@ fn delete_client_config(
 #[tauri::command]
 #[specta::specta]
 fn update_server_settings(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
     settings: auth_server::ServerSettingsInput,
 ) -> Result<(), String> {
@@ -131,7 +138,7 @@ fn update_server_settings(
 #[tauri::command]
 #[specta::specta]
 fn add_user_to_server(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     server_id: i64,
     username: String,
     password: String,
@@ -144,7 +151,7 @@ fn add_user_to_server(
 #[tauri::command]
 #[specta::specta]
 fn update_user(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
     password: String,
     user_data: String,
@@ -156,7 +163,7 @@ fn update_user(
 #[tauri::command]
 #[specta::specta]
 fn delete_user(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
 ) -> Result<(), String> {
     let conn = ctx.db.lock().map_err(|e| e.to_string())?;
@@ -167,32 +174,29 @@ fn delete_user(
 #[specta::specta]
 fn start_server(
     app_handle: tauri::AppHandle,
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
 ) -> Result<(), String> {
-    let mut running = ctx.running.lock().map_err(|e| e.to_string())?;
-    auth_server::start(&ctx.db, &mut running, id, app_handle)
+    actions::start_server(&ctx, id, Some(app_handle))
 }
 
 #[tauri::command]
 #[specta::specta]
 fn stop_server(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
 ) -> Result<(), String> {
-    let mut running = ctx.running.lock().map_err(|e| e.to_string())?;
-    auth_server::stop(&mut running, id)
+    actions::stop_server(&ctx, id)
 }
 
 #[tauri::command]
 #[specta::specta]
 fn restart_server(
     app_handle: tauri::AppHandle,
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
 ) -> Result<(), String> {
-    let mut running = ctx.running.lock().map_err(|e| e.to_string())?;
-    auth_server::restart(&ctx.db, &mut running, id, app_handle)
+    actions::restart_server(&ctx, id, Some(app_handle))
 }
 
 #[tauri::command]
@@ -203,26 +207,26 @@ fn get_callback_url() -> String {
 
 #[tauri::command]
 #[specta::specta]
-async fn authorize_client(ctx: tauri::State<'_, AppContext>, id: i64) -> Result<auth_client::AuthResponse, String> {
+async fn authorize_client(ctx: tauri::State<'_, Arc<AppContext>>, id: i64) -> Result<auth_client::AuthResponse, String> {
     actions::authorize(&ctx, id).await
 }
 
 #[tauri::command]
 #[specta::specta]
-async fn refresh_token(ctx: tauri::State<'_, AppContext>, id: i64) -> Result<auth_client::AuthResponse, String> {
+async fn refresh_token(ctx: tauri::State<'_, Arc<AppContext>>, id: i64) -> Result<auth_client::AuthResponse, String> {
     actions::refresh(&ctx, id).await
 }
 
 #[tauri::command]
 #[specta::specta]
-fn cancel_authorization(ctx: tauri::State<'_, AppContext>, id: i64) -> Result<(), String> {
+fn cancel_authorization(ctx: tauri::State<'_, Arc<AppContext>>, id: i64) -> Result<(), String> {
     auth_client::cancel(&ctx.pending, id)
 }
 
 #[tauri::command]
 #[specta::specta]
 async fn fetch_server_metadata(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     issuer_url: String,
     resource_url: String,
     resource_kind: discovery::ResourceKind,
@@ -233,7 +237,7 @@ async fn fetch_server_metadata(
 #[tauri::command]
 #[specta::specta]
 async fn call_resource(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
     access_token: String,
 ) -> Result<auth_client::AuthResponse, String> {
@@ -243,7 +247,7 @@ async fn call_resource(
 #[tauri::command]
 #[specta::specta]
 async fn probe_mcp(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
     access_token: String,
 ) -> Result<mcp_probe::ProbeReport, String> {
@@ -253,7 +257,7 @@ async fn probe_mcp(
 #[tauri::command]
 #[specta::specta]
 async fn register_client(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     registration_endpoint: String,
     client_name: String,
     scopes: String,
@@ -265,10 +269,34 @@ async fn register_client(
 #[tauri::command]
 #[specta::specta]
 async fn verify_client_document(
-    ctx: tauri::State<'_, AppContext>,
+    ctx: tauri::State<'_, Arc<AppContext>>,
     id: i64,
 ) -> Result<Vec<client_registration::CheckResult>, String> {
     actions::verify_client_document(&ctx, id).await
+}
+
+#[tauri::command]
+#[specta::specta]
+fn get_control_mcp_status(control: tauri::State<'_, ControlMcp>) -> Result<ControlMcpStatus, String> {
+    control.status()
+}
+
+#[tauri::command]
+#[specta::specta]
+fn set_control_mcp_enabled(control: tauri::State<'_, ControlMcp>, enabled: bool) -> Result<ControlMcpChange, String> {
+    control.set_enabled(enabled)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn set_control_mcp_port(control: tauri::State<'_, ControlMcp>, port: u16) -> Result<ControlMcpStatus, String> {
+    control.set_port(port)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn replace_control_mcp_key(control: tauri::State<'_, ControlMcp>) -> Result<ControlMcpChange, String> {
+    control.replace_key()
 }
 
 /// Single source for the command list and event types, shared by the invoke
@@ -301,6 +329,10 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             probe_mcp,
             register_client,
             verify_client_document,
+            get_control_mcp_status,
+            set_control_mcp_enabled,
+            set_control_mcp_port,
+            replace_control_mcp_key,
         ])
         .events(tauri_specta::collect_events![
             oauth_server::ResourceAccessInfo,
@@ -352,12 +384,23 @@ pub fn run() {
         .expect("failed to initialize database");
       let runtime = tokio::runtime::Runtime::new()
           .expect("failed to create tokio runtime");
-      app.manage(AppContext::new(conn, RunningServers::new(runtime)));
+      let ctx = Arc::new(AppContext::new(conn, RunningServers::new(runtime)));
+      let control = ControlMcp::new(ctx.clone())?;
+      control.start_if_enabled();
+      app.manage(ctx);
+      app.manage(control);
 
       Ok(())
     })
-    .run(tauri::generate_context!())
-    .expect("error while running tauri application");
+    .build(tauri::generate_context!())
+    .expect("error while running tauri application")
+    .run(|app, event| {
+      if let tauri::RunEvent::Exit = event {
+        if let Some(control) = app.try_state::<ControlMcp>() {
+          control.stop();
+        }
+      }
+    });
 }
 
 #[cfg(test)]

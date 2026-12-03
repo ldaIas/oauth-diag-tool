@@ -1,12 +1,12 @@
 // Copyright 2026 Sam Sovereign
 // SPDX-License-Identifier: Apache-2.0
 
-//! The operations behind the client-side Tauri commands, independent of Tauri so that other
-//! callers in the app can run them too. Each one records its outcome, failures included, in
-//! the results store; recording never changes what the caller gets back.
+//! The operations behind the Tauri commands that other callers in the app can run too: the
+//! client operations, and starting and stopping servers. Each client operation records its
+//! outcome, failures included, in the results store; recording never changes what the caller gets back.
 //!
-//! Lock order: the database, then `running`, then the results and token stores. No lock is held
-//! across an await.
+//! Lock order: the database, then `running`, then the results, token and secret stores. No lock
+//! is held across an await, or while waiting for a server to stop.
 
 use rusqlite::Connection;
 use std::collections::HashMap;
@@ -19,6 +19,7 @@ use crate::client_registration::{self, CheckResult, RegistrationMode, TokenAuthM
 use crate::discovery::{self, DiscoveryFailure, ResourceKind, ServerMetadataResponse};
 use crate::mcp_probe::{self, ProbeReport};
 use crate::redact::{self, Redactor};
+use crate::secrets::{self, SecretMemory};
 use crate::results::{OperationKind, Recorder, ResultStore, StoredOutcome, StoredText};
 
 /// The app's shared state.
@@ -28,6 +29,7 @@ pub struct AppContext {
     pub pending: PendingAuthorizations,
     pub results: ResultStore,
     pub access_tokens: AccessTokens,
+    secret_memory: SecretMemory,
 }
 
 impl AppContext {
@@ -38,12 +40,28 @@ impl AppContext {
             pending: Arc::new(Mutex::new(HashMap::new())),
             results: ResultStore::default(),
             access_tokens: AccessTokens::default(),
+            secret_memory: SecretMemory::default(),
         }
     }
 
-    fn with_db<T>(&self, work: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+    pub fn with_db<T>(&self, work: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         work(&conn)
+    }
+
+    /// Every secret the app holds or has held since it started.
+    pub fn known_secrets(&self, conn: &Connection) -> Result<Vec<String>, String> {
+        let mut current = secrets::stored(conn).map_err(|e| e.to_string())?;
+        current.extend(self.access_tokens.all());
+        Ok(self.secret_memory.add(current))
+    }
+
+    /// Called when the UI reads a list, which it does after every edit, so that each value is
+    /// seen before the next edit can replace it.
+    pub fn remember_secrets(&self, conn: &Connection) {
+        if let Err(e) = self.known_secrets(conn) {
+            log::warn!("could not collect the secrets to hide: {}", e);
+        }
     }
 }
 
@@ -54,18 +72,18 @@ struct KnownSecrets(Vec<String>);
 impl KnownSecrets {
     fn add_config(&mut self, config: &ResolvedClientConfig) {
         self.0.push(config.client_secret.clone());
-        let secret_params = config.extra_params.iter().filter(|(name, _)| redact::is_secret_name(name));
-        self.0.extend(secret_params.map(|(_, value)| value.clone()));
+        self.0.extend(config.extra_params.iter().flat_map(|(name, value)| secrets::in_param(name, value)));
+        for url in [&config.authorization_url, &config.token_url, &config.resource_url, &config.mcp_url] {
+            self.0.extend(secrets::in_url(url));
+        }
     }
 
-    /// What the config holds right now; an operation may have started with older values.
-    fn add_current(&mut self, ctx: &AppContext, id: i64) {
-        let _ = ctx.with_db(|conn| {
-            self.add_config(&auth_client::lookup_config(conn, id)?);
-            self.0.push(auth_client::lookup_refresh_token(conn, id)?);
-            Ok(())
-        });
-        self.0.extend(ctx.access_tokens.get(id));
+    /// What the whole app holds right now; an operation may have started with older values, and
+    /// its output can mention another config's.
+    fn add_current(&mut self, ctx: &AppContext) {
+        if let Ok(current) = ctx.with_db(|conn| ctx.known_secrets(conn)) {
+            self.0.extend(current);
+        }
     }
 }
 
@@ -79,7 +97,7 @@ fn record(
     issued_token: Option<String>,
     outcome: impl FnOnce(&Recorder) -> StoredOutcome,
 ) {
-    secrets.add_current(ctx, id);
+    secrets.add_current(ctx);
     let redactor = Redactor::new(&secrets.0);
     let outcome = outcome(&Recorder(&redactor));
     let _ = ctx.with_db(|conn| {
@@ -122,6 +140,32 @@ pub fn delete_client_config(ctx: &AppContext, id: i64) -> Result<(), String> {
         ctx.access_tokens.remove(id);
         Ok(())
     })
+}
+
+/// The database lock is taken before `running`, and the port is bound under both, so a server
+/// deleted meanwhile cannot be left running. Not for async code: it blocks.
+pub fn start_server(ctx: &AppContext, id: i64, app_handle: Option<tauri::AppHandle>) -> Result<(), String> {
+    ctx.with_db(|conn| {
+        let mut running = ctx.running.lock().map_err(|e| e.to_string())?;
+        auth_server::start(&ctx.db, conn, &mut running, id, app_handle)
+    })
+}
+
+/// Returns once the port is free. Not for async code: it blocks.
+pub fn stop_server(ctx: &AppContext, id: i64) -> Result<(), String> {
+    let stopping = {
+        let mut running = ctx.running.lock().map_err(|e| e.to_string())?;
+        auth_server::begin_stop(&mut running, id)?
+    };
+    stopping.wait();
+    Ok(())
+}
+
+/// Stops the server and starts it again with its saved settings. If the start fails the server
+/// stays stopped and the error says why.
+pub fn restart_server(ctx: &AppContext, id: i64, app_handle: Option<tauri::AppHandle>) -> Result<(), String> {
+    stop_server(ctx, id)?;
+    start_server(ctx, id, app_handle)
 }
 
 /// Fails early, with the fix, when a request to this machine cannot succeed. This matters most
@@ -295,8 +339,10 @@ pub async fn register_client(
     let body = client_registration::registration_request(client_name, &auth_client::callback_url(), token_auth_method, scopes);
     let result = client_registration::register_client(registration_endpoint, &body).await;
 
-    let secrets = result.as_ref().map(|response| redact::secrets_in_json(&response.body)).unwrap_or_default();
-    let redactor = Redactor::new(&secrets);
+    let mut secrets = KnownSecrets(result.as_ref().map(|response| redact::secrets_in_json(&response.body)).unwrap_or_default());
+    secrets.0.extend(secrets::in_url(registration_endpoint));
+    secrets.add_current(ctx);
+    let redactor = Redactor::new(&secrets.0);
     let recorder = Recorder(&redactor);
     let outcome = match &result {
         Ok(response) => recorder.response(response),
@@ -313,7 +359,10 @@ pub async fn discover(
     issuer_url: &str,
 ) -> Result<ServerMetadataResponse, DiscoveryFailure> {
     let result = discovery::discover(resource_url, kind, issuer_url).await;
-    let redactor = Redactor::new(Vec::<String>::new());
+    let mut secrets = KnownSecrets(secrets::in_url(issuer_url));
+    secrets.0.extend(secrets::in_url(resource_url));
+    secrets.add_current(ctx);
+    let redactor = Redactor::new(&secrets.0);
     let recorder = Recorder(&redactor);
     let target = if resource_url.trim().is_empty() { issuer_url } else { resource_url };
     ctx.results.add(None, OperationKind::Discovery, recorder.text(target), recorder.discovery(&result));
@@ -329,8 +378,6 @@ mod tests {
     use serde_json::{json, Value};
     use std::future::Future;
 
-    /// Runs outside an async context at the end, because `RunningServers` owns a runtime and
-    /// those must not be dropped inside one.
     fn run<F: Future<Output = ()> + 'static>(test: impl FnOnce(Arc<AppContext>) -> F) {
         let ctx = Arc::new(AppContext::new(
             crate::db::open_test_connection(),
@@ -596,6 +643,98 @@ mod tests {
             assert!(serde_json::to_string(&results).unwrap().contains("new-client"));
             assert_no_secrets(&ctx, 0);
         });
+    }
+
+    #[test]
+    fn results_hide_secrets_of_other_configs_and_unlisted_params() {
+        run(|ctx| async move {
+            let base = serve(Router::new().route("/token", replying(json!({ "note": "saw plantedsecret01 and plantedpin77" })))).await;
+            let id = create(&ctx, &input(&base));
+            let extra = json!({ "x_pin": "plantedpin77" }).to_string();
+            let other = create(&ctx, &ClientConfigInput { client_secret: "unrelated-value-1".into(), extra_params: extra, ..input(&base) });
+            authorize(&ctx, id).await.unwrap();
+            authorize(&ctx, other).await.unwrap();
+            assert_no_secrets(&ctx, id);
+            assert_no_secrets(&ctx, other);
+        });
+    }
+
+    #[test]
+    fn the_last_reference_can_be_dropped_in_async_code() {
+        let ctx = Arc::new(AppContext::new(
+            crate::db::open_test_connection(),
+            RunningServers::new(tokio::runtime::Runtime::new().unwrap()),
+        ));
+        tokio::runtime::Runtime::new().unwrap().block_on(async move { drop(ctx) });
+    }
+
+    fn server_on_free_port(ctx: &AppContext) -> (i64, u16) {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let url = format!("http://localhost:{port}");
+        let id = ctx.with_db(|conn| auth_server::create(conn, "s", &url, &format!("{url}/token"))).unwrap();
+        (id, port)
+    }
+
+    fn eventually(what: &str, condition: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out: {what}");
+    }
+
+    #[test]
+    fn starting_a_server_waits_for_the_database_before_taking_running() {
+        let ctx = Arc::new(AppContext::new(
+            crate::db::open_test_connection(),
+            RunningServers::new(tokio::runtime::Runtime::new().unwrap()),
+        ));
+        let (id, _) = server_on_free_port(&ctx);
+        let conn = ctx.db.lock().unwrap();
+        let thread_ctx = ctx.clone();
+        let starting = std::thread::spawn(move || start_server(&thread_ctx, id, None));
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(ctx.running.try_lock().is_ok(), "a reader holding the database could not finish");
+        }
+        assert!(!auth_server::get_all(&conn, &ctx.running.lock().unwrap()).unwrap()[0].running);
+        drop(conn);
+        starting.join().unwrap().unwrap();
+        assert!(ctx.running.lock().unwrap().is_running(&id));
+        restart_server(&ctx, id, None).unwrap();
+        stop_server(&ctx, id).unwrap();
+        assert_eq!(stop_server(&ctx, id).unwrap_err(), "Server is not running");
+    }
+
+    #[test]
+    fn stopping_a_server_does_not_hold_running_while_requests_need_the_database() {
+        use std::io::Write;
+        let ctx = Arc::new(AppContext::new(
+            crate::db::open_test_connection(),
+            RunningServers::new(tokio::runtime::Runtime::new().unwrap()),
+        ));
+        let (id, port) = server_on_free_port(&ctx);
+        start_server(&ctx, id, None).unwrap();
+        let conn = ctx.db.lock().unwrap();
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let body = "grant_type=client_credentials&client_id=c&client_secret=s";
+        write!(
+            stream,
+            "POST /token HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let thread_ctx = ctx.clone();
+        let stopping = std::thread::spawn(move || stop_server(&thread_ctx, id));
+        eventually("the server leaves the running list", || ctx.running.try_lock().is_ok_and(|r| !r.is_running(&id)));
+        assert!(!stopping.is_finished(), "the open request should still hold the stop up");
+        assert!(ctx.running.try_lock().is_ok());
+        drop(conn);
+        drop(stream);
+        stopping.join().unwrap().unwrap();
     }
 
     #[test]

@@ -147,15 +147,20 @@ struct RunningServer {
 
 pub struct RunningServers {
     servers: HashMap<i64, RunningServer>,
-    pub runtime: tokio::runtime::Runtime,
+    /// Present until drop.
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl RunningServers {
     pub fn new(runtime: tokio::runtime::Runtime) -> Self {
         Self {
             servers: HashMap::new(),
-            runtime,
+            runtime: Some(runtime),
         }
+    }
+
+    pub fn handle(&self) -> tokio::runtime::Handle {
+        self.runtime.as_ref().expect("the runtime lives until drop").handle().clone()
     }
 
     pub fn is_running(&self, id: &i64) -> bool {
@@ -170,6 +175,10 @@ impl Drop for RunningServers {
             log::info!("Stopping server id={}", id);
             let _ = server.shutdown_tx.send(());
             server.handle.abort();
+        }
+        // A blocking shutdown panics when the last owner is dropped by async code.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
         }
     }
 }
@@ -605,7 +614,14 @@ pub fn update_settings(conn: &Connection, id: i64, settings: &ServerSettingsInpu
     Ok(())
 }
 
-pub fn start(db: &Arc<Mutex<Connection>>, running: &mut RunningServers, id: i64, app_handle: tauri::AppHandle) -> Result<(), String> {
+/// `conn` is the locked connection of `db`, which the server keeps for its requests.
+pub fn start(
+    db: &Arc<Mutex<Connection>>,
+    conn: &Connection,
+    running: &mut RunningServers,
+    id: i64,
+    app_handle: Option<tauri::AppHandle>,
+) -> Result<(), String> {
     log::info!("start_server: id={}", id);
 
     if running.is_running(&id) {
@@ -613,7 +629,6 @@ pub fn start(db: &Arc<Mutex<Connection>>, running: &mut RunningServers, id: i64,
     }
 
     let (auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url) = {
-        let conn = db.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare("SELECT auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url FROM server_configs WHERE id = ?1")
             .map_err(|e| e.to_string())?;
@@ -671,7 +686,7 @@ pub fn start(db: &Arc<Mutex<Connection>>, running: &mut RunningServers, id: i64,
         cimd_cache: Default::default(),
         http: crate::cimd::http_client(),
         signing_key,
-        app_handle: Some(app_handle),
+        app_handle,
     };
 
     let router = oauth_server::build_router(server_state);
@@ -680,11 +695,11 @@ pub fn start(db: &Arc<Mutex<Connection>>, running: &mut RunningServers, id: i64,
     // Bind before spawning so a port conflict is reported to the caller
     // instead of being logged from inside the task after "success".
     let listener = running
-        .runtime
+        .handle()
         .block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))
         .map_err(|e| format!("Failed to bind 127.0.0.1:{}: {}", port, e))?;
 
-    let handle = running.runtime.spawn(async move {
+    let handle = running.handle().spawn(async move {
         log::info!("Starting OAuth server on 127.0.0.1:{}", port);
         if let Err(e) = axum::serve(listener, router)
             .with_graceful_shutdown(async { let _ = shutdown_rx.await; })
@@ -699,25 +714,29 @@ pub fn start(db: &Arc<Mutex<Connection>>, running: &mut RunningServers, id: i64,
     Ok(())
 }
 
-pub fn stop(running: &mut RunningServers, id: i64) -> Result<(), String> {
-    log::info!("stop_server: id={}", id);
-    if let Some(server) = running.servers.remove(&id) {
-        // Signal graceful shutdown so the TCP listener is released
-        let _ = server.shutdown_tx.send(());
-        // Wait for the server task to finish so the port is freed
-        let _ = running.runtime.block_on(server.handle);
-        log::info!("server stopped: id={}", id);
-        Ok(())
-    } else {
-        Err("Server is not running".to_string())
+/// A server that was told to stop and has not finished its open requests.
+#[must_use]
+pub struct StoppingServer {
+    id: i64,
+    handle: JoinHandle<()>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl StoppingServer {
+    /// Waits until the port is free. Callers hold no locks: an open request may need the
+    /// database before it can finish.
+    pub fn wait(self) {
+        let _ = self.runtime.block_on(self.handle);
+        log::info!("server stopped: id={}", self.id);
     }
 }
 
-/// Stops the server and starts it again with its saved settings. If the start fails the
-/// server stays stopped and the error says why.
-pub fn restart(db: &Arc<Mutex<Connection>>, running: &mut RunningServers, id: i64, app_handle: tauri::AppHandle) -> Result<(), String> {
-    stop(running, id)?;
-    start(db, running, id, app_handle)
+pub fn begin_stop(running: &mut RunningServers, id: i64) -> Result<StoppingServer, String> {
+    log::info!("stop_server: id={}", id);
+    let server = running.servers.remove(&id).ok_or("Server is not running")?;
+    // Signal graceful shutdown so the TCP listener is released
+    let _ = server.shutdown_tx.send(());
+    Ok(StoppingServer { id, handle: server.handle, runtime: running.handle() })
 }
 
 /// The name of a configured server on `port`, for explaining why nothing answers there.
@@ -823,7 +842,7 @@ mod tests {
     }
 
     fn insert_running(running: &mut RunningServers, id: i64, port: u16, applied: ServerSettingsInput) {
-        let handle = running.runtime.spawn(async {});
+        let handle = running.handle().spawn(async {});
         let (shutdown_tx, _) = oneshot::channel();
         running.servers.insert(id, RunningServer { handle, shutdown_tx, port, applied });
     }
