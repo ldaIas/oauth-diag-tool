@@ -1491,6 +1491,7 @@ fn resource_body(claims: &JwtClaims, user_data: Option<&str>, user_based: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::Net;
     use crate::auth_client::{callback_url, code_exchange_request, post_token_request, refresh_token_flow, AuthResponse, ResolvedClientConfig};
     use crate::client_registration::{self, RegistrationMode, TokenAuthMethod};
     use std::collections::HashSet;
@@ -2388,10 +2389,10 @@ mod tests {
         let redirect = callback_url();
         let code = ts.approve(&config.client_id, &redirect, &challenge()).await.unwrap();
         let request = code_exchange_request(config, &code, &redirect, VERIFIER);
-        let tokens = post_token_request(&config.token_url, &request).await.unwrap();
+        let tokens = post_token_request(&Net::default(), &config.token_url, &request).await.unwrap();
         let body: serde_json::Value = serde_json::from_str(&tokens.body).unwrap();
         let refresh = body["refresh_token"].as_str().expect("offline_access was requested").to_string();
-        let refreshed = refresh_token_flow(config, refresh, None, HashSet::new()).await.unwrap();
+        let refreshed = refresh_token_flow(&Net::default(), config, refresh, None, HashSet::new()).await.unwrap();
         (tokens, refreshed)
     }
 
@@ -2421,7 +2422,7 @@ mod tests {
     async fn client_code_completes_a_dcr_flow_as_a_public_client() {
         let ts = start(|_| {}).await;
         let request = client_registration::registration_request("E2E", &callback_url(), TokenAuthMethod::None, "");
-        let response = client_registration::register_client(&format!("{}/register", ts.base), &request).await.unwrap();
+        let response = client_registration::register_client(&Net::default(), &format!("{}/register", ts.base), &request).await.unwrap();
         assert_eq!(response.status_code, 201, "{}", response.body);
         let registered: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert!(registered.get("client_secret").is_none());
@@ -2437,7 +2438,7 @@ mod tests {
     async fn client_code_completes_a_dcr_flow_as_a_confidential_client_with_basic_auth() {
         let ts = start(|_| {}).await;
         let request = client_registration::registration_request("E2E", &callback_url(), TokenAuthMethod::ClientSecretBasic, "");
-        let response = client_registration::register_client(&format!("{}/register", ts.base), &request).await.unwrap();
+        let response = client_registration::register_client(&Net::default(), &format!("{}/register", ts.base), &request).await.unwrap();
         assert_eq!(response.status_code, 201, "{}", response.body);
         let registered: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         let client_id = registered["client_id"].as_str().unwrap();
@@ -2451,7 +2452,7 @@ mod tests {
         // The same client without its secret is refused, so the flow above did authenticate.
         let secretless = e2e_client(&ts, client_id, secret, RegistrationMode::Dcr, TokenAuthMethod::None);
         let code = ts.approve(client_id, &callback_url(), &challenge()).await.unwrap();
-        let refused = post_token_request(&secretless.token_url, &code_exchange_request(&secretless, &code, &callback_url(), VERIFIER))
+        let refused = post_token_request(&Net::default(), &secretless.token_url, &code_exchange_request(&secretless, &code, &callback_url(), VERIFIER))
             .await
             .unwrap();
         assert_eq!(refused.status_code, 401, "{}", refused.body);

@@ -18,6 +18,7 @@ mod dcr;
 mod discovery;
 mod mcp;
 mod mcp_probe;
+mod net;
 mod oauth_server;
 mod redact;
 mod results;
@@ -223,7 +224,8 @@ async fn refresh_token(ctx: tauri::State<'_, Arc<AppContext>>, id: i64) -> Resul
 #[tauri::command]
 #[specta::specta]
 fn cancel_authorization(ctx: tauri::State<'_, Arc<AppContext>>, id: i64) -> Result<(), String> {
-    auth_client::cancel(&ctx.pending, id)
+    ctx.pending.cancel(id);
+    Ok(())
 }
 
 #[tauri::command]

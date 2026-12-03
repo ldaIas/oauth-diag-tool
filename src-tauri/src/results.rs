@@ -210,10 +210,9 @@ pub struct ResultStore(Mutex<Entries>);
 impl ResultStore {
     /// Callers adding a result for a config must hold the database lock and have checked that
     /// the config exists; deletion holds the same lock, so entries cannot outlive their config.
-    pub fn add(&self, config_id: Option<i64>, kind: OperationKind, target: StoredText, outcome: StoredOutcome) {
-        let Ok(mut entries) = self.0.lock() else {
-            return;
-        };
+    /// Returns the result's id.
+    pub fn add(&self, config_id: Option<i64>, kind: OperationKind, target: StoredText, outcome: StoredOutcome) -> u64 {
+        let mut entries = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         entries.last_id += 1;
         let result = StoredResult {
             id: entries.last_id,
@@ -229,6 +228,7 @@ impl ResultStore {
         };
         list.push_front(result);
         list.truncate(MAX_RESULTS);
+        entries.last_id
     }
 
     pub fn get(&self, id: u64) -> Option<StoredResult> {
