@@ -227,7 +227,8 @@ fn validated_name(config: &ClientConfigInput) -> Result<&str, String> {
     Ok(name)
 }
 
-pub fn create(conn: &Connection, config: &ClientConfigInput) -> Result<(), String> {
+/// Returns the new config's id.
+pub fn create(conn: &Connection, config: &ClientConfigInput) -> Result<i64, String> {
     let name = validated_name(config)?;
     log::info!("create_client_config: name={}", name);
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -239,17 +240,18 @@ pub fn create(conn: &Connection, config: &ClientConfigInput) -> Result<(), Strin
         log::error!("failed to insert client config: {}", e);
         e.to_string()
     })?;
+    let id = tx.last_insert_rowid();
     // The local document URL contains the row id, so it can only be written after the insert.
-    if let Some(client_id) = local_client_id(tx.last_insert_rowid(), config) {
+    if let Some(client_id) = local_client_id(id, config) {
         tx.execute(
             "UPDATE oauth_client_configs SET client_id = ?1 WHERE id = ?2",
-            rusqlite::params![client_id, tx.last_insert_rowid()],
+            rusqlite::params![client_id, id],
         )
         .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     log::info!("client config inserted successfully");
-    Ok(())
+    Ok(id)
 }
 
 pub fn update(conn: &Connection, id: i64, config: &ClientConfigInput) -> Result<(), String> {
@@ -281,6 +283,15 @@ pub fn delete(conn: &Connection, id: i64) -> Result<(), String> {
     })?;
     log::info!("client config deleted successfully");
     Ok(())
+}
+
+pub fn exists(conn: &Connection, id: i64) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM oauth_client_configs WHERE id = ?1)",
+        rusqlite::params![id],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn callback_url() -> String {
@@ -495,14 +506,18 @@ fn generate_pkce() -> (String, String) {
     (code_verifier, code_challenge)
 }
 
+/// The flow's one-time secrets (code verifier and authorization code) are added to `secrets`, so
+/// the caller can hide them in whatever it keeps of the outcome.
 pub async fn authorize_code_flow(
     config: ResolvedClientConfig,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    secrets: &mut Vec<String>,
 ) -> Result<AuthResponse, String> {
     let disabled = &config.disabled_params;
     let state_param = uuid::Uuid::new_v4().to_string();
 
     let (code_verifier, code_challenge) = generate_pkce();
+    secrets.push(code_verifier.clone());
     log::info!("PKCE: generated code_verifier and code_challenge (S256)");
 
     let redirect_uri = callback_url();
@@ -605,6 +620,7 @@ pub async fn authorize_code_flow(
         }
     };
     log::info!("Received auth code, exchanging for tokens");
+    secrets.push(code.clone());
 
     // The listener stays up through the exchange: the authorization server may re-fetch
     // the client metadata document while it handles the token request.
@@ -957,6 +973,26 @@ mod tests {
         assert!(create(&conn, &unnamed).is_err());
         create(&conn, &sample_input()).unwrap();
         assert!(update(&conn, 1, &unnamed).is_err());
+    }
+
+    #[test]
+    fn create_returns_the_new_id() {
+        let conn = crate::db::open_test_connection();
+        let local = ClientConfigInput {
+            registration_mode: RegistrationMode::Cimd,
+            serve_client_metadata: true,
+            ..sample_input()
+        };
+        let first = create(&conn, &sample_input()).unwrap();
+        let second = create(&conn, &local).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(lookup_config(&conn, second).unwrap().client_id, client_registration::local_document_url(second));
+
+        delete(&conn, second).unwrap();
+        assert!(exists(&conn, first).unwrap());
+        assert!(!exists(&conn, second).unwrap());
+        let third = create(&conn, &sample_input()).unwrap();
+        assert!(third > second, "ids of deleted configs must not be reused");
     }
 
     #[cfg(unix)]
