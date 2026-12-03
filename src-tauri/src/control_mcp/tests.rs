@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! End-to-end tests over real loopback HTTP. Those of the tools that change something are in
-//! `tests/write.rs`.
+//! `tests/write.rs`, and those of the tools that send requests in `tests/runs.rs`.
 
+mod runs;
 mod write;
 
 use serde_json::{json, Value};
@@ -102,7 +103,10 @@ struct App {
 
 impl App {
     fn stopped() -> Self {
-        let ctx = context();
+        Self::stopped_with(context())
+    }
+
+    fn stopped_with(ctx: Arc<AppContext>) -> Self {
         let notices = Arc::new(Notices::default());
         let control = ControlMcp::new(ctx.clone(), notices.clone()).unwrap();
         let port = free_port();
@@ -111,7 +115,11 @@ impl App {
     }
 
     fn started() -> Self {
-        let mut app = Self::stopped();
+        Self::started_with(context())
+    }
+
+    fn started_with(ctx: Arc<AppContext>) -> Self {
+        let mut app = Self::stopped_with(ctx);
         let change = app.control.set_enabled(true).unwrap();
         assert_eq!(change.status.run, ControlMcpRun::Running);
         app.key = change.new_key.expect("the first start makes a key");

@@ -143,7 +143,7 @@ fn in_full_control_the_tools_are_listed_with_strict_schemas() {
     assert_eq!(find("get_approval")["annotations"]["readOnlyHint"], true);
     assert_eq!(find("list_servers")["annotations"]["readOnlyHint"], true);
     let names: Vec<_> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    for word in ["delete", "approve", "deny", "login", "authorize", "refresh", "probe", "user"] {
+    for word in ["delete", "approve", "deny", "authorize", "register", "user"] {
         assert!(!names.iter().any(|name| name.contains(word) && *name != "get_approval"), "{word}: {names:?}");
     }
     let instructions = app.rpc("initialize", json!({ "protocolVersion": "2025-06-18" }))["instructions"].as_str().unwrap().to_string();
