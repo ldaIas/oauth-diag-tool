@@ -38,5 +38,5 @@ export function moreWaitingText(count: number): string | null {
   if (others <= 0) {
     return null;
   }
-  return others === 1 ? "1 more change is waiting." : `${others} more changes are waiting.`;
+  return others === 1 ? "1 more request is waiting." : `${others} more requests are waiting.`;
 }

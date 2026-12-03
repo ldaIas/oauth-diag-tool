@@ -2,14 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useEffect, useRef, useState } from "react";
-import type { AuthResponse, CheckResult, DiscoveryStep, ProbeReport, ServerMetadataResponse } from "../bindings";
+import {
+  events,
+  type AuthResponse,
+  type CheckResult,
+  type ControlMcpNotice,
+  type DiscoveryStep,
+  type ProbeReport,
+  type RunKind,
+  type ServerMetadataResponse,
+  type ToolRunOutcome,
+} from "../bindings";
 import { findAccessToken } from "../lib/accessToken";
-import { extractRefreshToken, type AuthOutcome } from "../lib/authResult";
+import { extractRefreshToken, toAuthOutcome, type AuthOutcome } from "../lib/authResult";
 import { mergeMetadata, type MetadataSource } from "../lib/clientConfigForm";
 import { toggleDisabled, toggleMember, withMember } from "../lib/collections";
 import type { ParsedClientConfig } from "../lib/types";
 import { countOf } from "../lib/toolChanges";
-import { useAppState } from "../state";
+import { recordToolRun, toolLoadingLabel, type ToolRun, type ToolRuns } from "../lib/toolRuns";
+import { listenTo, useAppState } from "../state";
 
 export type AuthState =
   | { kind: "idle" }
@@ -61,6 +72,11 @@ function outcomeToState(outcome: AuthOutcome): AuthState {
   return outcome.kind === "failure" ? { kind: "error", error: outcome.error } : { kind: "done", response: outcome.response };
 }
 
+/** For a run that ended without an answer. */
+function endedState(outcome: ToolRunOutcome): { kind: "idle" } | { kind: "error"; error: string } {
+  return outcome.kind === "failed" ? { kind: "error", error: outcome.error } : IDLE;
+}
+
 interface IssuedToken {
   response: AuthResponse;
   /** How often AI tools had cleared the config's tokens when it arrived. */
@@ -82,6 +98,8 @@ export interface ClientConfigListUi {
   resourceState(configId: number): ResourceState;
   probeState(configId: number): ProbeState;
   verifyState(configId: number): VerifyState;
+  /** The newest login or test an AI tool ran with this config. */
+  toolRun(configId: number): ToolRun | null;
   isExpanded(section: ExpandableSection, configId: number): boolean;
   toggleSection(section: ExpandableSection, configId: number): void;
   /** Persists the config immediately, like every other per-config toggle. */
@@ -113,7 +131,7 @@ const NO_EXPANDED: Record<ExpandableSection, ReadonlySet<number>> = {
  * in-flight auth and metadata results still land while the form replaces the list.
  */
 export function useClientConfigListUi(): ClientConfigListUi {
-  const { api, clientConfigs, toolChanges, patchClientConfig } = useAppState();
+  const { api, clientConfigs, toolChanges, patchClientConfig, showError } = useAppState();
   // Async results need the newest counts.
   const latestToolChanges = useRef(toolChanges);
   useEffect(() => {
@@ -126,6 +144,7 @@ export function useClientConfigListUi(): ClientConfigListUi {
   const [probeStates, setProbeStates] = useState<Readonly<Record<number, ProbeState>>>({});
   const [verifyStates, setVerifyStates] = useState<Readonly<Record<number, VerifyState>>>({});
   const [expanded, setExpanded] = useState(NO_EXPANDED);
+  const [toolRuns, setToolRuns] = useState<ToolRuns>({});
   const [search, setSearch] = useState("");
   const [expandedCards, setExpandedCards] = useState<ReadonlySet<number>>(new Set());
 
@@ -192,6 +211,82 @@ export function useClientConfigListUi(): ClientConfigListUi {
     applyAuthOutcome(configId, await call(configId));
   }
 
+  function showToolRunStart(configId: number, kind: RunKind, opensBrowser: boolean) {
+    switch (kind) {
+      case "login":
+      case "refresh":
+        setAuthState(configId, { kind: "loading", label: toolLoadingLabel(kind, opensBrowser) });
+        expand("results", configId);
+        break;
+      case "callResource":
+        setResourceState(configId, { kind: "loading" });
+        expand("resource", configId);
+        break;
+      case "probeMcp":
+        setProbeState(configId, { kind: "loading" });
+        expand("probe", configId);
+        break;
+      case "verifyDocument":
+        setVerifyState(configId, { kind: "loading" });
+        expand("verify", configId);
+        break;
+      case "discover":
+        break;
+      default: {
+        const exhaustive: never = kind;
+        return exhaustive;
+      }
+    }
+    if (opensBrowser) {
+      // The Cancel button is on the open card.
+      setExpandedCards((prev) => withMember(prev, configId));
+    }
+  }
+
+  function showToolRunEnd(configId: number, kind: RunKind, outcome: ToolRunOutcome) {
+    switch (kind) {
+      case "login":
+      case "refresh":
+        if (outcome.kind === "response") {
+          applyAuthOutcome(configId, toAuthOutcome({ status: "ok", data: outcome.response }));
+        } else {
+          applyAuthOutcome(configId, { kind: "failure", error: outcome.kind === "failed" ? outcome.error : "Authorization cancelled" });
+        }
+        break;
+      case "callResource":
+        setResourceState(configId, outcome.kind === "response" ? outcomeToState(toAuthOutcome({ status: "ok", data: outcome.response })) : endedState(outcome));
+        break;
+      case "probeMcp":
+        setProbeState(configId, outcome.kind === "probe" ? { kind: "done", report: outcome.report } : endedState(outcome));
+        break;
+      case "verifyDocument":
+        setVerifyState(configId, outcome.kind === "checks" ? { kind: "done", checks: outcome.checks } : endedState(outcome));
+        break;
+      case "discover":
+        break;
+      default: {
+        const exhaustive: never = kind;
+        return exhaustive;
+      }
+    }
+    void api.loadClientConfigs();
+  }
+
+  function showToolRun(notice: ControlMcpNotice) {
+    setToolRuns((prev) => recordToolRun(prev, notice));
+    if (notice.kind === "runStarted") {
+      showToolRunStart(notice.configId, notice.runKind, notice.opensBrowser);
+    } else if (notice.kind === "runFinished") {
+      showToolRunEnd(notice.configId, notice.runKind, notice.outcome);
+    }
+  }
+
+  const latestShowToolRun = useRef(showToolRun);
+  useEffect(() => {
+    latestShowToolRun.current = showToolRun;
+  });
+  useEffect(() => listenTo("control-mcp-notice", events.controlMcpNotice, (notice) => latestShowToolRun.current(notice), showError), [showError]);
+
   return {
     search,
     setSearch,
@@ -214,6 +309,7 @@ export function useClientConfigListUi(): ClientConfigListUi {
     resourceState: (configId) => resourceStates[configId] ?? IDLE,
     probeState: (configId) => probeStates[configId] ?? IDLE,
     verifyState: (configId) => verifyStates[configId] ?? IDLE,
+    toolRun: (configId) => toolRuns[configId] ?? null,
     isExpanded: (section, configId) => expanded[section].has(configId),
     toggleSection(section, configId) {
       setExpanded((prev) => ({ ...prev, [section]: toggleMember(prev[section], configId) }));

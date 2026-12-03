@@ -32,6 +32,8 @@ export function recordToolChange(changes: ToolChanges, notice: ControlMcpNotice)
         clearedTokens: notice.tokensCleared ? plusOne(changes.clearedTokens, notice.configId) : changes.clearedTokens,
       };
     case "approvals":
+    case "runStarted":
+    case "runFinished":
       return changes;
     default: {
       const exhaustive: never = notice;

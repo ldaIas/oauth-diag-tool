@@ -46,7 +46,7 @@ interface Listenable<T> {
 }
 
 /** Subscribes to a typed event and returns the cleanup; listen failures go to `onError`. */
-function listenTo<T>(
+export function listenTo<T>(
   name: string,
   event: Listenable<T>,
   handler: (payload: T) => void,
@@ -151,6 +151,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           break;
         case "approvals":
           void reloadApprovals();
+          break;
+        case "runStarted":
+        case "runFinished":
+          // useClientConfigListUi shows these.
           break;
         default: {
           const exhaustive: never = notice;
