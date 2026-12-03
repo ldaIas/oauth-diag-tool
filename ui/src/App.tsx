@@ -6,6 +6,7 @@ import { ClientConfigForm } from "./components/ClientConfigForm";
 import { ClientConfigList } from "./components/ClientConfigList";
 import { ServerForm } from "./components/ServerForm";
 import { ServerList } from "./components/ServerList";
+import { SettingsMenu } from "./components/SettingsMenu";
 import { useClientConfigListUi } from "./hooks/useClientConfigListUi";
 import { useServerListUi } from "./hooks/useServerListUi";
 import type { DiscoveryStep } from "./bindings";
@@ -171,6 +172,7 @@ function Shell() {
       <div className="header">
         <span className="header-title">OAuth Diagnostic</span>
         <span className="header-subtitle">authorization server and client manager</span>
+        <SettingsMenu />
       </div>
       {lastError !== null && (
         <div className="error-banner">
