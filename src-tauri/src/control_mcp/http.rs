@@ -94,7 +94,8 @@ pub async fn serve(listener: tokio::net::TcpListener, port: u16, access: Arc<Acc
 
 async fn respond(server: &Server, request: Request<Body>) -> Response {
     let mut response = match handle(server, request).await {
-        Ok(response) | Err(response) => response,
+        Ok(response) => response,
+        Err(response) => *response,
     };
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
@@ -102,8 +103,8 @@ async fn respond(server: &Server, request: Request<Body>) -> Response {
     response
 }
 
-fn refuse(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "message": message }))).into_response()
+fn refuse(status: StatusCode, message: &str) -> Box<Response> {
+    Box::new((status, Json(json!({ "message": message }))).into_response())
 }
 
 /// The value of a header that must not be repeated.
@@ -129,7 +130,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(key)
 }
 
-async fn handle(server: &Server, request: Request<Body>) -> Result<Response, Response> {
+async fn handle(server: &Server, request: Request<Body>) -> Result<Response, Box<Response>> {
     if !host_allowed(&request, server.port) {
         return Err(refuse(StatusCode::FORBIDDEN, "This host name is not allowed."));
     }
@@ -177,7 +178,7 @@ async fn handle(server: &Server, request: Request<Body>) -> Result<Response, Res
         Err(_) => return Err(refuse(StatusCode::REQUEST_TIMEOUT, "The request took too long to arrive.")),
     };
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
-        return Err((StatusCode::BAD_REQUEST, Json(mcp::parse_error())).into_response());
+        return Err(Box::new((StatusCode::BAD_REQUEST, Json(mcp::parse_error())).into_response()));
     };
 
     let unavailable = || refuse(StatusCode::SERVICE_UNAVAILABLE, "The app is closing.");
