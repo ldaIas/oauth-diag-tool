@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use super::activity::{self, ActivityOutcome, Call, Link, SubjectKind};
 use super::approvals::{self, Refusal, Status};
 use super::arguments::{self, Args};
 use super::changes::{self, Change, Plan, Target};
@@ -665,6 +666,78 @@ impl ControlTools {
     }
 }
 
+/// The tool as the activity list shows it; what else a caller sends as a name is not kept.
+fn known_name(name: &str) -> Option<&'static str> {
+    const OTHERS: [&str; 9] = [
+        "list_servers",
+        "list_client_configs",
+        "get_client_config",
+        "list_results",
+        "get_result",
+        "explain_field",
+        "get_approval",
+        "get_login_status",
+        "cancel_login",
+    ];
+    let changing = WRITE_TOOLS.iter().map(|tool| tool.name).chain(RUN_TOOLS.iter().map(|tool| tool.name));
+    OTHERS.into_iter().chain(changing).find(|known| *known == name)
+}
+
+fn started_call(name: &str, given: Option<&Value>) -> Call {
+    let id = |field: &str| given?.get(field)?.as_i64();
+    let config = id("configId").map(|id| (SubjectKind::ClientConfig, id));
+    let is_poll = matches!(name, "get_approval" | "get_login_status");
+    let tool = known_name(name);
+    Call {
+        tool: tool.unwrap_or(activity::UNKNOWN_TOOL),
+        outcome: ActivityOutcome::Failed,
+        subject: config.or_else(|| id("serverId").map(|id| (SubjectKind::Server, id))).filter(|_| tool.is_some() && !is_poll),
+        link: None,
+        polled: None,
+        is_poll,
+    }
+}
+
+/// Records the call on drop, also one that panics.
+struct Recording<'a> {
+    tools: &'a ControlTools,
+    call: Call,
+}
+
+impl Recording<'_> {
+    /// Reads only ids and the status of the answer, which the app itself put there.
+    fn finished(&mut self, result: &ToolResult) {
+        let Ok(answer) = result else { return };
+        self.call.outcome = ActivityOutcome::Ok;
+        let id = |value: &Value, field: &str| value.get(field).and_then(Value::as_i64);
+        let config = id(answer, "configId").or_else(|| id(answer.get("result")?, "configId"));
+        let config = config.map(|id| (SubjectKind::ClientConfig, id));
+        let subject = config.or_else(|| id(answer, "serverId").map(|id| (SubjectKind::Server, id)));
+        self.call.subject = self.call.subject.or(subject);
+        let approval = id(answer, "approvalId").map(Link::Approval);
+        let run = id(answer, "runId").map(Link::Run);
+        let runs_or_changes = || WRITE_TOOLS.iter().any(|tool| tool.name == self.call.tool) || RUN_TOOLS.iter().any(|tool| tool.name == self.call.tool);
+        match self.call.tool {
+            "get_approval" => self.call.polled = approval.or(run),
+            "get_login_status" => self.call.polled = run,
+            _ if runs_or_changes() => self.call.link = run.or(approval),
+            _ => {}
+        }
+        if self.call.link.is_some() {
+            self.call.outcome = ActivityOutcome::Running;
+        }
+    }
+}
+
+impl Drop for Recording<'_> {
+    fn drop(&mut self) {
+        let shared = &self.tools.shared;
+        shared.activity.record(self.call.clone());
+        shared.activity.follow(shared, &self.tools.ctx);
+        activity::announce(shared);
+    }
+}
+
 fn run_status_properties() -> Value {
     json!({
         "runId": { "type": "integer", "minimum": 1, "description": "runId from the answer" },
@@ -801,6 +874,7 @@ impl McpServer for ControlTools {
     }
 
     fn call(&self, name: &str, given: Option<&Value>) -> Option<Value> {
+        let mut recording = Recording { tools: self, call: started_call(name, given) };
         let result = match name {
             "list_servers" => arguments(given, &[]).and_then(|_| self.list_servers()),
             "list_client_configs" => arguments(given, &[]).and_then(|_| self.list_client_configs()),
@@ -827,6 +901,7 @@ impl McpServer for ControlTools {
                 self.check_full_control().and_then(|_| write_change(tool, given)).and_then(|change| self.change(&change))
             }
         };
+        recording.finished(&result);
         Some(match result {
             Ok(value) if size(&value) <= MAX_OUTPUT_BYTES => {
                 text_result(serde_json::to_string_pretty(&value).unwrap_or_default(), false)

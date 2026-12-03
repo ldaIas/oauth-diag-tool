@@ -170,6 +170,11 @@ impl Runs {
         })
     }
 
+    /// For the app, whoever started it.
+    pub fn state(&self, id: i64) -> Option<RunState> {
+        self.lock().list.iter().find(|run| run.id == id).map(|run| run.state)
+    }
+
     /// Blocks until the run ends or, with `any_change`, gets further.
     pub fn wait(&self, id: i64, any_change: bool, limit: Duration) {
         let mut entries = self.lock();

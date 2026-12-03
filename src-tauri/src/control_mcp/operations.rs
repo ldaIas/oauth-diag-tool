@@ -24,6 +24,7 @@ use rusqlite::Connection;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::activity::AnnounceOnDrop;
 use super::approvals::{display, ApprovalPrompt, Fingerprint, PromptChange};
 use super::arguments::GRANT_TYPES;
 use super::changes::{self, invalid, quoted, Change, Plan, Step};
@@ -563,6 +564,7 @@ async fn supervise(
 ) {
     let PlannedRun { operation, input, urls, opens_browser, .. } = planned;
     let (run_id, run_kind) = (run.id, operation.kind());
+    let _announce = AnnounceOnDrop(shared.clone());
     let mut finished = operation.config_id().map(|config_id| {
         shared.listener.notify(ControlMcpNotice::RunStarted { run_id, config_id, run_kind, opens_browser });
         FinishedNotice { shared: shared.clone(), run_id, config_id, run_kind, outcome: None }

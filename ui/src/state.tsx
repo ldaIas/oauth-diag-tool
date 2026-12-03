@@ -156,6 +156,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         case "runFinished":
           // useClientConfigListUi shows these.
           break;
+        case "activity":
+          // useControlMcpActivity shows it.
+          break;
         default: {
           const exhaustive: never = notice;
           return exhaustive;
