@@ -69,7 +69,7 @@ Client Configurations let you store and test OAuth client details against any OA
 
 ### Connecting AI Tools
 
-The app has a built-in MCP server that lets AI tools on your computer, such as Claude Code, look at your setup and help explain problems, for example why a login failed. It is off by default and read-only.
+The app has a built-in MCP server that lets AI tools on your computer, such as Claude Code, look at your setup and help explain problems, for example why a login failed. It is off by default. Once on, AI tools can only look, unless you choose **full control**.
 
 **Turning it on:**
 1. Open the settings menu (top right) and turn on **MCP server for AI tools**.
@@ -88,9 +88,20 @@ Other MCP clients can connect to the same URL with the same `Authorization` head
 - Client configurations: names, URLs, client IDs, scopes, and which parameters are sent. Extra parameter values are shown only for common harmless names such as `prompt`.
 - The newest results of logins, refreshes, resource calls, MCP probes, document checks, discovery, and registration, kept in memory until the app closes. This includes what outside servers sent back.
 
+**Full control:** in the settings menu you can let AI tools also change things. They can then create and change client configurations and local servers, add clients to local servers, and start, stop and restart those servers. You can switch back to read-only at any time, and it takes effect at once. After switching, reconnect the AI tool if it does not notice its new tools.
+
+Some changes wait until you approve them in the app:
+- Changes that could send a saved secret or token to a new URL, or send it where it was not sent before. An AI tool can avoid the wait by clearing the saved values instead.
+- Changes to the URLs of a configuration you sign in with, or to the grant type, if you made or edited that configuration.
+- Copying a local server's client secret into a configuration with URLs outside that server.
+- Setting a server's public URL or redirect URL override, changing any setting of a server that has a public URL, and starting a server in a way that newly exposes its public URL.
+- Creating a server on a local port that your saved configurations already send requests to.
+
+The app shows what would change, with the new address in large type. At most three changes wait at once, each for five minutes. An approval covers exactly the change shown. If the settings changed in the meantime, it is refused. Approving and denying is possible only in the app.
+
 **What they cannot see or do:**
 - Client secrets, tokens, authorization codes, passwords, user data, the app's server users, and signing keys. Credentials and unknown query values in URLs are hidden too.
-- They cannot change anything, start servers, run logins, or send requests.
+- They cannot run logins, send requests, or delete anything. In read-only mode they cannot change anything at all.
 
 Hiding works on known secrets, names, and typical shapes. Something secret that looks like ordinary text, such as a short password repeated in an error message or a token inside a URL path, can still be visible. Text from outside servers could also try to mislead an AI tool, so it is labelled as untrusted.
 
