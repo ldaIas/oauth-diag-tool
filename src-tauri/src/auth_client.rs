@@ -1830,6 +1830,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tools_login_opens_no_browser_for_a_bad_address() {
+        let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = opened.clone();
+        let settings = settings(move |_| seen.store(true, std::sync::atomic::Ordering::SeqCst));
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        let mut config = login_config("http://127.0.0.1:1");
+        config.authorization_url = "http://127.0.0.1:1/'+x+'".to_string();
+        assert!(matches!(run_login(config, &settings, cancelled, Net::default()).await, Err(LoginError::Failed(_))));
+        assert!(!opened.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn a_login_that_nobody_finishes_times_out() {
         let mut settings = settings(|_| {});
         settings.timeout = std::time::Duration::from_millis(50);

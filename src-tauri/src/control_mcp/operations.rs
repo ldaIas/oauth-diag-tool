@@ -714,3 +714,27 @@ async fn execute(ctx: &AppContext, config_id: Option<i64>, input: Input, urls: &
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approvals_belong_to_their_key_and_are_limited() {
+        let grants = Grants::default();
+        let grant = |id| Grant::Config { id, kind: RunKind::Refresh, fingerprint: [0; 32] };
+        grants.add([1; 32], &[grant(1)]);
+        assert!(grants.has(&[1; 32], &grant(1)) && !grants.has(&[2; 32], &grant(1)));
+        for id in 0..2 * MAX_GRANTS as i64 {
+            grants.add([1; 32], &[grant(id)]);
+        }
+        assert_eq!(grants.lock().list.len(), MAX_GRANTS);
+        for i in 0..2 * MAX_NAMES {
+            let host = format!("n{i}.test");
+            grants.learn(&Destination { origin: format!("http://{host}"), host, reach: Reach::Private });
+        }
+        assert!(grants.lock().names.len() <= MAX_NAMES);
+        grants.clear();
+        assert!(!grants.has(&[1; 32], &grant(199)) && grants.lock().names.is_empty());
+    }
+}
