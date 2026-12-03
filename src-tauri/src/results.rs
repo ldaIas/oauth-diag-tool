@@ -243,6 +243,16 @@ impl ResultStore {
         }
     }
 
+    /// Replaces every result, for hiding a secret that is about to be forgotten.
+    pub fn rewrite(&self, rewrite: impl Fn(&StoredResult) -> StoredResult) {
+        if let Ok(mut entries) = self.0.lock() {
+            let entries = &mut *entries;
+            for result in entries.by_config.values_mut().flatten().chain(&mut entries.without_config) {
+                *result = rewrite(result);
+            }
+        }
+    }
+
     /// Newest first.
     pub fn for_config(&self, config_id: i64) -> Vec<StoredResult> {
         let entries = self.0.lock().ok();

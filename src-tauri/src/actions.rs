@@ -9,7 +9,7 @@
 //! is held across an await, or while waiting for a server to stop.
 
 use rusqlite::Connection;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::access_tokens::{find_access_token, AccessTokens};
@@ -29,7 +29,41 @@ pub struct AppContext {
     pub pending: PendingAuthorizations,
     pub results: ResultStore,
     pub access_tokens: AccessTokens,
+    /// Logins and refreshes that are running, by config.
+    pub in_flight: InFlight,
+    /// Configs that AI tools created since the app started and the user has not edited.
+    pub tool_made_configs: Mutex<HashSet<i64>>,
     secret_memory: SecretMemory,
+}
+
+/// Counts the running token requests of each config. They read the config's URLs at the start
+/// and save tokens at the end, so AI tools must not change the config in between.
+#[derive(Default)]
+pub struct InFlight(Mutex<HashMap<i64, usize>>);
+
+pub struct InFlightGuard<'a>(&'a InFlight, i64);
+
+impl InFlight {
+    pub fn begin(&self, id: i64) -> InFlightGuard<'_> {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(id).or_default() += 1;
+        InFlightGuard(self, id)
+    }
+
+    pub fn is_busy(&self, id: i64) -> bool {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(&id)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut running = self.0 .0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = running.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                running.remove(&self.1);
+            }
+        }
+    }
 }
 
 impl AppContext {
@@ -40,6 +74,8 @@ impl AppContext {
             pending: Arc::new(Mutex::new(HashMap::new())),
             results: ResultStore::default(),
             access_tokens: AccessTokens::default(),
+            in_flight: InFlight::default(),
+            tool_made_configs: Mutex::default(),
             secret_memory: SecretMemory::default(),
         }
     }
@@ -131,6 +167,14 @@ fn record_response(
     });
 }
 
+/// An edit by the user, who from then on relies on the config's URLs.
+pub fn update_client_config(ctx: &AppContext, id: i64, config: &auth_client::ClientConfigInput) -> Result<(), String> {
+    ctx.with_db(|conn| {
+        ctx.tool_made_configs.lock().map_err(|e| e.to_string())?.remove(&id);
+        auth_client::update(conn, id, config)
+    })
+}
+
 /// Deletes a client config with its results and token.
 pub fn delete_client_config(ctx: &AppContext, id: i64) -> Result<(), String> {
     ctx.with_db(|conn| {
@@ -145,7 +189,18 @@ pub fn delete_client_config(ctx: &AppContext, id: i64) -> Result<(), String> {
 /// The database lock is taken before `running`, and the port is bound under both, so a server
 /// deleted meanwhile cannot be left running. Not for async code: it blocks.
 pub fn start_server(ctx: &AppContext, id: i64, app_handle: Option<tauri::AppHandle>) -> Result<(), String> {
+    start_server_if(ctx, id, app_handle, |_| Ok(()))
+}
+
+/// Starts the server only if `check` passes, under the same database lock.
+pub fn start_server_if(
+    ctx: &AppContext,
+    id: i64,
+    app_handle: Option<tauri::AppHandle>,
+    check: impl FnOnce(&Connection) -> Result<(), String>,
+) -> Result<(), String> {
     ctx.with_db(|conn| {
+        check(conn)?;
         let mut running = ctx.running.lock().map_err(|e| e.to_string())?;
         auth_server::start(&ctx.db, conn, &mut running, id, app_handle)
     })
@@ -206,6 +261,7 @@ fn save_refresh_token(ctx: &AppContext, id: i64, response: &AuthResponse) -> Res
 
 pub async fn authorize(ctx: &AppContext, id: i64) -> Result<AuthResponse, String> {
     log::info!("authorize_client called: id={}", id);
+    let _in_flight = ctx.in_flight.begin(id);
     let mut secrets = KnownSecrets::default();
     let result = run_authorize(ctx, id, &mut secrets).await;
     record_response(ctx, id, OperationKind::Authorize, secrets, &result);
@@ -245,6 +301,7 @@ async fn run_authorize(ctx: &AppContext, id: i64, secrets: &mut KnownSecrets) ->
 
 pub async fn refresh(ctx: &AppContext, id: i64) -> Result<AuthResponse, String> {
     log::info!("refresh_token called: id={}", id);
+    let _in_flight = ctx.in_flight.begin(id);
     let mut secrets = KnownSecrets::default();
     let result = run_refresh(ctx, id, &mut secrets).await;
     record_response(ctx, id, OperationKind::Refresh, secrets, &result);
@@ -280,8 +337,18 @@ pub async fn call_resource(ctx: &AppContext, id: i64, access_token: &str) -> Res
     result
 }
 
+/// The config a token is about to be sent for, read together with whether the token may be.
+fn config_for_token(ctx: &AppContext, id: i64, access_token: &str) -> Result<ResolvedClientConfig, String> {
+    ctx.with_db(|conn| {
+        if ctx.access_tokens.is_retired(id, access_token) {
+            return Err("This access token was cleared when the configuration changed. Authorize again to get a new one.".to_string());
+        }
+        auth_client::lookup_config(conn, id)
+    })
+}
+
 async fn run_call_resource(ctx: &AppContext, id: i64, access_token: &str) -> Result<AuthResponse, String> {
-    let resource_url = ctx.with_db(|conn| auth_client::lookup_config(conn, id))?.resource_url;
+    let resource_url = config_for_token(ctx, id, access_token)?.resource_url;
     check_local_target(ctx, &resource_url, None).await?;
     auth_client::call_resource(&resource_url, access_token).await
 }
@@ -298,7 +365,7 @@ pub async fn probe_mcp(ctx: &AppContext, id: i64, access_token: &str) -> Result<
 }
 
 async fn run_probe_mcp(ctx: &AppContext, id: i64, access_token: &str) -> Result<ProbeReport, String> {
-    let mcp_url = ctx.with_db(|conn| auth_client::lookup_config(conn, id))?.mcp_url;
+    let mcp_url = config_for_token(ctx, id, access_token)?.mcp_url;
     check_local_target(ctx, &mcp_url, None).await?;
     mcp_probe::probe(&mcp_url, access_token).await
 }

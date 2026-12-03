@@ -30,7 +30,7 @@ pub const CALLBACK_PORT: u16 = 5757;
 /// already-running instance of the same profile, so its exit says nothing about the page.
 const BROWSER_HANDOFF_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
 
-#[derive(Serialize, specta::Type)]
+#[derive(Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientConfig {
     pub id: i64,

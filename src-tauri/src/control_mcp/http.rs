@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 
 use super::settings::{hash_key, same_hash, KeyHash};
 use super::tools::ControlTools;
+use super::Shared;
 use crate::actions::AppContext;
 use crate::mcp::{self, Outcome};
 
@@ -42,23 +43,24 @@ impl Access {
         *self.0.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = hash;
     }
 
-    fn allows(&self, key: &str) -> bool {
+    /// Whether a key that let a request in still would.
+    pub fn still_allows(&self, hash: &KeyHash) -> bool {
         let expected = *self.0.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        expected.is_some_and(|expected| same_hash(&expected, &hash_key(key)))
+        expected.is_some_and(|expected| same_hash(&expected, hash))
     }
 }
 
 struct Server {
     port: u16,
-    access: Arc<Access>,
+    shared: Arc<Shared>,
     tool_calls: Arc<Semaphore>,
     /// Weak so that a running server does not keep the app's state alive.
     ctx: Weak<AppContext>,
 }
 
 /// Runs until dropped, which also closes the listener and every connection.
-pub async fn serve(listener: tokio::net::TcpListener, port: u16, access: Arc<Access>, ctx: Weak<AppContext>) {
-    let server = Arc::new(Server { port, access, tool_calls: Arc::new(Semaphore::new(MAX_TOOL_CALLS)), ctx });
+pub async fn serve(listener: tokio::net::TcpListener, port: u16, shared: Arc<Shared>, ctx: Weak<AppContext>) {
+    let server = Arc::new(Server { port, shared, tool_calls: Arc::new(Semaphore::new(MAX_TOOL_CALLS)), ctx });
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
     loop {
@@ -139,7 +141,8 @@ async fn handle(server: &Server, request: Request<Body>) -> Result<Response, Box
     if request.headers().contains_key(header::ORIGIN) {
         return Err(refuse(StatusCode::FORBIDDEN, "Requests from web pages are not allowed."));
     }
-    if !bearer(request.headers()).is_some_and(|key| server.access.allows(key)) {
+    let key = bearer(request.headers()).map(hash_key).filter(|hash| server.shared.access.still_allows(hash));
+    let Some(key) = key else {
         // A challenge without resource_metadata: there is no authorization server to discover.
         let mut response = refuse(
             StatusCode::UNAUTHORIZED,
@@ -148,7 +151,7 @@ async fn handle(server: &Server, request: Request<Body>) -> Result<Response, Box
         let challenge = header::HeaderValue::from_static("Bearer realm=\"oauth-diag-tool-control\"");
         response.headers_mut().insert(header::WWW_AUTHENTICATE, challenge);
         return Err(response);
-    }
+    };
     if request.uri().path() != "/mcp" {
         return Err(refuse(StatusCode::NOT_FOUND, "Not found. The MCP endpoint is /mcp."));
     }
@@ -184,9 +187,10 @@ async fn handle(server: &Server, request: Request<Body>) -> Result<Response, Box
     let unavailable = || refuse(StatusCode::SERVICE_UNAVAILABLE, "The app is closing.");
     let permit = server.tool_calls.clone().acquire_owned().await.map_err(|_| unavailable())?;
     let ctx = server.ctx.upgrade().ok_or_else(unavailable)?;
-    // Tools lock the database and redact long texts, which would hold up other connections.
+    let shared = server.shared.clone();
+    // Tools lock the database, wait for servers to stop and redact long texts, which would hold up other connections.
     let outcome = tokio::task::spawn_blocking(move || {
-        let outcome = mcp::handle_message(&message, &ControlTools { ctx });
+        let outcome = mcp::handle_message(&message, &ControlTools { ctx, shared, key });
         drop(permit);
         outcome
     })

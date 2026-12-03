@@ -77,7 +77,8 @@ const SCHEMA: &str = "
         id INTEGER PRIMARY KEY CHECK (id = 1),
         enabled INTEGER NOT NULL,
         port INTEGER NOT NULL,
-        key_hash TEXT NOT NULL
+        key_hash TEXT NOT NULL,
+        access_mode TEXT NOT NULL DEFAULT 'read_only'
     );
 
     CREATE TABLE IF NOT EXISTS schema_version (
@@ -128,6 +129,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         port INTEGER NOT NULL,
         key_hash TEXT NOT NULL
     );"),
+    (20, "ALTER TABLE control_mcp_settings ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'read_only';"),
 ];
 
 const LATEST_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -294,7 +296,7 @@ mod tests {
     #[test]
     fn latest_version_reflects_last_migration() {
         // Pins the intentional version-2 gap: last entry decides, not array length.
-        assert_eq!(LATEST_VERSION, 19);
+        assert_eq!(LATEST_VERSION, 20);
     }
 
     #[test]
@@ -615,6 +617,30 @@ mod tests {
         conn.execute("INSERT INTO control_mcp_settings (id, enabled, port, key_hash) VALUES (1, 0, 1, '')", []).unwrap();
         let second = conn.execute("INSERT INTO control_mcp_settings (id, enabled, port, key_hash) VALUES (2, 0, 1, '')", []);
         assert!(second.is_err(), "there is a single row of settings");
+    }
+
+    #[test]
+    fn upgrade_from_version_nineteen_keeps_the_control_mcp_server_read_only() {
+        let conn = open_test_connection();
+        conn.execute_batch(
+            "DROP TABLE control_mcp_settings;
+             CREATE TABLE control_mcp_settings (
+                 id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL, port INTEGER NOT NULL, key_hash TEXT NOT NULL
+             );
+             INSERT INTO control_mcp_settings VALUES (1, 1, 6001, 'hash');
+             UPDATE schema_version SET version = 19 WHERE id = 1;",
+        )
+        .unwrap();
+
+        init_connection(&conn).unwrap();
+
+        assert_eq!(schema_version(&conn), LATEST_VERSION);
+        let row: (i64, i64, String, String) = conn
+            .query_row("SELECT enabled, port, key_hash, access_mode FROM control_mcp_settings", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(row, (1, 6001, "hash".to_string(), "read_only".to_string()));
     }
 
     #[test]

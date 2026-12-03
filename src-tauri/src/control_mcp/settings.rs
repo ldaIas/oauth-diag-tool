@@ -9,6 +9,7 @@ use base64::Engine;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::auth_client::CALLBACK_PORT;
@@ -17,9 +18,31 @@ use crate::auth_server;
 /// Below the range operating systems hand out to outgoing connections, and away from the
 /// callback port, the Vite port and the OAuth servers' ports from 9500 up.
 pub const DEFAULT_PORT: u16 = 5767;
-const MIN_PORT: u16 = 1024;
+pub const MIN_PORT: u16 = 1024;
 
 pub type KeyHash = [u8; 32];
+
+/// What AI tools may do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AccessMode {
+    #[default]
+    ReadOnly,
+    FullControl,
+}
+
+impl AccessMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            AccessMode::ReadOnly => "read_only",
+            AccessMode::FullControl => "full_control",
+        }
+    }
+
+    fn from_db(value: &str) -> Self {
+        if value == "full_control" { AccessMode::FullControl } else { AccessMode::ReadOnly }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -27,37 +50,48 @@ pub struct Settings {
     pub port: u16,
     /// None until the first key is made.
     pub key_hash: Option<KeyHash>,
+    pub access_mode: AccessMode,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { enabled: false, port: DEFAULT_PORT, key_hash: None }
+        Self { enabled: false, port: DEFAULT_PORT, key_hash: None, access_mode: AccessMode::ReadOnly }
     }
 }
 
 pub fn load(conn: &Connection) -> Result<Settings, String> {
     let row = conn
-        .query_row("SELECT enabled, port, key_hash FROM control_mcp_settings WHERE id = 1", [], |row| {
-            Ok((row.get::<_, i64>(0)? != 0, row.get::<_, u16>(1)?, row.get::<_, String>(2)?))
+        .query_row("SELECT enabled, port, key_hash, access_mode FROM control_mcp_settings WHERE id = 1", [], |row| {
+            Ok((row.get::<_, i64>(0)? != 0, row.get::<_, u16>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
         })
         .optional()
         .map_err(|e| e.to_string())?;
-    Ok(row.map_or_else(Settings::default, |(enabled, port, hash)| Settings {
+    Ok(row.map_or_else(Settings::default, |(enabled, port, hash, mode)| Settings {
         enabled,
         port,
         key_hash: STANDARD.decode(hash).ok().and_then(|bytes| bytes.try_into().ok()),
+        access_mode: AccessMode::from_db(&mode),
     }))
 }
 
 pub fn save(conn: &Connection, settings: &Settings) -> Result<(), String> {
     let hash = settings.key_hash.map(|hash| STANDARD.encode(hash)).unwrap_or_default();
     conn.execute(
-        "INSERT INTO control_mcp_settings (id, enabled, port, key_hash) VALUES (1, ?1, ?2, ?3)
-         ON CONFLICT (id) DO UPDATE SET enabled = ?1, port = ?2, key_hash = ?3",
-        rusqlite::params![settings.enabled, settings.port, hash],
+        "INSERT INTO control_mcp_settings (id, enabled, port, key_hash, access_mode) VALUES (1, ?1, ?2, ?3, ?4)
+         ON CONFLICT (id) DO UPDATE SET enabled = ?1, port = ?2, key_hash = ?3, access_mode = ?4",
+        rusqlite::params![settings.enabled, settings.port, hash, settings.access_mode.as_str()],
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
+}
+
+/// For the port of a new server: the control MCP server needs its port while it is turned on.
+pub fn check_not_control_port(conn: &Connection, port: u16) -> Result<(), String> {
+    let settings = load(conn)?;
+    if settings.enabled && settings.port == port {
+        return Err(format!("Port {} is used by the MCP server for AI tools. Choose another port, or change that one in the settings menu.", port));
+    }
+    Ok(())
 }
 
 pub fn check_port(conn: &Connection, port: u16) -> Result<(), String> {
@@ -99,18 +133,37 @@ mod tests {
     #[test]
     fn settings_default_to_off_and_survive_saving() {
         let conn = open_test_connection();
-        assert_eq!(load(&conn).unwrap(), Settings { enabled: false, port: DEFAULT_PORT, key_hash: None });
-        let saved = Settings { enabled: true, port: 6001, key_hash: Some(hash_key("k")) };
+        assert_eq!(load(&conn).unwrap(), Settings::default());
+        let saved = Settings { enabled: true, port: 6001, key_hash: Some(hash_key("k")), access_mode: AccessMode::FullControl };
         save(&conn, &saved).unwrap();
         save(&conn, &saved).unwrap();
         assert_eq!(load(&conn).unwrap(), saved);
     }
 
     #[test]
+    fn an_unknown_access_mode_counts_as_read_only() {
+        let conn = open_test_connection();
+        assert_eq!(load(&conn).unwrap().access_mode, AccessMode::ReadOnly);
+        for mode in ["", "full", "FULL_CONTROL"] {
+            conn.execute("INSERT OR REPLACE INTO control_mcp_settings VALUES (1, 1, 6001, '', ?1)", [mode]).unwrap();
+            assert_eq!(load(&conn).unwrap().access_mode, AccessMode::ReadOnly);
+        }
+    }
+
+    #[test]
+    fn new_servers_keep_off_the_control_port_while_it_is_turned_on() {
+        let conn = open_test_connection();
+        assert!(check_not_control_port(&conn, DEFAULT_PORT).is_ok());
+        save(&conn, &Settings { enabled: true, ..Settings::default() }).unwrap();
+        assert!(check_not_control_port(&conn, DEFAULT_PORT).is_err());
+        assert!(check_not_control_port(&conn, DEFAULT_PORT + 1).is_ok());
+    }
+
+    #[test]
     fn an_unreadable_key_hash_counts_as_no_key() {
         let conn = open_test_connection();
         for hash in ["", "short", "####"] {
-            conn.execute("INSERT OR REPLACE INTO control_mcp_settings VALUES (1, 1, 6001, ?1)", [hash]).unwrap();
+            conn.execute("INSERT OR REPLACE INTO control_mcp_settings VALUES (1, 1, 6001, ?1, 'read_only')", [hash]).unwrap();
             assert_eq!(load(&conn).unwrap().key_hash, None);
         }
     }
