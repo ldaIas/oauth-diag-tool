@@ -174,7 +174,8 @@ impl Drop for RunningServers {
     }
 }
 
-pub fn create(conn: &Connection, config_name: &str, auth_server_url: &str, token_url: &str) -> Result<(), String> {
+/// Returns the new server's id.
+pub fn create(conn: &Connection, config_name: &str, auth_server_url: &str, token_url: &str) -> Result<i64, String> {
     let config_name = config_name.trim();
     if config_name.is_empty() {
         return Err("Server name is required".to_string());
@@ -194,7 +195,7 @@ pub fn create(conn: &Connection, config_name: &str, auth_server_url: &str, token
         e.to_string()
     })?;
     log::info!("server config inserted successfully");
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
 pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<ServerConfig>, String> {
@@ -321,7 +322,8 @@ fn random_alphanumeric(len: usize) -> String {
     (0..len).map(|_| rng.sample(Alphanumeric) as char).collect()
 }
 
-pub fn add_client(conn: &Connection, auth_server_id: i64) -> Result<(), String> {
+/// Returns the new client's row id, not its OAuth `client_id`.
+pub fn add_client(conn: &Connection, auth_server_id: i64) -> Result<i64, String> {
     log::info!("add_client_to_server: auth_server_id={}", auth_server_id);
     let client_id = random_alphanumeric(24);
     let client_secret = random_alphanumeric(48);
@@ -335,7 +337,7 @@ pub fn add_client(conn: &Connection, auth_server_id: i64) -> Result<(), String> 
         e.to_string()
     })?;
     log::info!("client added successfully: client_id={}", client_id);
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
 /// Credentials issued by a dynamic registration.
@@ -403,14 +405,15 @@ fn resolve_user_data(user_data: Option<&str>, username: &str) -> String {
     }
 }
 
-/// Usernames are stored trimmed; callers looking users up must trim the same way.
+/// Returns the new user's id. Usernames are stored trimmed; callers looking users up must trim
+/// the same way.
 pub fn add_user(
     conn: &Connection,
     server_id: i64,
     username: &str,
     password: &str,
     user_data: Option<&str>,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let username = username.trim();
     if username.is_empty() {
         return Err("Username must not be empty".to_string());
@@ -439,7 +442,7 @@ pub fn add_user(
         log::error!("failed to insert user: {}", e);
         e.to_string()
     })?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
 pub fn update_user(conn: &Connection, id: i64, password: &str, user_data: &str) -> Result<(), String> {
@@ -823,6 +826,24 @@ mod tests {
         let handle = running.runtime.spawn(async {});
         let (shutdown_tx, _) = oneshot::channel();
         running.servers.insert(id, RunningServer { handle, shutdown_tx, port, applied });
+    }
+
+    #[test]
+    fn creating_servers_clients_and_users_returns_their_ids() {
+        let conn = crate::db::open_test_connection();
+        let running = RunningServers::new(tokio::runtime::Runtime::new().unwrap());
+        create(&conn, "first", "http://localhost:9500", "http://localhost:9500/token").unwrap();
+        let server = create(&conn, "second", "http://localhost:9501", "http://localhost:9501/token").unwrap();
+        add_client(&conn, server).unwrap();
+        let client = add_client(&conn, server).unwrap();
+        add_user(&conn, server, "alice", "pw", None).unwrap();
+        let user = add_user(&conn, server, "bob", "pw", None).unwrap();
+
+        let servers = get_all(&conn, &running).unwrap();
+        let found = servers.iter().find(|s| s.config_name == "second").unwrap();
+        assert_eq!(found.id, server);
+        assert_eq!(found.clients.last().unwrap().id, client);
+        assert_eq!(found.users.iter().find(|u| u.username == "bob").unwrap().id, user);
     }
 
     #[test]

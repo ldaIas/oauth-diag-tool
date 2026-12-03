@@ -1,0 +1,611 @@
+// Copyright 2026 Sam Sovereign
+// SPDX-License-Identifier: Apache-2.0
+
+//! The operations behind the client-side Tauri commands, independent of Tauri so that other
+//! callers in the app can run them too. Each one records its outcome, failures included, in
+//! the results store; recording never changes what the caller gets back.
+//!
+//! Lock order: the database, then `running`, then the results and token stores. No lock is held
+//! across an await.
+
+use rusqlite::Connection;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use crate::access_tokens::{find_access_token, AccessTokens};
+use crate::auth_client::{self, AuthResponse, PendingAuthorizations, ResolvedClientConfig};
+use crate::auth_server::{self, RunningServers};
+use crate::client_registration::{self, CheckResult, RegistrationMode, TokenAuthMethod};
+use crate::discovery::{self, DiscoveryFailure, ResourceKind, ServerMetadataResponse};
+use crate::mcp_probe::{self, ProbeReport};
+use crate::redact::{self, Redactor};
+use crate::results::{OperationKind, Recorder, ResultStore, StoredOutcome, StoredText};
+
+/// The app's shared state.
+pub struct AppContext {
+    pub db: Arc<Mutex<Connection>>,
+    pub running: Mutex<RunningServers>,
+    pub pending: PendingAuthorizations,
+    pub results: ResultStore,
+    pub access_tokens: AccessTokens,
+}
+
+impl AppContext {
+    pub fn new(conn: Connection, running: RunningServers) -> Self {
+        Self {
+            db: Arc::new(Mutex::new(conn)),
+            running: Mutex::new(running),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            results: ResultStore::default(),
+            access_tokens: AccessTokens::default(),
+        }
+    }
+
+    fn with_db<T>(&self, work: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        work(&conn)
+    }
+}
+
+/// Values to hide wherever they appear in a recorded outcome.
+#[derive(Default)]
+struct KnownSecrets(Vec<String>);
+
+impl KnownSecrets {
+    fn add_config(&mut self, config: &ResolvedClientConfig) {
+        self.0.push(config.client_secret.clone());
+        let secret_params = config.extra_params.iter().filter(|(name, _)| redact::is_secret_name(name));
+        self.0.extend(secret_params.map(|(_, value)| value.clone()));
+    }
+
+    /// What the config holds right now; an operation may have started with older values.
+    fn add_current(&mut self, ctx: &AppContext, id: i64) {
+        let _ = ctx.with_db(|conn| {
+            self.add_config(&auth_client::lookup_config(conn, id)?);
+            self.0.push(auth_client::lookup_refresh_token(conn, id)?);
+            Ok(())
+        });
+        self.0.extend(ctx.access_tokens.get(id));
+    }
+}
+
+/// Redacts and stores the outcome of an operation on a saved config, along with the access
+/// token it issued. A config deleted while the operation ran gets neither.
+fn record(
+    ctx: &AppContext,
+    id: i64,
+    kind: OperationKind,
+    mut secrets: KnownSecrets,
+    issued_token: Option<String>,
+    outcome: impl FnOnce(&Recorder) -> StoredOutcome,
+) {
+    secrets.add_current(ctx, id);
+    let redactor = Redactor::new(&secrets.0);
+    let outcome = outcome(&Recorder(&redactor));
+    let _ = ctx.with_db(|conn| {
+        if auth_client::exists(conn, id)? {
+            if let Some(token) = issued_token {
+                ctx.access_tokens.set(id, token);
+            }
+            ctx.results.add(Some(id), kind, StoredText::default(), outcome);
+        }
+        Ok(())
+    });
+}
+
+fn record_response(
+    ctx: &AppContext,
+    id: i64,
+    kind: OperationKind,
+    mut secrets: KnownSecrets,
+    result: &Result<AuthResponse, String>,
+) {
+    let mut issued_token = None;
+    if let Ok(response) = result {
+        secrets.0.extend(redact::secrets_in_json(&response.body));
+        if matches!(kind, OperationKind::Authorize | OperationKind::Refresh) {
+            issued_token = find_access_token(&response.body);
+        }
+    }
+    record(ctx, id, kind, secrets, issued_token, |r| match result {
+        Ok(response) => r.response(response),
+        Err(error) => r.failed(error),
+    });
+}
+
+/// Deletes a client config with its results and token.
+pub fn delete_client_config(ctx: &AppContext, id: i64) -> Result<(), String> {
+    ctx.with_db(|conn| {
+        auth_client::delete(conn, id)?;
+        // Still under the database lock, so a finishing operation cannot add entries in between.
+        ctx.results.remove_config(id);
+        ctx.access_tokens.remove(id);
+        Ok(())
+    })
+}
+
+/// Fails early, with the fix, when a request to this machine cannot succeed. This matters most
+/// for the browser flow, where a failure would otherwise never reach the app.
+async fn check_local_target(ctx: &AppContext, url: &str, metadata_document_client_id: Option<&str>) -> Result<(), String> {
+    let Some(target) = auth_client::loopback_target(url) else {
+        return Ok(());
+    };
+    let refused = auth_client::connection_refused(&target).await;
+    let conn = ctx.db.lock().map_err(|e| e.to_string())?;
+    if refused {
+        let name = auth_server::server_name_on_port(&conn, target.port)?;
+        return Err(auth_client::unreachable_message(url, target.port, name.as_deref()));
+    }
+    if let Some(client_id) = metadata_document_client_id {
+        let running = ctx.running.lock().map_err(|e| e.to_string())?;
+        if let Some(problem) = auth_server::local_cimd_problem(&conn, &running, target.port, client_id)? {
+            return Err(problem);
+        }
+    }
+    Ok(())
+}
+
+fn metadata_document_client_id(config: &ResolvedClientConfig) -> Option<&str> {
+    (config.registration_mode == RegistrationMode::Cimd).then_some(config.client_id.as_str())
+}
+
+/// Stores the refresh token of a token response, if it has one.
+fn save_refresh_token(ctx: &AppContext, id: i64, response: &AuthResponse) -> Result<(), String> {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&response.body) {
+        if let Some(token) = json.get("refresh_token").and_then(|v| v.as_str()) {
+            let conn = ctx.db.lock().map_err(|e| e.to_string())?;
+            let _ = auth_client::save_refresh_token(&conn, id, token);
+        }
+    }
+    Ok(())
+}
+
+pub async fn authorize(ctx: &AppContext, id: i64) -> Result<AuthResponse, String> {
+    log::info!("authorize_client called: id={}", id);
+    let mut secrets = KnownSecrets::default();
+    let result = run_authorize(ctx, id, &mut secrets).await;
+    record_response(ctx, id, OperationKind::Authorize, secrets, &result);
+    result
+}
+
+async fn run_authorize(ctx: &AppContext, id: i64, secrets: &mut KnownSecrets) -> Result<AuthResponse, String> {
+    let config = ctx.with_db(|conn| auth_client::lookup_config(conn, id))?;
+    secrets.add_config(&config);
+    let first_url = if config.grant_type == "authorization_code" { &config.authorization_url } else { &config.token_url };
+    check_local_target(ctx, first_url, metadata_document_client_id(&config)).await?;
+
+    let response = match config.grant_type.as_str() {
+        "authorization_code" => {
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            {
+                let mut pending = ctx.pending.lock().map_err(|e| e.to_string())?;
+                // A second flow would race the first for the callback port; make the
+                // conflict explicit instead.
+                if pending.contains_key(&id) {
+                    return Err("An authorization is already in progress for this configuration. Cancel it first.".to_string());
+                }
+                pending.insert(id, cancel_tx);
+            }
+            let result = auth_client::authorize_code_flow(config, cancel_rx, &mut secrets.0).await;
+            if let Ok(mut pending) = ctx.pending.lock() {
+                pending.remove(&id);
+            }
+            result?
+        }
+        "client_credentials" => auth_client::authorize_client_credentials(config).await?,
+        other => return Err(format!("Unsupported grant type: {}", other)),
+    };
+    save_refresh_token(ctx, id, &response)?;
+    Ok(response)
+}
+
+pub async fn refresh(ctx: &AppContext, id: i64) -> Result<AuthResponse, String> {
+    log::info!("refresh_token called: id={}", id);
+    let mut secrets = KnownSecrets::default();
+    let result = run_refresh(ctx, id, &mut secrets).await;
+    record_response(ctx, id, OperationKind::Refresh, secrets, &result);
+    result
+}
+
+async fn run_refresh(ctx: &AppContext, id: i64, secrets: &mut KnownSecrets) -> Result<AuthResponse, String> {
+    let (config, refresh_token, disabled) = ctx.with_db(|conn| {
+        let config = auth_client::lookup_config(conn, id)?;
+        let refresh_token = auth_client::lookup_refresh_token(conn, id)?;
+        if refresh_token.is_empty() {
+            return Err("No refresh token stored for this config".to_string());
+        }
+        let disabled = auth_client::lookup_disabled_refresh_params(conn, id)?;
+        Ok((config, refresh_token, disabled))
+    })?;
+    secrets.add_config(&config);
+    secrets.0.push(refresh_token.clone());
+    check_local_target(ctx, &config.token_url, metadata_document_client_id(&config)).await?;
+    let resource = auth_client::refresh_resource_param(&config, &disabled);
+
+    let response = auth_client::refresh_token_flow(&config, refresh_token, resource, disabled).await?;
+    // A server that rotates refresh tokens sends a new one.
+    save_refresh_token(ctx, id, &response)?;
+    Ok(response)
+}
+
+pub async fn call_resource(ctx: &AppContext, id: i64, access_token: &str) -> Result<AuthResponse, String> {
+    log::info!("call_resource called: id={}", id);
+    let result = run_call_resource(ctx, id, access_token).await;
+    let secrets = KnownSecrets(vec![access_token.to_string()]);
+    record_response(ctx, id, OperationKind::Resource, secrets, &result);
+    result
+}
+
+async fn run_call_resource(ctx: &AppContext, id: i64, access_token: &str) -> Result<AuthResponse, String> {
+    let resource_url = ctx.with_db(|conn| auth_client::lookup_config(conn, id))?.resource_url;
+    check_local_target(ctx, &resource_url, None).await?;
+    auth_client::call_resource(&resource_url, access_token).await
+}
+
+pub async fn probe_mcp(ctx: &AppContext, id: i64, access_token: &str) -> Result<ProbeReport, String> {
+    log::info!("probe_mcp called: id={}", id);
+    let result = run_probe_mcp(ctx, id, access_token).await;
+    let secrets = KnownSecrets(vec![access_token.to_string()]);
+    record(ctx, id, OperationKind::McpProbe, secrets, None, |r| match &result {
+        Ok(report) => r.probe(report),
+        Err(error) => r.failed(error),
+    });
+    result
+}
+
+async fn run_probe_mcp(ctx: &AppContext, id: i64, access_token: &str) -> Result<ProbeReport, String> {
+    let mcp_url = ctx.with_db(|conn| auth_client::lookup_config(conn, id))?.mcp_url;
+    check_local_target(ctx, &mcp_url, None).await?;
+    mcp_probe::probe(&mcp_url, access_token).await
+}
+
+pub async fn verify_client_document(ctx: &AppContext, id: i64) -> Result<Vec<CheckResult>, String> {
+    log::info!("verify_client_document called: id={}", id);
+    let result = run_verify_client_document(ctx, id).await;
+    record(ctx, id, OperationKind::VerifyDocument, KnownSecrets::default(), None, |r| match &result {
+        Ok(checks) => r.checks(checks),
+        Err(error) => r.failed(error),
+    });
+    result
+}
+
+async fn run_verify_client_document(ctx: &AppContext, id: i64) -> Result<Vec<CheckResult>, String> {
+    let config = ctx.with_db(|conn| auth_client::lookup_config(conn, id))?;
+    if config.registration_mode != RegistrationMode::Cimd {
+        return Err("This configuration does not use a client metadata document".to_string());
+    }
+    let subject = client_registration::DocumentSubject {
+        config_id: config.id,
+        client_id: &config.client_id,
+        client_name: &config.name,
+        scopes: &config.scopes,
+        serve_locally: config.serve_client_metadata,
+    };
+    Ok(client_registration::verify_client_document(&subject).await)
+}
+
+pub async fn register_client(
+    ctx: &AppContext,
+    registration_endpoint: &str,
+    client_name: &str,
+    scopes: &str,
+    token_auth_method: TokenAuthMethod,
+) -> Result<AuthResponse, String> {
+    log::info!("register_client called: endpoint={}", registration_endpoint);
+    let body = client_registration::registration_request(client_name, &auth_client::callback_url(), token_auth_method, scopes);
+    let result = client_registration::register_client(registration_endpoint, &body).await;
+
+    let secrets = result.as_ref().map(|response| redact::secrets_in_json(&response.body)).unwrap_or_default();
+    let redactor = Redactor::new(&secrets);
+    let recorder = Recorder(&redactor);
+    let outcome = match &result {
+        Ok(response) => recorder.response(response),
+        Err(error) => recorder.failed(error),
+    };
+    ctx.results.add(None, OperationKind::Registration, recorder.text(registration_endpoint), outcome);
+    result
+}
+
+pub async fn discover(
+    ctx: &AppContext,
+    resource_url: &str,
+    kind: ResourceKind,
+    issuer_url: &str,
+) -> Result<ServerMetadataResponse, DiscoveryFailure> {
+    let result = discovery::discover(resource_url, kind, issuer_url).await;
+    let redactor = Redactor::new(Vec::<String>::new());
+    let recorder = Recorder(&redactor);
+    let target = if resource_url.trim().is_empty() { issuer_url } else { resource_url };
+    ctx.results.add(None, OperationKind::Discovery, recorder.text(target), recorder.discovery(&result));
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth_client::ClientConfigInput;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use serde_json::{json, Value};
+    use std::future::Future;
+
+    /// Runs outside an async context at the end, because `RunningServers` owns a runtime and
+    /// those must not be dropped inside one.
+    fn run<F: Future<Output = ()> + 'static>(test: impl FnOnce(Arc<AppContext>) -> F) {
+        let ctx = Arc::new(AppContext::new(
+            crate::db::open_test_connection(),
+            RunningServers::new(tokio::runtime::Runtime::new().unwrap()),
+        ));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let test = test(ctx.clone());
+        runtime.block_on(test);
+        drop(runtime);
+    }
+
+    async fn serve(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        base
+    }
+
+    fn replying(body: Value) -> axum::routing::MethodRouter {
+        post(move || async move { axum::Json(body) })
+    }
+
+    fn input(base: &str) -> ClientConfigInput {
+        ClientConfigInput {
+            name: "c".into(),
+            issuer_url: String::new(),
+            authorization_url: format!("{base}/authorize"),
+            token_url: format!("{base}/token"),
+            client_id: "the-client".into(),
+            client_secret: "plantedsecret01".into(),
+            scopes: "openid".into(),
+            grant_type: "client_credentials".into(),
+            extra_params: "{}".into(),
+            disabled_params: "{}".into(),
+            disabled_token_params: "{}".into(),
+            scopes_supported: String::new(),
+            disabled_refresh_params: "{}".into(),
+            resource_url: format!("{base}/resource"),
+            registration_mode: RegistrationMode::Preregistered,
+            token_auth_method: TokenAuthMethod::None,
+            serve_client_metadata: false,
+            mcp_url: format!("{base}/mcp"),
+            token_for_mcp: false,
+        }
+    }
+
+    fn create(ctx: &AppContext, config: &ClientConfigInput) -> i64 {
+        ctx.with_db(|conn| auth_client::create(conn, config)).unwrap()
+    }
+
+    fn update(ctx: &AppContext, id: i64, config: &ClientConfigInput) {
+        ctx.with_db(|conn| auth_client::update(conn, id, config)).unwrap();
+    }
+
+    fn refresh_token_of(ctx: &AppContext, id: i64) -> String {
+        ctx.with_db(|conn| auth_client::lookup_refresh_token(conn, id)).unwrap()
+    }
+
+    fn assert_no_secrets(ctx: &AppContext, id: i64) {
+        let stored = serde_json::to_string(&(ctx.results.for_config(id), ctx.results.without_config())).unwrap();
+        assert!(!stored.contains("planted"), "{stored}");
+    }
+
+    fn latest_error(ctx: &AppContext, id: i64) -> String {
+        match &ctx.results.for_config(id)[0].outcome {
+            StoredOutcome::Failed { error, .. } => error.text.clone(),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    async fn unused_base() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())
+    }
+
+    #[test]
+    fn authorize_saves_tokens_and_records_a_redacted_result() {
+        run(|ctx| async move {
+            let body = json!({ "access_token": "plantedaccess1", "refresh_token": "plantedrefresh1", "echo": "plantedsecret01", "scope": "openid" });
+            let expected = body.to_string();
+            let base = serve(Router::new().route("/token", replying(body))).await;
+            let id = create(&ctx, &input(&base));
+
+            let response = authorize(&ctx, id).await.unwrap();
+
+            assert_eq!(serde_json::from_str::<Value>(&response.body).unwrap().to_string(), expected);
+            assert_eq!(ctx.access_tokens.get(id).as_deref(), Some("plantedaccess1"));
+            assert_eq!(refresh_token_of(&ctx, id), "plantedrefresh1");
+            let results = ctx.results.for_config(id);
+            assert_eq!((results.len(), results[0].kind, results[0].config_id), (1, OperationKind::Authorize, Some(id)));
+            assert!(serde_json::to_string(&results).unwrap().contains("openid"));
+            assert_no_secrets(&ctx, id);
+        });
+    }
+
+    #[test]
+    fn refresh_rotates_both_tokens() {
+        run(|ctx| async move {
+            let base = serve(Router::new().route("/token", post(|form: String| async move {
+                assert!(form.contains("refresh_token=plantedold1"), "{form}");
+                axum::Json(json!({ "access_token": "plantednew1", "refresh_token": "plantedrotated1", "echo": form }))
+            })))
+            .await;
+            let id = create(&ctx, &input(&base));
+            assert_eq!(refresh(&ctx, id).await.unwrap_err(), "No refresh token stored for this config");
+            assert_eq!(latest_error(&ctx, id), "No refresh token stored for this config");
+
+            ctx.with_db(|conn| auth_client::save_refresh_token(conn, id, "plantedold1")).unwrap();
+            refresh(&ctx, id).await.unwrap();
+
+            assert_eq!(refresh_token_of(&ctx, id), "plantedrotated1");
+            assert_eq!(ctx.access_tokens.get(id).as_deref(), Some("plantednew1"));
+            assert_no_secrets(&ctx, id);
+        });
+    }
+
+    #[test]
+    fn the_newest_token_survives_failures_and_edits() {
+        run(|ctx| async move {
+            let good = serve(Router::new().route("/token", replying(json!({ "access_token": "plantedkeep1" })))).await;
+            let refused = serve(Router::new().route("/token", replying(json!({ "error": "invalid_client" })))).await;
+            let id = create(&ctx, &input(&good));
+            authorize(&ctx, id).await.unwrap();
+
+            update(&ctx, id, &input(&refused));
+            authorize(&ctx, id).await.unwrap();
+            update(&ctx, id, &input(&unused_base().await));
+            authorize(&ctx, id).await.unwrap_err();
+
+            assert_eq!(ctx.access_tokens.get(id).as_deref(), Some("plantedkeep1"));
+            assert_eq!(ctx.results.for_config(id).len(), 3);
+        });
+    }
+
+    #[test]
+    fn unreachable_targets_and_bad_grant_types_are_recorded_as_failures() {
+        run(|ctx| async move {
+            let base = unused_base().await;
+            let id = create(&ctx, &input(&base));
+            let error = authorize(&ctx, id).await.unwrap_err();
+            assert!(error.starts_with("Nothing is answering at"), "{error}");
+            assert_eq!(latest_error(&ctx, id), error);
+            call_resource(&ctx, id, "plantedtoken1").await.unwrap_err();
+            assert!(probe_mcp(&ctx, id, "plantedtoken1").await.is_err());
+            let error = verify_client_document(&ctx, id).await.unwrap_err();
+            assert_eq!(error, "This configuration does not use a client metadata document");
+
+            let kinds: Vec<_> = ctx.results.for_config(id).iter().map(|r| r.kind).collect();
+            use OperationKind::*;
+            assert_eq!(kinds, [VerifyDocument, McpProbe, Resource, Authorize]);
+
+            let odd = create(&ctx, &ClientConfigInput { grant_type: "implicit".into(), ..input("https://remote.invalid") });
+            assert_eq!(authorize(&ctx, odd).await.unwrap_err(), "Unsupported grant type: implicit");
+            assert_eq!(latest_error(&ctx, odd), "Unsupported grant type: implicit");
+        });
+    }
+
+    #[test]
+    fn a_second_authorization_is_refused_while_one_is_pending() {
+        run(|ctx| async move {
+            let base = serve(Router::new()).await;
+            let id = create(&ctx, &ClientConfigInput { grant_type: "authorization_code".into(), ..input(&base) });
+            let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel();
+            ctx.pending.lock().unwrap().insert(id, cancel_tx);
+
+            let error = authorize(&ctx, id).await.unwrap_err();
+
+            assert_eq!(error, "An authorization is already in progress for this configuration. Cancel it first.");
+            assert_eq!(latest_error(&ctx, id), error);
+            assert!(ctx.pending.lock().unwrap().contains_key(&id), "the first flow must stay cancellable");
+        });
+    }
+
+    #[test]
+    fn resource_and_probe_results_hide_the_token_that_was_sent() {
+        run(|ctx| async move {
+            let echo = |headers: axum::http::HeaderMap| async move { format!("you sent {:?}", headers["authorization"]) };
+            let base = serve(Router::new().route("/resource", get(echo)).route("/mcp", post(echo))).await;
+            let id = create(&ctx, &input(&base));
+
+            let response = call_resource(&ctx, id, "plantedopaque").await.unwrap();
+            assert!(response.body.contains("plantedopaque"));
+            let report = probe_mcp(&ctx, id, "plantedopaque").await.unwrap();
+            assert!(report.steps[0].body.contains("plantedopaque"));
+
+            assert_eq!(ctx.results.for_config(id).len(), 2);
+            assert_eq!(ctx.access_tokens.get(id), None, "only token requests set the access token");
+            assert_no_secrets(&ctx, id);
+        });
+    }
+
+    #[test]
+    fn deleting_a_config_removes_its_results_and_token() {
+        run(|ctx| async move {
+            let base = serve(Router::new().route("/token", replying(json!({ "access_token": "plantedaccess1" })))).await;
+            let (id, other) = (create(&ctx, &input(&base)), create(&ctx, &input(&base)));
+            authorize(&ctx, id).await.unwrap();
+            authorize(&ctx, other).await.unwrap();
+
+            delete_client_config(&ctx, id).unwrap();
+
+            assert!(ctx.results.for_config(id).is_empty());
+            assert_eq!(ctx.access_tokens.get(id), None);
+            assert_eq!(ctx.results.for_config(other).len(), 1);
+            assert!(ctx.access_tokens.get(other).is_some());
+        });
+    }
+
+    #[test]
+    fn an_operation_that_finishes_after_deletion_leaves_nothing_behind() {
+        run(|ctx| async move {
+            let arrived = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (handler_arrived, handler_release) = (arrived.clone(), release.clone());
+            let base = serve(Router::new().route("/token", post(move || async move {
+                handler_arrived.notify_one();
+                handler_release.notified().await;
+                axum::Json(json!({ "access_token": "plantedlate1" }))
+            })))
+            .await;
+            let id = create(&ctx, &input(&base));
+            let task_ctx = ctx.clone();
+            let task = tokio::spawn(async move { authorize(&task_ctx, id).await });
+            arrived.notified().await;
+            delete_client_config(&ctx, id).unwrap();
+            release.notify_one();
+
+            assert_eq!(task.await.unwrap().unwrap().status_code, 200);
+            assert!(ctx.results.for_config(id).is_empty());
+            assert_eq!(ctx.access_tokens.get(id), None);
+        });
+    }
+
+    #[test]
+    fn unknown_configs_fail_without_being_recorded() {
+        run(|ctx| async move {
+            assert_eq!(authorize(&ctx, 99).await.unwrap_err(), "Query returned no rows");
+            assert!(ctx.results.for_config(99).is_empty());
+        });
+    }
+
+    #[test]
+    fn discovery_and_registration_are_kept_without_a_config() {
+        run(|ctx| async move {
+            let base = serve(Router::new().route(
+                "/register",
+                replying(json!({ "client_id": "new-client", "client_secret": "plantedreg1", "registration_access_token": "plantedreg2" })),
+            ))
+            .await;
+            let endpoint = format!("{base}/register?token=plantedquery");
+            let response = register_client(&ctx, &endpoint, "n", "", TokenAuthMethod::None).await.unwrap();
+            assert!(response.body.contains("plantedreg1"));
+            register_client(&ctx, "ftp://u:plantedpw@h.test", "n", "", TokenAuthMethod::None).await.unwrap_err();
+            discover(&ctx, "", ResourceKind::Resource, &base).await.err().expect("no metadata is served");
+
+            let results = ctx.results.without_config();
+            use OperationKind::*;
+            assert_eq!(results.iter().map(|r| r.kind).collect::<Vec<_>>(), [Discovery, Registration, Registration]);
+            assert!(results.iter().all(|r| r.config_id.is_none()));
+            assert_eq!(results[0].target.text, base);
+            let StoredOutcome::Failed { trace, .. } = &results[0].outcome else { panic!("{results:?}") };
+            assert!(!trace.is_empty());
+            assert!(serde_json::to_string(&results).unwrap().contains("new-client"));
+            assert_no_secrets(&ctx, 0);
+        });
+    }
+
+    #[test]
+    fn operations_can_run_on_any_thread() {
+        fn assert_send<T: Send>(_: T) {}
+        run(|ctx| async move {
+            assert_send(authorize(&ctx, 1));
+            assert_send(refresh(&ctx, 1));
+            assert_send(probe_mcp(&ctx, 1, ""));
+            assert_send(discover(&ctx, "", ResourceKind::Mcp, ""));
+        });
+    }
+}
