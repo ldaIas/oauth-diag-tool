@@ -10,6 +10,7 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
+  color-scheme: dark;
   --bg:         #181818;
   --surface:    #222222;
   --border:     #2e2e2e;
@@ -19,8 +20,28 @@
   --accent:     #4ade80;
   --accent-dim: #1a3d28;
   --danger:     #f87171;
+  --danger-dim: #3d1a1a;
+  --danger-hover: rgba(248, 113, 113, 0.1);
   --warning:    #fbbf24;
+  --shadow:     rgba(0, 0, 0, 0.5);
   --font:       'JetBrains Mono', monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg:         #f5f5f5;
+  --surface:    #ffffff;
+  --border:     #dcdcdc;
+  --border-hi:  #b8b8b8;
+  --text:       #1f1f1f;
+  --text-dim:   #666;
+  --accent:     #15803d;
+  --accent-dim: #dcfce7;
+  --danger:     #b91c1c;
+  --danger-dim: #fee2e2;
+  --danger-hover: rgba(185, 28, 28, 0.08);
+  --warning:    #a14a07;
+  --shadow:     rgba(0, 0, 0, 0.15);
 }
 
 html, body { height: 100%; background: var(--bg); color: var(--text); font-family: var(--font); }
@@ -47,7 +68,7 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  background: #3d1a1a;
+  background: var(--danger-dim);
   border: 1px solid var(--danger);
   border-radius: 6px;
   color: var(--danger);
@@ -310,7 +331,7 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 .btn-stop:hover {
   border-color: var(--danger);
   color: var(--danger);
-  background: rgba(248, 113, 113, 0.1);
+  background: var(--danger-hover);
 }
 
 .btn-delete:disabled {
@@ -339,7 +360,7 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 .btn-delete:hover {
   border-color: var(--danger);
   color: var(--danger);
-  background: rgba(248, 113, 113, 0.1);
+  background: var(--danger-hover);
 }
 
 .footer {
@@ -1112,7 +1133,7 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   background: var(--surface);
   border: 1px solid var(--border-hi);
   border-radius: 4px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 4px 12px var(--shadow);
   font-family: var(--font);
   font-size: 11px;
   line-height: 1.5;
@@ -1216,4 +1237,94 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   min-width: 0;
   font-size: 11px;
   word-break: break-all;
+}
+
+/* Settings menu */
+.settings-menu {
+  position: relative;
+  align-self: center;
+  margin-left: auto;
+}
+
+.settings-menu-button {
+  display: flex;
+  padding: 6px;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.settings-menu-button:hover,
+.settings-menu-button[aria-expanded="true"] {
+  border-color: var(--border-hi);
+  color: var(--text);
+}
+
+.settings-menu-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 900;
+  min-width: 200px;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border-hi);
+  border-radius: 4px;
+  box-shadow: 0 4px 12px var(--shadow);
+}
+
+.settings-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  padding: 8px 10px;
+  background: none;
+  border: none;
+  border-radius: 3px;
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-menu-item:hover { background: var(--bg); }
+
+.settings-menu-button:focus-visible,
+.settings-menu-item:focus-visible {
+  outline: 1px solid var(--accent);
+}
+
+.switch-track {
+  position: relative;
+  flex-shrink: 0;
+  width: 28px;
+  height: 16px;
+  background: var(--border-hi);
+  border-radius: 8px;
+  transition: background 0.15s;
+}
+
+.switch-track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  background: var(--text);
+  border-radius: 50%;
+  transition: transform 0.15s;
+}
+
+.settings-menu-item[aria-checked="true"] .switch-track { background: var(--accent); }
+
+.settings-menu-item[aria-checked="true"] .switch-track::after {
+  background: var(--surface);
+  transform: translateX(12px);
 }
