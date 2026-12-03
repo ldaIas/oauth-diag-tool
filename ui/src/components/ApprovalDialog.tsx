@@ -6,7 +6,7 @@ import type { PromptChange_Serialize } from "../bindings";
 import { currentApproval, DECISION_DELAY_MS, mayDecide, moreWaitingText, type WaitingApproval } from "../lib/approvals";
 import { useAppState } from "../state";
 
-/** Asks about the oldest change that an AI tool wants to make and that needs the user's OK. */
+/** Asks about the oldest change, login or test that an AI tool wants and that needs the user's OK. */
 export function ApprovalDialog() {
   const { approvals } = useAppState();
   const approval = currentApproval(approvals);
@@ -130,13 +130,20 @@ function Dialog({ approval, more }: { approval: WaitingApproval; more: string | 
   );
 }
 
+function afterText({ after, isChange }: PromptChange_Serialize): string {
+  if (!isChange) {
+    return after;
+  }
+  return after === "" ? "After: (empty)" : `After: ${after}`;
+}
+
 function ChangeRow({ change }: { change: PromptChange_Serialize }) {
   return (
     <div className="approval-change">
       <div className="approval-change-label">{change.label}</div>
       {change.destination !== null && <div className="approval-destination">{change.destination}</div>}
-      {change.before !== "" && <div className="approval-before">Before: {change.before}</div>}
-      <div className="approval-after">{change.after === "" ? "After: (empty)" : `After: ${change.after}`}</div>
+      {change.isChange && change.before !== "" && <div className="approval-before">Before: {change.before}</div>}
+      <div className="approval-after">{afterText(change)}</div>
     </div>
   );
 }

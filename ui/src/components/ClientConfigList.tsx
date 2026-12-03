@@ -9,6 +9,7 @@ import { metadataSourceFor, tokenResourceUrl } from "../lib/clientConfigForm";
 import { sectionParams, sortedEntries } from "../lib/params";
 import { credentialStyle, refreshParamNames, sendParamNames, sendsClientSecret, tokenParamNames } from "../lib/registration";
 import { matchesSearch } from "../lib/search";
+import { toolRunText } from "../lib/toolRuns";
 import type { ParsedClientConfig } from "../lib/types";
 import { useAppState } from "../state";
 import { AuthorizeButtons, AuthResponseView, MetadataStateView, ProbeStateView, VerifyStateView } from "./AuthResults";
@@ -93,6 +94,7 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
   const verifyExpanded = ui.isExpanded("verify", config.id);
   const documentExpanded = ui.isExpanded("document", config.id);
   const accessToken = ui.accessToken(config.id);
+  const toolRun = ui.toolRun(config.id);
   const previousTokenResponse = ui.previousTokenResponse(config.id);
   const previousTokenExpanded = ui.isExpanded("lastToken", config.id);
 
@@ -186,6 +188,11 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
           </button>
         </div>
       </div>
+      {toolRun !== null && (
+        <div className="tool-run-note" role="status">
+          {toolRunText(toolRun)}
+        </div>
+      )}
       <div className="server-card-details">
         {hasResource && <Detail label="Resource" value={config.resourceUrl} help="clientConfig.resourceUrl" />}
         {hasMcp && <Detail label="MCP" value={config.mcpUrl} help="clientConfig.mcpUrl" />}
