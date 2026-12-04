@@ -43,7 +43,7 @@ cd site && npm test
 cd site && npx wrangler pages dev public --port 8788
 ```
 
-Requirements: Node.js 24 LTS with npm, Rust 1.85+ (`rust-version` in `Cargo.toml`), and `tauri-cli` 2.12+ (`cargo install tauri-cli --version "^2.12" --locked`).
+Requirements: Node.js 24 LTS with npm, Rust 1.94+ (`rust-version` in `Cargo.toml`), and `tauri-cli` 2.12+ (`cargo install tauri-cli --version "^2.12" --locked`).
 
 CI (`.github/workflows/ci.yml`) runs two jobs on pushes to `main` and on PRs: `rust` (macOS: clippy + `cargo test`) and `frontend` (Ubuntu: `npm ci`, typecheck, `npm test`, `npm run build`). Clippy uses `--all-targets -D warnings`, so test code must be clippy-clean too. The Rust job runs `mkdir -p ui/dist` first because `tauri::generate_context!` needs the frontend dist directory to exist at compile time.
 

@@ -89,7 +89,7 @@ Turn it on in the settings menu (top right) and run the setup command shown ther
 
 ### Prerequisites
 
-- **Rust** (1.85+) — [rustup.rs](https://rustup.rs)
+- **Rust** (1.94+) — [rustup.rs](https://rustup.rs)
 - **Tauri CLI** (2.12+) — `cargo install tauri-cli --version "^2.12" --locked`
 - **Node.js** (24 LTS, with npm) — [nodejs.org](https://nodejs.org)
 - **Google Chrome** — optional; when installed, authorization_code flows open in Chrome with devtools for inspecting the consent step (otherwise the OS default browser is used)
