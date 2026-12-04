@@ -71,6 +71,8 @@ Client Configurations let you store and test OAuth client details against any OA
 
 - "Request log" in the header shows the requests the app made and its servers received, grouped into flows, with errors opened.
 - Filter by server, client configuration or flow, copy a request as cURL, or copy flows as JSON or Markdown.
+- Switch between a timeline and a sequence diagram of the same flows. Select an arrow to see its request and response.
+- "Copy as Mermaid" copies a flow as `sequenceDiagram` source for your own docs, without headers and bodies. Markdown copies include it.
 - Secrets are hidden unless "Show secrets" is on. The log is kept in memory only and is lost when the app closes.
 
 ### Connecting AI Tools
