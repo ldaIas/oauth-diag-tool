@@ -652,16 +652,13 @@ async fn execute(ctx: &AppContext, config_id: Option<i64>, input: Input, urls: &
         }
     }
     let phases = run.clone();
-    let caller = Caller {
-        net: Net::new(ctx.request_timeout, Some(guard)),
-        started_by: StartedBy::Tool,
-        on_phase: Box::new(move |phase| {
-            phases.set(match phase {
-                LoginPhase::WaitingForUser => RunState::WaitingForUser,
-                LoginPhase::Exchanging => RunState::Exchanging,
-            });
-        }),
+    let on_phase = move |phase| {
+        phases.set(match phase {
+            LoginPhase::WaitingForUser => RunState::WaitingForUser,
+            LoginPhase::Exchanging => RunState::Exchanging,
+        });
     };
+    let caller = Caller::new(Net::new(ctx.request_timeout, Some(guard)), StartedBy::Tool, on_phase);
     let id = config_id.unwrap_or_default();
     let done = |result_id, outcome| Ended { state: RunState::Done(result_id), outcome: Some(outcome) };
     let failed = |result_id, error: String| Ended { state: RunState::Failed(result_id), outcome: Some(ToolRunOutcome::Failed { error }) };

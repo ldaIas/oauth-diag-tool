@@ -267,11 +267,9 @@ pub fn http_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-pub async fn fetch_document(client: &reqwest::Client, url: &Url) -> Result<FetchedDocument, String> {
+pub async fn fetch_document(client: &crate::net::Client, url: &Url) -> Result<FetchedDocument, String> {
     let mut response = client
-        .get(url.clone())
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
+        .send(|client| client.get(url.clone()).header(reqwest::header::ACCEPT, "application/json"))
         .await
         .map_err(|e| {
             if e.is_timeout() {
@@ -302,6 +300,7 @@ pub async fn fetch_document(client: &reqwest::Client, url: &Url) -> Result<Fetch
     );
     let too_large = || format!("The document at {} is larger than {} bytes", url, MAX_DOCUMENT_BYTES);
     if response.content_length().is_some_and(|len| len > MAX_DOCUMENT_BYTES as u64) {
+        response.refuse_body(&too_large());
         return Err(too_large());
     }
 
@@ -313,6 +312,7 @@ pub async fn fetch_document(client: &reqwest::Client, url: &Url) -> Result<Fetch
     {
         body.extend_from_slice(&chunk);
         if body.len() > MAX_DOCUMENT_BYTES {
+            response.refuse_body(&too_large());
             return Err(too_large());
         }
     }

@@ -40,12 +40,16 @@ export const commands = {
 	denyChange: (id: number) => typedError<null, string>(__TAURI_INVOKE("deny_change", { id })),
 	getControlMcpActivity: () => typedError<ActivityEntry_Serialize[], string>(__TAURI_INVOKE("get_control_mcp_activity")),
 	clearControlMcpActivity: () => typedError<null, string>(__TAURI_INVOKE("clear_control_mcp_activity")),
+	getRequestLog: (reveal: boolean) => typedError<RequestLogView_Serialize, string>(__TAURI_INVOKE("get_request_log", { reveal })),
+	getRequestLogDetails: (ids: number[], reveal: boolean) => typedError<LogEntryDetails[], string>(__TAURI_INVOKE("get_request_log_details", { ids, reveal })),
+	clearRequestLog: () => typedError<null, string>(__TAURI_INVOKE("clear_request_log")),
 };
 
 /** Events */
 export const events = {
 	clientMetadataFetched: makeEvent<ClientMetadataFetched_Serialize, ClientMetadataFetched_Deserialize>("client-metadata-fetched"),
 	controlMcpNotice: makeEvent<ControlMcpNotice, ControlMcpNotice>("control-mcp-notice"),
+	requestLogged: makeEvent<RequestLogged, RequestLogged>("request-logged"),
 	resourceAccess: makeEvent<ResourceAccessInfo_Serialize, ResourceAccessInfo_Deserialize>("resource-access"),
 	serverClientsChanged: makeEvent<ServerClientsChanged, ServerClientsChanged>("server-clients-changed"),
 	serverUsersChanged: makeEvent<ServerUsersChanged, ServerUsersChanged>("server-users-changed"),
@@ -129,6 +133,9 @@ export type AuthResponse = {
 	headers: ([string, string])[],
 	body: string,
 };
+
+/**  How the wait for the browser ended. */
+export type BrowserEnding = "callback" | "stateMismatch" | "browserClosed" | "timedOut" | "cancelled" | "failed";
 
 export type CheckResult = {
 	passed: boolean,
@@ -271,6 +278,106 @@ export type DiscoveryStep = {
 	outcome: string,
 };
 
+export type EntryKind = "clientRequest" | 
+/**  The wait for the user in the browser. */
+"browser" | 
+/**  A request to the callback listener. */
+"callback" | 
+/**  A request for the client metadata document this app serves. */
+"clientMetadata" | "serverRequest" | 
+/**  A client metadata document fetched by one of the app's servers. */
+"documentFetch" | "documentCacheHit" | 
+/**  An operation failed without a request that shows why. */
+"failure";
+
+export type FlowKind = "authorize" | "refresh" | "resource" | "mcpProbe" | "verifyDocument" | "discovery" | "registration" | 
+/**  Requests to one of the app's servers that belong to no operation of the app. */
+"inbound";
+
+export type LogBody = {
+	text: string,
+	truncated: boolean,
+};
+
+export type LogEntry = LogEntry_Serialize | LogEntry_Deserialize;
+
+export type LogEntryDetails = {
+	id: number,
+	requestHeaders: LogHeader[],
+	requestBody: LogBody,
+	responseHeaders: LogHeader[],
+	responseBody: LogBody,
+};
+
+export type LogEntry_Deserialize = {
+	id: number,
+	flowId: number,
+	kind: EntryKind,
+	serverId?: number | null,
+	/**  The other side's entry for the same exchange. */
+	pairId?: number | null,
+	/**  Unix time in milliseconds. */
+	startedAt: number,
+	durationMs?: number | null,
+	pending: boolean,
+	method: string,
+	url: string,
+	status?: number | null,
+	ending?: BrowserEnding | null,
+	error?: string | null,
+};
+
+export type LogEntry_Serialize = {
+	id: number,
+	flowId: number,
+	kind: EntryKind,
+	serverId: number | null,
+	/**  The other side's entry for the same exchange. */
+	pairId: number | null,
+	/**  Unix time in milliseconds. */
+	startedAt: number,
+	durationMs: number | null,
+	pending: boolean,
+	method: string,
+	url: string,
+	status: number | null,
+	ending: BrowserEnding | null,
+	error: string | null,
+};
+
+export type LogFlow = LogFlow_Serialize | LogFlow_Deserialize;
+
+export type LogFlow_Deserialize = {
+	id: number,
+	kind: FlowKind,
+	startedBy?: Starter | null,
+	configId?: number | null,
+	configName: string,
+	grantType: string,
+	serverId?: number | null,
+	clientId: string,
+	startedAt: number,
+	endedAt?: number | null,
+};
+
+export type LogFlow_Serialize = {
+	id: number,
+	kind: FlowKind,
+	startedBy: Starter | null,
+	configId: number | null,
+	configName: string,
+	grantType: string,
+	serverId: number | null,
+	clientId: string,
+	startedAt: number,
+	endedAt: number | null,
+};
+
+export type LogHeader = {
+	name: string,
+	value: string,
+};
+
 export type OAuthClient = {
 	id: number,
 	clientId: string,
@@ -338,6 +445,33 @@ export type Registration =
 
 /**  How a client config obtains its `client_id`. */
 export type RegistrationMode = "preregistered" | "cimd" | "dcr";
+
+export type RequestLogView = RequestLogView_Serialize | RequestLogView_Deserialize;
+
+export type RequestLogView_Deserialize = {
+	flows: LogFlow_Deserialize[],
+	/**  Oldest first. */
+	entries: LogEntry_Deserialize[],
+	/**  Requests to servers that were not recorded because too many came at once. */
+	skipped: number,
+	/**  Whether the values are the real ones. */
+	revealed: boolean,
+};
+
+export type RequestLogView_Serialize = {
+	flows: LogFlow_Serialize[],
+	/**  Oldest first. */
+	entries: LogEntry_Serialize[],
+	/**  Requests to servers that were not recorded because too many came at once. */
+	skipped: number,
+	/**  Whether the values are the real ones. */
+	revealed: boolean,
+};
+
+/**  Tells the window to read the log again. Carries nothing that was captured. */
+export type RequestLogged = {
+	newestId: number,
+};
 
 export type ResourceAccessInfo = ResourceAccessInfo_Serialize | ResourceAccessInfo_Deserialize;
 
@@ -457,6 +591,8 @@ export type ServerUser = {
 export type ServerUsersChanged = {
 	serverId: number,
 };
+
+export type Starter = "user" | "tool";
 
 export type SubjectKind = "server" | "clientConfig";
 

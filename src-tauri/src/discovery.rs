@@ -330,19 +330,19 @@ impl Discovery {
         None
     }
 
-    async fn send(&self, url: &str, ask: Ask) -> Result<reqwest::Response, String> {
+    async fn send(&self, url: &str, ask: Ask) -> Result<net::Response, String> {
         let client = self.net.client(url, Redirects::Anywhere, REQUEST_TIMEOUT).await?;
-        let request = match ask {
+        let build = |client: &reqwest::Client| match ask {
             Ask::Get => client.get(url),
             Ask::Initialize => client
                 .post(url)
                 .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
                 .json(&mcp_initialize_request()),
         };
-        request.send().await.map_err(|e| crate::auth_client::request_error_detail(&e))
+        client.send(build).await.map_err(|e| crate::auth_client::request_error_detail(&e))
     }
 
-    fn redirect(&self, url: &str, response: &reqwest::Response) -> Option<String> {
+    fn redirect(&self, url: &str, response: &net::Response) -> Option<String> {
         if !self.net.is_guarded() {
             return None;
         }

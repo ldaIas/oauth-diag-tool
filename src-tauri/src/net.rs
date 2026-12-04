@@ -11,6 +11,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::request_log::{FlowHandle, Recorder, Recording};
+
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,17 +34,30 @@ pub enum Redirects {
 pub struct Net {
     pub timeout: Duration,
     guard: Option<Arc<Guard>>,
+    recorder: Recorder,
 }
 
 impl Default for Net {
     fn default() -> Self {
-        Self { timeout: REQUEST_TIMEOUT, guard: None }
+        Self::new(REQUEST_TIMEOUT, None)
     }
 }
 
 impl Net {
     pub fn new(timeout: Duration, guard: Option<Arc<Guard>>) -> Self {
-        Self { timeout, guard }
+        Self { timeout, guard, recorder: Recorder::Off }
+    }
+
+    /// The same, recording its requests in `flow`.
+    pub fn in_flow(&self, flow: FlowHandle) -> Self {
+        Self { recorder: Recorder::Flow(flow), ..self.clone() }
+    }
+
+    pub fn flow(&self) -> Option<&FlowHandle> {
+        match &self.recorder {
+            Recorder::Flow(flow) => Some(flow),
+            Recorder::Off | Recorder::Inbound(_) => None,
+        }
     }
 
     /// Whether the caller has to follow redirects itself, so that each one is checked.
@@ -52,7 +67,17 @@ impl Net {
 
     /// A client for one request to `url`. A guarded client connects only to the addresses that
     /// were checked, and to nothing else.
-    pub async fn client(&self, url: &str, redirects: Redirects, timeout: Duration) -> Result<reqwest::Client, String> {
+    pub async fn client(&self, url: &str, redirects: Redirects, timeout: Duration) -> Result<Client, String> {
+        match self.build_client(url, redirects, timeout).await {
+            Ok(inner) => Ok(Client::new(inner, self.recorder.clone())),
+            Err(error) => {
+                self.recorder.refused(url, &error);
+                Err(error)
+            }
+        }
+    }
+
+    async fn build_client(&self, url: &str, redirects: Redirects, timeout: Duration) -> Result<reqwest::Client, String> {
         let mut builder = reqwest::Client::builder().timeout(timeout.min(self.timeout)).redirect(match redirects {
             Redirects::None => Policy::none(),
             Redirects::SameOrigin => same_origin(),
@@ -66,6 +91,77 @@ impl Net {
             builder = builder.no_proxy().resolve_to_addrs(url.host_str().unwrap_or_default(), &addresses);
         }
         builder.build().map_err(|e| e.to_string())
+    }
+}
+
+/// Sends requests and records them.
+pub struct Client {
+    inner: reqwest::Client,
+    recorder: Recorder,
+}
+
+impl Client {
+    pub fn new(inner: reqwest::Client, recorder: Recorder) -> Self {
+        Self { inner, recorder }
+    }
+
+    pub fn recorder(&self) -> &Recorder {
+        &self.recorder
+    }
+
+    /// The only way to send a request, so that none goes unrecorded.
+    pub async fn send(&self, build: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder) -> Result<Response, reqwest::Error> {
+        let request = build(&self.inner).build()?;
+        let body = request.body().and_then(|body| body.as_bytes());
+        let mut recording = self.recorder.begin(request.method().as_str(), request.url().as_str(), request.headers(), body);
+        match self.inner.execute(request).await {
+            Ok(inner) => {
+                recording.response(inner.status().as_u16(), inner.headers(), inner.url().as_str());
+                Ok(Response { inner, recording })
+            }
+            Err(error) => {
+                recording.fail(&crate::auth_client::request_error_detail(&error));
+                Err(error)
+            }
+        }
+    }
+}
+
+/// A response whose body is recorded as it is read.
+pub struct Response {
+    inner: reqwest::Response,
+    recording: Recording,
+}
+
+impl Response {
+    pub fn status(&self) -> reqwest::StatusCode {
+        self.inner.status()
+    }
+
+    pub fn headers(&self) -> &reqwest::header::HeaderMap {
+        self.inner.headers()
+    }
+
+    pub fn content_length(&self) -> Option<u64> {
+        self.inner.content_length()
+    }
+
+    pub async fn chunk(&mut self) -> Result<Option<axum::body::Bytes>, reqwest::Error> {
+        match self.inner.chunk().await {
+            Ok(chunk) => {
+                self.recording.body(chunk.as_deref().unwrap_or_default());
+                Ok(chunk)
+            }
+            Err(error) => {
+                self.recording.fail(&crate::auth_client::request_error_detail(&error));
+                Err(error)
+            }
+        }
+    }
+
+    /// Records why the rest of the body is not read.
+    pub fn refuse_body(&mut self, why: &str) {
+        self.recording.fail(why);
     }
 }
 
@@ -91,10 +187,11 @@ pub fn redirect_target(from: &Url, status: u16, location: Option<&str>) -> Optio
 }
 
 /// Reads a text body of limited size, in the charset the response names.
-pub async fn read_text(mut response: reqwest::Response) -> Result<String, String> {
+pub async fn read_text(mut response: Response) -> Result<String, String> {
     let status = response.status().as_u16();
     let too_large = || format!("The response (HTTP {status}) is larger than {} MB, so it was not read", MAX_RESPONSE_BYTES / (1024 * 1024));
     if response.content_length().is_some_and(|length| length > MAX_RESPONSE_BYTES as u64) {
+        response.refuse_body(&too_large());
         return Err(too_large());
     }
     let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).cloned();
@@ -102,6 +199,7 @@ pub async fn read_text(mut response: reqwest::Response) -> Result<String, String
     while let Some(chunk) = response.chunk().await.map_err(|e| crate::auth_client::request_error_detail(&e))? {
         body.extend_from_slice(&chunk);
         if body.len() > MAX_RESPONSE_BYTES {
+            response.refuse_body(&too_large());
             return Err(too_large());
         }
     }
@@ -549,7 +647,7 @@ mod tests {
         let guard = Arc::new(guard(&[(&origin, Reach::Loopback)], &[("pinned.test", &["127.0.0.1"])]));
         let net = Net::new(REQUEST_TIMEOUT, Some(guard));
         let client = net.client(&origin, Redirects::None, REQUEST_TIMEOUT).await.unwrap();
-        assert_eq!(client.get(&origin).send().await.unwrap().text().await.unwrap(), "hit");
+        assert_eq!(read_text(client.send(|c| c.get(&origin)).await.unwrap()).await.unwrap(), "hit");
     }
 
     #[tokio::test]
@@ -570,7 +668,7 @@ mod tests {
                 let url = format!("http://127.0.0.1:{port}{path}");
                 async move {
                     let client = Net::default().client(&url, redirects, REQUEST_TIMEOUT).await.unwrap();
-                    match client.get(&url).send().await {
+                    match client.send(|c| c.get(&url)).await {
                         Ok(response) => read_text(response).await.unwrap(),
                         Err(_) => "error".to_string(),
                     }
@@ -618,7 +716,10 @@ mod tests {
         .await;
         let read = |path: &str| {
             let url = format!("http://127.0.0.1:{port}{path}");
-            async move { read_text(reqwest::get(url).await.unwrap()).await }
+            async move {
+                let client = Net::default().client(&url, Redirects::None, REQUEST_TIMEOUT).await.unwrap();
+                read_text(client.send(|c| c.get(&url)).await.unwrap()).await
+            }
         };
         for path in ["/endless", "/large"] {
             assert!(read(path).await.unwrap_err().contains("larger than 1 MB"), "{path}");

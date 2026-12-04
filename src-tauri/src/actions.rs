@@ -20,6 +20,7 @@ use crate::discovery::{self, DiscoveryFailure, ResourceKind, ServerMetadataRespo
 use crate::mcp_probe::{self, ProbeReport};
 use crate::net::{Net, Resolver, REQUEST_TIMEOUT};
 use crate::redact::{self, Redactor};
+use crate::request_log::{FlowKind, FlowStart, RequestLog};
 use crate::secrets::{self, SecretMemory};
 use crate::results::{OperationKind, Recorder, ResultStore, StoredOutcome, StoredText};
 
@@ -37,19 +38,52 @@ pub struct AppContext {
     pub login_settings: LoginSettings,
     pub request_timeout: std::time::Duration,
     pub resolver: Resolver,
+    pub request_log: RequestLog,
     secret_memory: SecretMemory,
 }
 
 /// Who runs an operation, and what it may reach.
 pub struct Caller {
-    pub net: Net,
-    pub started_by: StartedBy,
-    pub on_phase: Box<dyn Fn(LoginPhase) + Send + Sync>,
+    /// Reached through `begin_flow`, so that every operation is in the request log.
+    net: Net,
+    started_by: StartedBy,
+    on_phase: Box<dyn Fn(LoginPhase) + Send + Sync>,
 }
 
 impl Caller {
     pub fn user(ctx: &AppContext) -> Self {
-        Self { net: Net::new(ctx.request_timeout, None), started_by: StartedBy::User, on_phase: Box::new(|_| {}) }
+        Self::new(Net::new(ctx.request_timeout, None), StartedBy::User, |_| {})
+    }
+
+    pub fn new(net: Net, started_by: StartedBy, on_phase: impl Fn(LoginPhase) + Send + Sync + 'static) -> Self {
+        Self { net, started_by, on_phase: Box::new(on_phase) }
+    }
+
+    /// How one operation makes its requests, which the request log shows as one flow.
+    fn begin_flow(&self, ctx: &AppContext, kind: FlowKind, config_id: Option<i64>) -> Net {
+        let config = config_id.and_then(|id| ctx.with_db(|conn| auth_client::lookup_config(conn, id)).ok());
+        let mut secrets = KnownSecrets::default();
+        if let Some(config) = &config {
+            secrets.add_config(config);
+        }
+        let (config_name, grant_type, client_id) =
+            config.map(|config| (config.name, config.grant_type, config.client_id)).unwrap_or_default();
+        self.net.in_flow(ctx.request_log.begin(FlowStart {
+            kind,
+            started_by: self.started_by.into(),
+            config_id,
+            config_name,
+            grant_type,
+            client_id,
+            secrets: secrets.0,
+        }))
+    }
+}
+
+/// Puts an operation's error in the request log, unless its requests already show one.
+fn log_failure(net: &Net, error: Option<&str>) {
+    if let (Some(flow), Some(error)) = (net.flow(), error) {
+        flow.failed(error);
     }
 }
 
@@ -103,6 +137,7 @@ impl AppContext {
             login_settings: LoginSettings::default(),
             request_timeout: REQUEST_TIMEOUT,
             resolver: Resolver::default(),
+            request_log: RequestLog::default(),
             secret_memory: SecretMemory::default(),
         }
     }
@@ -230,7 +265,7 @@ pub fn start_server_if(
     ctx.with_db(|conn| {
         check(conn)?;
         let mut running = ctx.running.lock().map_err(|e| e.to_string())?;
-        auth_server::start(&ctx.db, conn, &mut running, id, app_handle)
+        auth_server::start(&ctx.db, conn, &mut running, id, app_handle, &ctx.request_log)
     })
 }
 
@@ -301,16 +336,14 @@ pub async fn authorize_as(
     caller: &Caller,
 ) -> Finished<AuthResponse, LoginError> {
     log::info!("authorize_client called: id={}", id);
+    let net = caller.begin_flow(ctx, FlowKind::Authorize, Some(id));
     let mut secrets = KnownSecrets::default();
     let result = match config {
-        Ok(config) => run_authorize(ctx, config, caller, &mut secrets).await,
+        Ok(config) => run_authorize(ctx, config, caller, &net, &mut secrets).await,
         Err(error) => Err(error.into()),
     };
-    let recorded = match &result {
-        Ok(response) => Ok(response),
-        Err(LoginError::Cancelled) => Err("Authorization cancelled"),
-        Err(LoginError::TimedOut(error) | LoginError::Failed(error)) => Err(error.as_str()),
-    };
+    let recorded = result.as_ref().map_err(LoginError::message);
+    log_failure(&net, recorded.err());
     let result_id = record_response(ctx, id, OperationKind::Authorize, secrets, recorded);
     Finished { result, result_id }
 }
@@ -319,6 +352,7 @@ async fn run_authorize(
     ctx: &AppContext,
     config: ResolvedClientConfig,
     caller: &Caller,
+    net: &Net,
     secrets: &mut KnownSecrets,
 ) -> Result<AuthResponse, LoginError> {
     let id = config.id;
@@ -330,7 +364,7 @@ async fn run_authorize(
         "authorization_code" => {
             let (_place, cancelled) = ctx.pending.begin(id, &config.name, caller.started_by).await?;
             let login = Login {
-                net: &caller.net,
+                net,
                 settings: &ctx.login_settings,
                 started_by: caller.started_by,
                 cancelled,
@@ -338,7 +372,7 @@ async fn run_authorize(
             };
             auth_client::authorize_code_flow(config, login, &mut secrets.0).await?
         }
-        "client_credentials" => auth_client::authorize_client_credentials(&caller.net, config).await?,
+        "client_credentials" => auth_client::authorize_client_credentials(net, config).await?,
         other => return Err(format!("Unsupported grant type: {}", other).into()),
     };
     save_refresh_token(ctx, id, &response)?;
@@ -371,23 +405,25 @@ pub async fn refresh(ctx: &AppContext, id: i64) -> Result<AuthResponse, String> 
 /// Callers hold the config's `in_flight` entry.
 pub async fn refresh_as(ctx: &AppContext, id: i64, input: Result<RefreshInput, String>, caller: &Caller) -> Finished<AuthResponse> {
     log::info!("refresh_token called: id={}", id);
+    let net = caller.begin_flow(ctx, FlowKind::Refresh, Some(id));
     let mut secrets = KnownSecrets::default();
     let result = match input {
-        Ok(input) => run_refresh(ctx, input, caller, &mut secrets).await,
+        Ok(input) => run_refresh(ctx, input, &net, &mut secrets).await,
         Err(error) => Err(error),
     };
+    log_failure(&net, result.as_ref().err().map(String::as_str));
     let result_id = record_response(ctx, id, OperationKind::Refresh, secrets, result.as_ref().map_err(String::as_str));
     Finished { result, result_id }
 }
 
-async fn run_refresh(ctx: &AppContext, input: RefreshInput, caller: &Caller, secrets: &mut KnownSecrets) -> Result<AuthResponse, String> {
+async fn run_refresh(ctx: &AppContext, input: RefreshInput, net: &Net, secrets: &mut KnownSecrets) -> Result<AuthResponse, String> {
     let RefreshInput { config, refresh_token, disabled } = input;
     secrets.add_config(&config);
     secrets.0.push(refresh_token.clone());
     check_local_target(ctx, &config.token_url, metadata_document_client_id(&config)).await?;
     let resource = auth_client::refresh_resource_param(&config, &disabled);
 
-    let response = auth_client::refresh_token_flow(&caller.net, &config, refresh_token, resource, disabled).await?;
+    let response = auth_client::refresh_token_flow(net, &config, refresh_token, resource, disabled).await?;
     // A server that rotates refresh tokens sends a new one.
     save_refresh_token(ctx, config.id, &response)?;
     Ok(response)
@@ -406,12 +442,14 @@ pub async fn call_resource_as(
     caller: &Caller,
 ) -> Finished<AuthResponse> {
     log::info!("call_resource called: id={}", id);
+    let net = caller.begin_flow(ctx, FlowKind::Resource, Some(id));
     let run = async {
         let resource_url = resource_url?;
         check_local_target(ctx, &resource_url, None).await?;
-        auth_client::call_resource(&caller.net, &resource_url, access_token).await
+        auth_client::call_resource(&net, &resource_url, access_token).await
     };
     let result = run.await;
+    log_failure(&net, result.as_ref().err().map(String::as_str));
     let secrets = KnownSecrets(vec![access_token.to_string()]);
     let result_id = record_response(ctx, id, OperationKind::Resource, secrets, result.as_ref().map_err(String::as_str));
     Finished { result, result_id }
@@ -440,12 +478,14 @@ pub async fn probe_mcp_as(
     caller: &Caller,
 ) -> Finished<ProbeReport> {
     log::info!("probe_mcp called: id={}", id);
+    let net = caller.begin_flow(ctx, FlowKind::McpProbe, Some(id));
     let run = async {
         let mcp_url = mcp_url?;
         check_local_target(ctx, &mcp_url, None).await?;
-        mcp_probe::probe(&caller.net, &mcp_url, access_token).await
+        mcp_probe::probe(&net, &mcp_url, access_token).await
     };
     let result = run.await;
+    log_failure(&net, result.as_ref().err().map(String::as_str));
     let secrets = KnownSecrets(vec![access_token.to_string()]);
     let result_id = record(ctx, id, OperationKind::McpProbe, secrets, None, |r| match &result {
         Ok(report) => r.probe(report),
@@ -466,10 +506,12 @@ pub async fn verify_client_document_as(
     caller: &Caller,
 ) -> Finished<Vec<CheckResult>> {
     log::info!("verify_client_document called: id={}", id);
+    let net = caller.begin_flow(ctx, FlowKind::VerifyDocument, Some(id));
     let result = match config {
-        Ok(config) => run_verify_client_document(&config, caller).await,
+        Ok(config) => run_verify_client_document(&config, &net).await,
         Err(error) => Err(error),
     };
+    log_failure(&net, result.as_ref().err().map(String::as_str));
     let result_id = record(ctx, id, OperationKind::VerifyDocument, KnownSecrets::default(), None, |r| match &result {
         Ok(checks) => r.checks(checks),
         Err(error) => r.failed(error),
@@ -477,7 +519,7 @@ pub async fn verify_client_document_as(
     Finished { result, result_id }
 }
 
-async fn run_verify_client_document(config: &ResolvedClientConfig, caller: &Caller) -> Result<Vec<CheckResult>, String> {
+async fn run_verify_client_document(config: &ResolvedClientConfig, net: &Net) -> Result<Vec<CheckResult>, String> {
     if config.registration_mode != RegistrationMode::Cimd {
         return Err("This configuration does not use a client metadata document".to_string());
     }
@@ -488,7 +530,7 @@ async fn run_verify_client_document(config: &ResolvedClientConfig, caller: &Call
         scopes: &config.scopes,
         serve_locally: config.serve_client_metadata,
     };
-    Ok(client_registration::verify_client_document(&caller.net, &subject).await)
+    Ok(client_registration::verify_client_document(net, &subject).await)
 }
 
 pub async fn register_client(
@@ -500,7 +542,9 @@ pub async fn register_client(
 ) -> Result<AuthResponse, String> {
     log::info!("register_client called: endpoint={}", registration_endpoint);
     let body = client_registration::registration_request(client_name, &auth_client::callback_url(), token_auth_method, scopes);
-    let result = client_registration::register_client(&Caller::user(ctx).net, registration_endpoint, &body).await;
+    let net = Caller::user(ctx).begin_flow(ctx, FlowKind::Registration, None);
+    let result = client_registration::register_client(&net, registration_endpoint, &body).await;
+    log_failure(&net, result.as_ref().err().map(String::as_str));
 
     let mut secrets = KnownSecrets(result.as_ref().map(|response| redact::secrets_in_json(&response.body)).unwrap_or_default());
     secrets.0.extend(secrets::in_url(registration_endpoint));
@@ -531,7 +575,9 @@ pub async fn discover_as(
     issuer_url: &str,
     caller: &Caller,
 ) -> Finished<ServerMetadataResponse, DiscoveryFailure> {
-    let result = discovery::discover(&caller.net, resource_url, kind, issuer_url).await;
+    let net = caller.begin_flow(ctx, FlowKind::Discovery, None);
+    let result = discovery::discover(&net, resource_url, kind, issuer_url).await;
+    log_failure(&net, result.as_ref().err().map(|failure| failure.error.as_str()));
     let mut secrets = KnownSecrets(secrets::in_url(issuer_url));
     secrets.0.extend(secrets::in_url(resource_url));
     secrets.add_current(ctx);

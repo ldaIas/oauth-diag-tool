@@ -11,7 +11,7 @@ use base64::Engine;
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 pub const PLACEHOLDER: &str = "[REDACTED]";
@@ -335,10 +335,20 @@ fn redact_tag(caps: &Captures) -> String {
     format!("<{}{}>{}", tag, attributes, text)
 }
 
+/// Every literal is at least this long.
+fn literal_start(bytes: &[u8]) -> [u8; MIN_LITERAL] {
+    let mut start = [0; MIN_LITERAL];
+    start.copy_from_slice(&bytes[..MIN_LITERAL]);
+    start
+}
+
 /// Hides secrets in text, JSON, URLs and headers.
 pub struct Redactor {
     /// Written forms of the known secrets, longest first so a short one never splits a long one.
     literals: Vec<String>,
+    /// Which literals begin with these bytes, so that a text is searched only for the ones it
+    /// can contain.
+    by_start: HashMap<[u8; MIN_LITERAL], Vec<usize>>,
     short_literals: Vec<Regex>,
 }
 
@@ -366,7 +376,11 @@ impl Redactor {
         }
         let mut literals: Vec<String> = literals.into_iter().collect();
         literals.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        Self { literals, short_literals }
+        let mut by_start: HashMap<_, Vec<usize>> = HashMap::new();
+        for (index, literal) in literals.iter().enumerate() {
+            by_start.entry(literal_start(literal.as_bytes())).or_default().push(index);
+        }
+        Self { literals, by_start, short_literals }
     }
 
     /// A response body: JSON is redacted by structure and re-serialized, anything else as text.
@@ -493,7 +507,14 @@ impl Redactor {
 
     fn hide_literals(&self, text: &str) -> String {
         let mut out = text.to_string();
-        for literal in &self.literals {
+        let mut candidates: Vec<usize> = Vec::new();
+        if !self.by_start.is_empty() {
+            let starts = text.as_bytes().windows(MIN_LITERAL).map(literal_start);
+            candidates.extend(starts.filter_map(|start| self.by_start.get(&start)).flatten());
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+        for literal in candidates.into_iter().map(|index| &self.literals[index]) {
             if out.contains(literal.as_str()) {
                 out = out.replace(literal.as_str(), PLACEHOLDER);
             }
