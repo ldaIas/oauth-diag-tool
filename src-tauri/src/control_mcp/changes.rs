@@ -34,6 +34,7 @@ use crate::actions::{self, AppContext};
 use crate::auth_client::{self, ClientConfig, ClientConfigInput};
 use crate::auth_server::{self, OAuthClient, Registration, ServerConfig, ServerSettingsInput, StoppingServer};
 use crate::cimd::{classify_client_id, ClientIdKind};
+use crate::jws::KeyRing;
 use crate::client_registration::{credential_style, local_document_url, CredentialStyle, RegistrationMode, TokenAuthMethod};
 use crate::redact::is_secret_name;
 use crate::secrets;
@@ -86,6 +87,9 @@ pub struct SettingsPatch {
     pub cimd_allow_http: Option<bool>,
     pub mcp_enabled: Option<bool>,
     pub public_url: Option<String>,
+    pub oidc_enabled: Option<bool>,
+    pub rsa_signing: Option<bool>,
+    pub ml_dsa_signing: Option<bool>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -95,6 +99,7 @@ pub enum Change {
     StartServer { id: i64 },
     StopServer { id: i64 },
     RestartServer { id: i64 },
+    RotateServerKeys { id: i64 },
     AddServerClient { server_id: i64 },
     CreateConfig { patch: Box<ConfigPatch> },
     UpdateConfig { id: i64, patch: Box<ConfigPatch> },
@@ -118,6 +123,7 @@ pub enum Step {
     StartServer { id: i64 },
     StopServer { id: i64 },
     RestartServer { id: i64, public_url: String },
+    RotateServerKeys { id: i64 },
     AddServerClient { server_id: i64 },
     SaveConfig { id: Option<i64>, input: Box<ClientConfigInput>, clear_tokens: bool },
     Run(Box<PlannedRun>),
@@ -145,6 +151,8 @@ pub struct Progress {
     stopping: Option<StoppingServer>,
     /// The server to start again, with the public URL the decision was made for.
     restart: Option<(i64, String)>,
+    /// Keys to replace, and for how many seconds the old ones stay published.
+    rotate: Option<(Arc<KeyRing>, i64)>,
 }
 
 pub fn invalid<T>(message: impl Into<String>) -> Result<T, ToolError> {
@@ -214,6 +222,7 @@ pub fn plan(ctx: &Arc<AppContext>, shared: &Shared, key: &KeyHash, conn: &Connec
         Change::UpdateServer { id, patch } => plan_update_server(ctx, conn, *id, patch),
         Change::StartServer { id } => plan_start(ctx, conn, *id, false),
         Change::RestartServer { id } => plan_start(ctx, conn, *id, true),
+        Change::RotateServerKeys { id } => plan_rotate(ctx, conn, *id),
         Change::StopServer { id } => {
             let server = find_server(ctx, conn, *id)?;
             if !server.running {
@@ -356,11 +365,20 @@ fn plan_update_server(ctx: &AppContext, conn: &Connection, id: i64, patch: &Sett
         ("Dynamic client registration", &mut next.dcr_enabled, patch.dcr_enabled),
         ("http client ID URLs on localhost", &mut next.cimd_allow_http, patch.cimd_allow_http),
         ("MCP endpoint", &mut next.mcp_enabled, patch.mcp_enabled),
+        ("OpenID Connect", &mut next.oidc_enabled, patch.oidc_enabled),
+        ("RS256 signing key", &mut next.rsa_signing, patch.rsa_signing),
+        ("ML-DSA-65 signing key", &mut next.ml_dsa_signing, patch.ml_dsa_signing),
     ] {
         if let Some(value) = value.filter(|value| value != field) {
             changes.push(line(label, yes_no(*field), yes_no(value)));
             *field = value;
         }
+    }
+
+    if next.oidc_enabled && !next.rsa_signing && !next.ml_dsa_signing {
+        return Err(ToolError::Arguments(
+            "An OpenID Connect server needs at least one signing algorithm: turn on rs256Signing or mlDsa65Signing".to_string(),
+        ));
     }
 
     let exposed = !saved.public_url.is_empty() || applied.as_deref().is_some_and(|url| !url.is_empty());
@@ -377,8 +395,9 @@ fn plan_update_server(ctx: &AppContext, conn: &Connection, id: i64, patch: &Sett
     let mut notes = Vec::new();
     if !next.public_url.is_empty() || exposed {
         notes.push(format!(
-            "With this change: login as a server user {}, dynamic client registration {}, client ID metadata documents {}, http client ID URLs {}, MCP endpoint {}.",
+            "With this change: login as a server user {}, dynamic client registration {}, client ID metadata documents {}, http client ID URLs {}, MCP endpoint {}, OpenID Connect {}.",
             yes_no(next.user_based), yes_no(next.dcr_enabled), yes_no(next.cimd_enabled), yes_no(next.cimd_allow_http), yes_no(next.mcp_enabled),
+            yes_no(next.oidc_enabled),
         ));
         notes.push(if next.redirect_url_override.is_empty() {
             "No redirect URL override is set.".to_string()
@@ -431,6 +450,33 @@ fn plan_start(ctx: &AppContext, conn: &Connection, id: i64, restart: bool) -> Re
         )],
     };
     Ok(Plan { step, fingerprint: fingerprint(&(format!("{settings:?}"), applied, &server.config_name))?, prompt, alternative: None, grants: Vec::new() })
+}
+
+fn plan_rotate(ctx: &AppContext, conn: &Connection, id: i64) -> Result<Plan, ToolError> {
+    let server = find_server(ctx, conn, id)?;
+    if !server.running {
+        return invalid("The server is not running. It makes new keys when it starts.");
+    }
+    ctx.running.lock().map_err(|e| ToolError::Internal(e.to_string()))?.key_ring(id).map_err(ToolError::Arguments)?;
+    let applied = applied_public_url(ctx, id)?.unwrap_or_default();
+    let step = Step::RotateServerKeys { id };
+    if applied.is_empty() {
+        return unapproved(step);
+    }
+    let viewer = viewer(ctx, conn)?;
+    let prompt = ApprovalPrompt {
+        title: format!("Rotate the signing keys of server {}", quoted(&server.config_name)),
+        reasons: vec!["This server has a public URL, so verifiers outside this computer may rely on its keys.".to_string()],
+        changes: vec![PromptChange {
+            label: "Public URL in use".to_string(),
+            before: String::new(),
+            after: display(&viewer.url(&applied), MAX_URL_SHOWN),
+            destination: destination(&applied),
+            is_change: false,
+        }],
+        notes: vec!["New tokens are signed with new keys. The old keys stay in the JWKS until the tokens they signed have expired.".to_string()],
+    };
+    Ok(Plan { step, fingerprint: fingerprint(&(applied, &server.config_name))?, prompt, alternative: None, grants: Vec::new() })
 }
 
 fn url_fields(config: &ClientConfig) -> [(&'static str, &str); 5] {
@@ -516,6 +562,8 @@ fn blank_config() -> ClientConfig {
         serve_client_metadata: false,
         mcp_url: String::new(),
         token_for_mcp: false,
+        signing_alg: String::new(),
+        signing_algs_supported: String::new(),
     }
 }
 
@@ -540,6 +588,8 @@ fn into_input(config: ClientConfig) -> ClientConfigInput {
         serve_client_metadata: config.serve_client_metadata,
         mcp_url: config.mcp_url,
         token_for_mcp: config.token_for_mcp,
+        signing_alg: config.signing_alg,
+        signing_algs_supported: config.signing_algs_supported,
     }
 }
 
@@ -925,7 +975,7 @@ pub fn apply(
     let step = match plan.step {
         Step::Run(run) => {
             let target = Target::Run(operations::start(ctx, shared, key, conn, *run)?);
-            return Ok(Progress { target, stopping: None, restart: None });
+            return Ok(Progress { target, stopping: None, restart: None, rotate: None });
         }
         step => step,
     };
@@ -944,7 +994,7 @@ pub fn apply(
 
 fn carry_out(ctx: &AppContext, conn: &Connection, step: Step, app: Option<tauri::AppHandle>) -> Result<Progress, ToolError> {
     let internal = ToolError::Internal;
-    let done = |target| Ok(Progress { target, stopping: None, restart: None });
+    let done = |target| Ok(Progress { target, stopping: None, restart: None, rotate: None });
     match step {
         Step::Run(_) => Err(internal("a run is started by apply".to_string())),
         Step::CreateServer { name, port } => {
@@ -969,7 +1019,11 @@ fn carry_out(ctx: &AppContext, conn: &Connection, step: Step, app: Option<tauri:
             };
             let mut running = ctx.running.lock().map_err(|e| internal(e.to_string()))?;
             let stopping = auth_server::begin_stop(&mut running, id).map_err(ToolError::Arguments)?;
-            Ok(Progress { target: Target::Server(id), stopping: Some(stopping), restart })
+            Ok(Progress { target: Target::Server(id), stopping: Some(stopping), restart, rotate: None })
+        }
+        Step::RotateServerKeys { id } => {
+            let rotate = ctx.running.lock().map_err(|e| internal(e.to_string()))?.key_ring(id).map_err(ToolError::Arguments)?;
+            Ok(Progress { target: Target::Server(id), stopping: None, restart: None, rotate: Some(rotate) })
         }
         Step::AddServerClient { server_id } => {
             let client_id = auth_server::add_client(conn, server_id).map_err(internal)?;
@@ -1000,6 +1054,11 @@ fn carry_out(ctx: &AppContext, conn: &Connection, step: Step, app: Option<tauri:
 pub fn finish(ctx: &AppContext, progress: Progress, app: Option<tauri::AppHandle>) -> Result<Target, ToolError> {
     if let Some(stopping) = progress.stopping {
         stopping.wait();
+    }
+    // Key generation is slow, so it runs without the database lock.
+    if let Some((ring, retire_after)) = progress.rotate {
+        let now = chrono::Utc::now().timestamp();
+        ring.rotate(now, now + retire_after).map_err(ToolError::Internal)?;
     }
     if let Some((id, public_url)) = progress.restart {
         actions::start_server_if(ctx, id, app, |conn| {

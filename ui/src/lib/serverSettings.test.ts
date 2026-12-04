@@ -33,6 +33,9 @@ const edit: SettingsEdit = {
   cimdAllowHttp: true,
   mcpEnabled: true,
   publicUrl: "",
+  oidcEnabled: true,
+  rsaSigning: false,
+  mlDsaSigning: true,
 };
 
 describe("toServerSettings", () => {
@@ -47,6 +50,9 @@ describe("toServerSettings", () => {
       cimdAllowHttp: true,
       mcpEnabled: true,
       publicUrl: "",
+      oidcEnabled: true,
+      rsaSigning: false,
+      mlDsaSigning: true,
     });
   });
 
@@ -61,6 +67,9 @@ describe("toServerSettings", () => {
       cimdAllowHttp: true,
       mcpEnabled: true,
       publicUrl: "",
+      oidcEnabled: true,
+      rsaSigning: false,
+      mlDsaSigning: true,
     });
   });
 });
@@ -77,6 +86,9 @@ describe("settingsEditFor", () => {
       cimdAllowHttp: true,
       mcpEnabled: true,
       publicUrl: "https://tunnel.example",
+      oidcEnabled: false,
+      rsaSigning: true,
+      mlDsaSigning: false,
     } as ServerConfig;
     expect(settingsEditFor(server)).toEqual({
       redirectUrlOverride: "http://x/cb",
@@ -88,6 +100,9 @@ describe("settingsEditFor", () => {
       cimdAllowHttp: true,
       mcpEnabled: true,
       publicUrl: "https://tunnel.example",
+      oidcEnabled: false,
+      rsaSigning: true,
+      mlDsaSigning: false,
     });
   });
 });
@@ -134,6 +149,13 @@ describe("validateSettings", () => {
     expect(validateSettings({ ...edit, redirectUrlOverride: "not a url" }).redirectUrlOverride).toBeDefined();
   });
 
+  test("needs a signing algorithm only with OpenID Connect", () => {
+    const none = { ...edit, rsaSigning: false, mlDsaSigning: false };
+    expect(validateSettings(none).signing).toBe("Turn on at least one signing algorithm");
+    expect(validateSettings({ ...none, oidcEnabled: false }).signing).toBeUndefined();
+    expect(validateSettings(edit).signing).toBeUndefined();
+  });
+
   test("accepts an empty or origin-only public URL and rejects one with a path", () => {
     expect(validateSettings({ ...edit, publicUrl: "https://tunnel.example/" })).toEqual({});
     expect(validateSettings({ ...edit, publicUrl: "https://tunnel.example/oauth" }).publicUrl).toBeDefined();
@@ -150,6 +172,9 @@ describe("settingsChanged", () => {
 
   test("is true for any real difference, including an emptied expiry", () => {
     expect(settingsChanged({ ...edit, mcpEnabled: false }, server)).toBe(true);
+    expect(settingsChanged({ ...edit, oidcEnabled: false }, server)).toBe(true);
+    expect(settingsChanged({ ...edit, rsaSigning: true }, server)).toBe(true);
+    expect(settingsChanged({ ...edit, mlDsaSigning: false }, server)).toBe(true);
     expect(settingsChanged({ ...edit, accessTokenExpiry: "" }, server)).toBe(true);
     expect(settingsChanged({ ...edit, publicUrl: "https://tunnel.example" }, server)).toBe(true);
   });

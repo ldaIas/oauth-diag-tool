@@ -67,6 +67,7 @@ function clientTarget(flow: LogFlow, entry: LogEntry): Participant {
     case null:
       break;
     case "serverMetadata":
+    case "jwks":
       return "authServer";
     case "challenge":
     case "resourceMetadata":
@@ -85,6 +86,8 @@ function clientTarget(flow: LogFlow, entry: LogEntry): Participant {
       return "resourceServer";
     case "verifyDocument":
       return "documentHost";
+    case "verifyToken":
+      return "authServer";
     case "discovery":
       return path.includes(WELL_KNOWN) ? serverRole(path) : "resourceServer";
     case "authorize":
@@ -134,6 +137,8 @@ function requestPurpose(flow: LogFlow, entry: LogEntry): string | null {
       return "Get protected resource metadata";
     case "serverMetadata":
       return "Get authorization server metadata";
+    case "jwks":
+      return "Get the server's JWKS";
     case "mcpInitialize":
       return "MCP initialize";
     case "mcpInitialized":
@@ -159,6 +164,8 @@ function requestPurpose(flow: LogFlow, entry: LogEntry): string | null {
       return "Call MCP endpoint";
     case "verifyDocument":
       return "Get client metadata document";
+    case "verifyToken":
+      return "Get the server's JWKS";
     case "discovery":
       return "Ask for a challenge";
     case "registration":
@@ -345,6 +352,8 @@ function flowAction(flow: LogFlow): string {
       return "MCP probe";
     case "verifyDocument":
       return "verify client metadata document";
+    case "verifyToken":
+      return "verify token";
     case "discovery":
       return "Discovery";
     case "registration":

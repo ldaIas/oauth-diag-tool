@@ -169,7 +169,7 @@ pub fn of(entry: &Entry) -> Facts {
     }
     if let Ok(serde_json::Value::Object(body)) = serde_json::from_str(&entry.response_body.text(&entry.response_headers)) {
         let text = |name: &str| body.get(name).and_then(|value| value.as_str()).map(str::to_string);
-        facts.issued.extend(["access_token", "refresh_token"].iter().filter_map(|name| text(name)));
+        facts.issued.extend(["access_token", "refresh_token", "id_token"].iter().filter_map(|name| text(name)));
         facts.registered_client_id = text("client_id").filter(|id| entry.status == Some(201) && id.len() <= MAX_IDENTITY_BYTES);
     }
     facts.presented.truncate(MAX_PRESENTED);

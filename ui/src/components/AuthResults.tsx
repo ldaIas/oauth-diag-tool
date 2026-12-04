@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useState } from "react";
-import type { DiscoveryStep } from "../bindings";
-import type { AuthState, MetadataState, ProbeState, VerifyState } from "../hooks/useClientConfigListUi";
+import type { CheckResult, DiscoveryStep } from "../bindings";
+import type { AuthState, MetadataState, ProbeState, TokenVerifyState, VerifyState } from "../hooks/useClientConfigListUi";
 import { decodeJwt, splitAtAccessToken } from "../lib/accessToken";
 import { traceStatusLabel, traceTone } from "../lib/discoveryTrace";
 import { helpText } from "../lib/help";
@@ -198,18 +198,7 @@ export function VerifyStateView({ state }: { state: VerifyState }) {
         </div>
       );
     case "done":
-      return (
-        <div className="auth-headers-list">
-          {state.checks.map((check, index) => (
-            <div className="trace-step" key={index}>
-              <span className={`trace-status ${check.passed ? "trace-ok" : "trace-fail"}`}>{check.passed ? "pass" : "fail"}</span>
-              <span className="trace-detail">
-                <span className="trace-outcome">{check.message}</span>
-              </span>
-            </div>
-          ))}
-        </div>
-      );
+      return <CheckList checks={state.checks} />;
     case "error":
       return <ErrorBlock error={state.error} />;
     default: {
@@ -312,4 +301,49 @@ function ErrorBlock({ error }: { error: string }) {
       <span className="auth-error-text">{error}</span>
     </div>
   );
+}
+
+function CheckList({ checks }: { checks: CheckResult[] }) {
+  return (
+    <div className="auth-headers-list">
+      {checks.map((check, index) => (
+        <div className="trace-step" key={index}>
+          <span className={`trace-status ${check.passed ? "trace-ok" : "trace-fail"}`}>{check.passed ? "pass" : "fail"}</span>
+          <span className="trace-detail">
+            <span className="trace-outcome">{check.message}</span>
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function TokenVerifyStateView({ state }: { state: TokenVerifyState }) {
+  switch (state.kind) {
+    case "idle":
+      return null;
+    case "loading":
+      return (
+        <div className="metadata-hint">
+          <span className="auth-loading">Fetching the server's JWKS...</span>
+        </div>
+      );
+    case "done":
+      return (
+        <>
+          {state.tokens.map((token) => (
+            <div key={token.label}>
+              <div className="metadata-hint">{token.label}</div>
+              <CheckList checks={token.checks} />
+            </div>
+          ))}
+        </>
+      );
+    case "error":
+      return <ErrorBlock error={state.error} />;
+    default: {
+      const exhaustive: never = state;
+      return exhaustive;
+    }
+  }
 }

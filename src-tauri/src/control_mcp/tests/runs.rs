@@ -13,7 +13,7 @@ use crate::auth_client::{self, BrowserOpener, LoginSettings};
 use crate::control_mcp::runs::RunKind;
 use crate::control_mcp::ToolRunOutcome;
 
-const RUN_TOOLS: [&str; 8] = [
+const RUN_TOOLS: [&str; 9] = [
     "discover",
     "start_login",
     "get_login_status",
@@ -22,6 +22,7 @@ const RUN_TOOLS: [&str; 8] = [
     "call_resource",
     "probe_mcp",
     "verify_client_document",
+    "verify_token",
 ];
 
 type Answer = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -295,7 +296,7 @@ fn bad_arguments_are_refused() {
         app.error("discover", arguments);
     }
     for arguments in [json!({}), json!({ "configId": "1" }), json!({ "configId": -1 }), json!({ "configId": 99 })] {
-        for tool in ["start_login", "refresh_token", "call_resource", "probe_mcp", "verify_client_document"] {
+        for tool in ["start_login", "refresh_token", "call_resource", "probe_mcp", "verify_client_document", "verify_token"] {
             app.error(tool, arguments.clone());
         }
     }
@@ -320,7 +321,7 @@ fn an_ai_tool_sets_up_a_pair_and_logs_in_with_a_browser() {
         fields.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         app.ok("create_client_config", fields)["configId"].as_i64().unwrap()
     };
-    let id = config("pair", json!({ "scopes": "openid offline_access", "resourceUrl": format!("{local}/resource") }));
+    let id = config("pair", json!({ "scopes": "read offline_access", "resourceUrl": format!("{local}/resource") }));
 
     let answer = app.run("start_login", id);
     let prompt = app.last_prompt();
@@ -1022,3 +1023,65 @@ fn the_request_log_names_ai_tools_as_the_starter_and_no_tool_reads_it() {
     assert!(sent[0].request_body.text.contains("PLANTEDrefreshtoken"));
     assert!(!done.to_string().contains("PLANTED"), "{done}");
 }
+
+#[test]
+fn a_token_of_an_own_openid_provider_is_verified_without_asking() {
+    let app = app(idle_browser());
+    let server = app.ok("create_server", json!({ "name": "op", "port": free_port() }))["serverId"].clone();
+    app.ok("update_server", json!({ "serverId": server, "openidConnect": true, "mlDsa65Signing": true }));
+    let client = app.ok("add_server_client", json!({ "serverId": server }))["serverClientId"].clone();
+    app.ok("start_server", json!({ "serverId": server }));
+    let fields = json!({ "name": "c", "useServerClientId": client, "grantType": "client_credentials", "scopes": "read" });
+    let id = app.ok("create_client_config", fields)["configId"].as_i64().unwrap();
+    assert!(app.error("verify_token", json!({ "configId": id })).contains("no access token"));
+    app.run("start_login", id);
+    let token = app.ctx.access_tokens.get(id).unwrap();
+
+    let verified = app.run("verify_token", id);
+    assert_eq!((verified["status"].as_str(), &verified["result"]["succeeded"]), (Some("done"), &json!(true)), "{verified}");
+    app.ok("rotate_server_keys", json!({ "serverId": server }));
+    let again = app.run("verify_token", id);
+    assert_eq!(again["result"]["succeeded"], true, "a token signed before the rotation still verifies: {again}");
+    let shown = [verified, again].map(|answer| answer.to_string()).concat() + &every_output(&app);
+    assert!(!shown.contains(&token));
+    let finished = app.notices.0.lock().unwrap().iter().any(|notice| {
+        matches!(notice, ControlMcpNotice::RunFinished { run_kind: RunKind::VerifyToken, outcome: ToolRunOutcome::Checks { .. }, .. })
+    });
+    assert!(finished);
+    app.ok("stop_server", json!({ "serverId": server }));
+}
+
+#[test]
+fn verifying_a_token_asks_for_the_issuer_and_then_for_where_its_keys_are() {
+    let app = app(idle_browser());
+    let keys = crate::jws::test_keys::both();
+    let jwks_body = keys.jwks(0).to_string();
+    let jwks = Site::new(move |_| ok_json(&jwks_body));
+    let jwks_uri = jwks.url("/keys");
+    let issuer = Site::new(move |request| {
+        let host = request.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("host: ").map(str::to_string)).unwrap();
+        ok_json(&json!({ "issuer": format!("http://{host}"), "jwks_uri": jwks_uri }).to_string())
+    });
+    let id = app.site_config(&issuer, "client_credentials");
+    app.sql(&format!("UPDATE oauth_client_configs SET issuer_url = '{}' WHERE id = {id}", issuer.url("")));
+    let claims = json!({ "iss": issuer.url(""), "exp": i64::MAX / 2 });
+    app.ctx.access_tokens.set(id, keys.sign(crate::jws::Algorithm::MlDsa65, "at+jwt", &claims).unwrap());
+
+    let answer = app.run("verify_token", id);
+    assert!(app.last_prompt().contains("Fetches metadata from"), "{}", app.last_prompt());
+    assert_eq!(issuer.hits(), 0);
+    let stopped = app.until(&app.approve(&answer), "waiting_for_approval");
+    assert!(issuer.hits() > 0);
+    assert_eq!(jwks.hits(), 0, "the keys' address is asked about first");
+    assert!(app.last_prompt().contains("Fetches keys from") && app.last_prompt().contains(&jwks.url("")));
+    let done = app.until(&app.approve(&stopped), "done");
+    assert_eq!(done["result"]["succeeded"], true, "{done}");
+    assert_eq!(app.run("verify_token", id)["status"], "done", "both addresses are remembered");
+
+    let empty = Site::new(|_| ok_json(&json!({ "issuer": "x" }).to_string()));
+    app.sql(&format!("UPDATE oauth_client_configs SET issuer_url = '{}' WHERE id = {id}", empty.url("")));
+    let run = app.approve(&app.run("verify_token", id));
+    let failed = app.until(&run, "failed");
+    assert!(failed.to_string().contains(crate::jwks_verify::JWKS_UNAVAILABLE), "{failed}");
+}
+

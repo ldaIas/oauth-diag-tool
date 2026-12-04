@@ -34,6 +34,15 @@ pub fn cut(text: String, limit: usize) -> String {
     format!("{}… [cut]", &text[..end])
 }
 
+/// Public key ids, nothing secret.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyView {
+    kid: String,
+    alg: String,
+    retired_until: Option<i64>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerView {
@@ -51,6 +60,12 @@ pub struct ServerView {
     mcp_url: Option<String>,
     mcp_active: bool,
     registration_url: Option<String>,
+    /// OpenID Provider: discovery, JWKS and ID tokens, signed with `signing_algorithms`
+    openid_connect: bool,
+    signing_algorithms: Vec<&'static str>,
+    jwks_url: Option<String>,
+    /// The keys a running OpenID Provider publishes; retired ones stay until `retiredUntil`.
+    signing_keys: Vec<KeyView>,
     user_based_login: bool,
     user_count: usize,
     client_id_metadata_documents: bool,
@@ -81,6 +96,8 @@ struct ServerClientView {
 struct RegistrationView {
     client_name: String,
     redirect_uris: Vec<String>,
+    /// Empty when the client asked for none
+    id_token_signed_response_alg: String,
 }
 
 #[derive(Serialize)]
@@ -239,6 +256,14 @@ impl Viewer {
             mcp_url: server.mcp_enabled.then(|| format!("{issuer}/mcp")),
             mcp_active: server.mcp_active,
             registration_url: server.dcr_enabled.then(|| format!("{issuer}/register")),
+            openid_connect: server.oidc_enabled,
+            signing_algorithms: signing_algorithms(server),
+            jwks_url: server.oidc_enabled.then(|| format!("{issuer}/jwks")),
+            signing_keys: server
+                .signing_keys
+                .iter()
+                .map(|key| KeyView { kid: key.kid.clone(), alg: key.alg.clone(), retired_until: key.retired_until })
+                .collect(),
             issuer_url: issuer,
             user_based_login: server.user_based,
             user_count: server.users.len(),
@@ -264,6 +289,7 @@ impl Viewer {
             untrusted_registration: (client.registration == Registration::Dynamic).then(|| RegistrationView {
                 client_name: cut(self.text(&client.client_name), MAX_SUMMARY),
                 redirect_uris: client.redirect_uris.iter().take(MAX_REDIRECT_URIS).map(|uri| cut(self.url(uri), MAX_SUMMARY)).collect(),
+                id_token_signed_response_alg: cut(self.text(&client.id_token_signed_response_alg), MAX_SUMMARY),
             }),
         }
     }
@@ -423,6 +449,17 @@ pub fn verdict(outcome: &StoredOutcome) -> (bool, Option<u16>, Option<String>) {
         StoredOutcome::Discovery { .. } => (true, None, None),
         StoredOutcome::Failed { error, .. } => (false, None, Some(error.text.clone())),
     }
+}
+
+/// The algorithms an OpenID Provider signs with; none for an HMAC-signing server.
+fn signing_algorithms(server: &ServerConfig) -> Vec<&'static str> {
+    if !server.oidc_enabled {
+        return Vec::new();
+    }
+    [(server.rsa_signing, "RS256"), (server.ml_dsa_signing, "ML-DSA-65")]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect()
 }
 
 fn effective_auth_method(mode: RegistrationMode, method: TokenAuthMethod) -> &'static str {

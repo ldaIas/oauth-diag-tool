@@ -50,6 +50,7 @@ pub enum FlowKind {
     Resource,
     McpProbe,
     VerifyDocument,
+    VerifyToken,
     Discovery,
     Registration,
     /// Requests to one of the app's servers that belong to no operation of the app.
@@ -97,6 +98,8 @@ pub enum Purpose {
     Challenge,
     ResourceMetadata,
     ServerMetadata,
+    /// A JWK Set fetched to verify a token
+    Jwks,
     McpInitialize,
     McpInitialized,
     McpToolsList,

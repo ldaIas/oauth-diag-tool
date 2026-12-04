@@ -42,8 +42,10 @@ OAuth Servers let you spin up local OAuth authorization servers for testing.
   - `POST /token` — Token endpoint (supports `client_credentials`, `authorization_code`, and `refresh_token` grants; PKCE S256)
   - `GET /resource` — Sample protected resource; validates the Bearer token and reports the access in the server card
   - `GET /.well-known/oauth-authorization-server` — Authorization server metadata (RFC 8414)
+  - `GET /.well-known/openid-configuration` and `GET /jwks` — OpenID discovery and the public signing keys, when the server is an OpenID Provider
 - Client authentication supports both `client_secret_post` and `client_secret_basic`.
 - Access tokens are JWTs signed with a per-server HMAC-SHA256 key. Refresh tokens are issued when the requested scope includes `offline_access`.
+- The **OpenID Connect** setting makes a server an OpenID Provider: it accepts the `openid` scope and returns ID tokens, serves discovery and a JWKS, and signs every token with an RS256 key, an ML-DSA-65 (post-quantum) key, or both. With both keys on, the JWKS publishes both, and each client gets the algorithm it registered as `id_token_signed_response_alg` (through `/register` or its client metadata document), else RS256. Choose a client's algorithm on its card, for manually added clients too. This lets you move clients and verifiers from RSA to ML-DSA one at a time. Keys are new at each start; **Rotate Keys** on a running server makes new ones and keeps the old keys in the JWKS until the tokens they signed expire. Without the setting, a request for the `openid` scope is refused with `invalid_scope`.
 - Token expiries and a redirect URL override are configurable per server in its settings.
 - A **Public URL** setting exposes a server through a tunnel or reverse proxy (for example ngrok). Set it to the https origin remote clients use, such as `https://example.ngrok-free.app`, and restart the server: the issuer, every URL in the server's metadata and protected resource metadata, the `WWW-Authenticate` challenges, and the token `iss` and expected audiences then use it. It takes an origin only, with no path. The server still listens on 127.0.0.1, so point the tunnel at `localhost:<port>`. Tokens issued under the previous issuer stop validating.
 - All running servers are automatically stopped when the app closes.
@@ -66,6 +68,8 @@ Client Configurations let you store and test OAuth client details against any OA
 - For `authorization_code`, the app starts a local callback server on port 5757, opens the authorization URL in a browser, and exchanges the received code for tokens. PKCE (S256) is used automatically. Chrome is preferred (opened with an isolated profile and devtools); the OS default browser is used when Chrome isn't installed.
 - For configs with a stored refresh token, "Refresh" exchanges it for new tokens; rotated refresh tokens are persisted automatically.
 - Auth results appear in an expandable section on the configuration card.
+- "Verify Token" finds the issuer's `jwks_uri` through its metadata, fetches the JWKS, and checks the newest access token (and ID token) for signature, issuer and expiry. When no JWKS can be fetched it says "Unable to verify token - server JWKS not available".
+- With Client ID Metadata Document or Dynamic Client Registration, the form offers an ID token signing algorithm from those the server's metadata lists; it is sent as `id_token_signed_response_alg`.
 
 ### Request Log
 

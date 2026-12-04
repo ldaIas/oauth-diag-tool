@@ -1241,6 +1241,32 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   word-break: break-all;
 }
 
+.key-list {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.key-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.key-alg {
+  flex: none;
+  font-size: 11px;
+  min-width: 72px;
+}
+
+.client-alg-select {
+  width: auto;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
 /* Settings menu */
 .settings-menu {
   position: relative;

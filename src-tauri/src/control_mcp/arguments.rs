@@ -114,6 +114,9 @@ pub fn settings_properties() -> Value {
         "dynamicClientRegistration": flag("Serve /register"),
         "allowHttpClientIdUrls": flag("Accept http client ID URLs on localhost"),
         "mcpEnabled": flag("Serve the /mcp test endpoint"),
+        "openidConnect": flag("Act as an OpenID Provider: discovery, /jwks, ID tokens and asymmetrically signed tokens; off signs with HS256"),
+        "rs256Signing": flag("With OpenID Connect, publish an RS256 key; the default for clients that name no algorithm"),
+        "mlDsa65Signing": flag("With OpenID Connect, publish an ML-DSA-65 (post-quantum) key for clients whose id_token_signed_response_alg names it"),
         "publicUrl": { "type": "string", "maxLength": MAX_URL, "description": "Origin of a tunnel or proxy to this server; empty for none" },
     })
 }
@@ -342,6 +345,9 @@ impl<'a> Args<'a> {
             cimd_allow_http: self.flag("allowHttpClientIdUrls")?,
             mcp_enabled: self.flag("mcpEnabled")?,
             public_url: self.public_url()?,
+            oidc_enabled: self.flag("openidConnect")?,
+            rsa_signing: self.flag("rs256Signing")?,
+            ml_dsa_signing: self.flag("mlDsa65Signing")?,
         };
         Ok(Change::UpdateServer { id, patch })
     }

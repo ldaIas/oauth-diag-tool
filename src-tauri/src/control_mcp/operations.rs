@@ -10,7 +10,9 @@
 //!   ask once for each configuration, kind and set of URLs. That the user made the configuration
 //!   is no approval: a click on a button is one request the user wanted, and an AI tool may have
 //!   been talked into it.
-//! - Discovery asks once for each origin, those it is pointed to on the way included.
+//! - Discovery asks once for each origin, those it is pointed to on the way included. A token
+//!   check sends nothing saved either (it fetches metadata and keys and checks the token here),
+//!   so it follows the same rule and shares those approvals.
 //! - Nothing asks when every request goes to a running server of this app, over its own port,
 //!   unless that server would fetch a client metadata document from somewhere.
 //!
@@ -52,6 +54,8 @@ pub enum Operation {
     CallResource { config_id: i64 },
     ProbeMcp { config_id: i64 },
     VerifyDocument { config_id: i64 },
+    /// `found` is an origin the issuer's metadata pointed to for its keys.
+    VerifyToken { config_id: i64, found: Option<String> },
     /// `found` is an origin that the discovery was pointed to.
     Discover { resource_url: String, kind: ResourceKind, issuer_url: String, found: Option<String> },
 }
@@ -64,6 +68,7 @@ impl Operation {
             Operation::CallResource { .. } => RunKind::CallResource,
             Operation::ProbeMcp { .. } => RunKind::ProbeMcp,
             Operation::VerifyDocument { .. } => RunKind::VerifyDocument,
+            Operation::VerifyToken { .. } => RunKind::VerifyToken,
             Operation::Discover { .. } => RunKind::Discover,
         }
     }
@@ -74,7 +79,8 @@ impl Operation {
             | Operation::Refresh { config_id }
             | Operation::CallResource { config_id }
             | Operation::ProbeMcp { config_id }
-            | Operation::VerifyDocument { config_id } => Some(*config_id),
+            | Operation::VerifyDocument { config_id }
+            | Operation::VerifyToken { config_id, .. } => Some(*config_id),
             Operation::Discover { .. } => None,
         }
     }
@@ -163,6 +169,7 @@ enum Input {
     CallResource { url: String, token: String },
     ProbeMcp { url: String, token: String },
     VerifyDocument(Box<ResolvedClientConfig>),
+    VerifyToken { issuer_url: String, token: String },
     Discover { resource_url: String, kind: ResourceKind, issuer_url: String },
 }
 
@@ -305,7 +312,9 @@ impl Planner<'_> {
                 contacted.extend(self.client_document(&config, &[])?.map(|place| self.place("client ID", place.url)).transpose()?);
                 Input::VerifyDocument(resolved()?)
             }
-            Operation::Discover { .. } => return Err(ToolError::Internal("discovery has no configuration".to_string())),
+            Operation::Discover { .. } | Operation::VerifyToken { .. } => {
+                return Err(ToolError::Internal("planned with discovery's rules".to_string()))
+            }
         };
 
         let sends_client = matches!(operation, Operation::Login { .. } | Operation::Refresh { .. });
@@ -379,7 +388,7 @@ impl Planner<'_> {
             Operation::ProbeMcp { .. } => {
                 (format!("Probe the MCP endpoint of client configuration {name}"), "An AI tool wants to call the MCP endpoint with the access token.")
             }
-            Operation::VerifyDocument { .. } | Operation::Discover { .. } => {
+            Operation::VerifyDocument { .. } | Operation::VerifyToken { .. } | Operation::Discover { .. } => {
                 (format!("Check the client document of client configuration {name}"), "An AI tool wants to fetch the client metadata document.")
             }
         };
@@ -451,6 +460,49 @@ impl Planner<'_> {
         values.map(|value| value.label).collect()
     }
 
+    /// Places outside this app that no discovery approval of this key covers yet.
+    fn unapproved<'p>(&self, places: &'p [Place]) -> Vec<&'p Place> {
+        let allowed = self.shared.grants.discovery(self.key);
+        places.iter().filter(|place| place.destination.as_ref().is_some_and(|destination| !allowed.contains(destination))).collect()
+    }
+
+    fn plan_verify_token(&self, operation: &Operation, id: i64, found: Option<&str>) -> Result<Plan, ToolError> {
+        let config = changes::find_config(self.conn, id)?;
+        let token = self.ctx.access_tokens.get(id);
+        let token = token.ok_or_else(|| ToolError::Arguments("This configuration has no access token. Run start_login first.".to_string()))?;
+        let mut places = vec![self.place("issuer URL", self.parse("issuer URL", &config.issuer_url)?)?];
+        if let Some(found) = found {
+            places.push(self.place("JWKS address", self.parse("URL", found)?)?);
+        }
+        let new = self.unapproved(&places);
+        let outside: Vec<&Destination> = new.iter().filter_map(|place| place.destination.as_ref()).collect();
+        let prompt = if outside.is_empty() {
+            empty_prompt()
+        } else {
+            let mut reasons = vec![
+                "An AI tool wants to check the newest access token against the keys its issuer publishes. The requests carry nothing saved in this app; the token is checked here.".to_string(),
+            ];
+            if found.is_some() {
+                reasons.push("The issuer's metadata points to another address for its keys.".to_string());
+            }
+            reasons.extend(closer_reasons(&outside));
+            let lines = new
+                .iter()
+                .map(|place| self.url_line(if place.label == "issuer URL" { "Fetches metadata from" } else { "Fetches keys from" }, &place.url))
+                .collect();
+            let mut notes = vec![DISCOVERY_REMEMBERED.to_string()];
+            notes.extend(lookup_note(&outside));
+            ApprovalPrompt { title: format!("Verify the token of client configuration {}", quoted(&config.name)), reasons, changes: lines, notes }
+        };
+        let grants: Vec<Grant> = outside.iter().map(|destination| Grant::Discovery((*destination).clone())).collect();
+        let mut allowed = self.shared.grants.discovery(self.key);
+        allowed.extend(outside.iter().map(|destination| (*destination).clone()));
+        let fingerprint = changes::fingerprint(&(&outside, id))?;
+        let input = Input::VerifyToken { issuer_url: config.issuer_url.clone(), token };
+        let run = PlannedRun { operation: operation.clone(), input, urls: vec![places[0].url.clone()], allowed, opens_browser: false };
+        Ok(Plan { step: Step::Run(Box::new(run)), fingerprint, prompt, alternative: None, grants })
+    }
+
     fn plan_discovery(&self, operation: &Operation) -> Result<Plan, ToolError> {
         let Operation::Discover { resource_url, kind, issuer_url, found } = operation else {
             return Err(ToolError::Internal("not a discovery".to_string()));
@@ -461,12 +513,7 @@ impl Planner<'_> {
             places.push(self.place("address discovery was pointed to", self.parse("URL", found)?)?);
         }
         let mut allowed = self.shared.grants.discovery(self.key);
-        let mut new: Vec<&Place> = Vec::new();
-        for place in &places {
-            if place.destination.as_ref().is_some_and(|destination| !allowed.contains(destination)) {
-                new.push(place);
-            }
-        }
+        let new = self.unapproved(&places);
         let outside: Vec<&Destination> = new.iter().filter_map(|place| place.destination.as_ref()).collect();
         let prompt = if outside.is_empty() {
             empty_prompt()
@@ -478,9 +525,7 @@ impl Planner<'_> {
             reasons.extend(closer_reasons(&outside));
             let mut lines = vec![self.url_line("Starts at", &places[0].url)];
             lines.extend(new.iter().filter(|place| place.url != places[0].url).map(|place| self.url_line("Was pointed to", &place.url)));
-            let mut notes = vec![
-                "If you approve, AI tools can run discovery at these addresses, with any path, without asking again until the access key changes, they lose full control, or the app closes.".to_string(),
-            ];
+            let mut notes = vec![DISCOVERY_REMEMBERED.to_string()];
             notes.extend(lookup_note(&outside));
             ApprovalPrompt { title: "Run discovery".to_string(), reasons, changes: lines, notes }
         };
@@ -493,6 +538,9 @@ impl Planner<'_> {
         Ok(Plan { step: Step::Run(Box::new(run)), fingerprint, prompt, alternative: None, grants })
     }
 }
+
+const DISCOVERY_REMEMBERED: &str = "If you approve, AI tools can run discovery and token checks at these addresses, with any path, without \
+asking again until the access key changes, they lose full control, or the app closes.";
 
 const REMEMBERED: &str = "If you approve, AI tools can do this again without asking until the configuration or the access key changes, \
 they lose full control, or the app closes.";
@@ -532,9 +580,13 @@ fn lookup_note(destinations: &[&Destination]) -> Option<String> {
 
 pub fn plan(ctx: &Arc<AppContext>, shared: &Shared, key: &KeyHash, conn: &Connection, operation: &Operation) -> Result<Plan, ToolError> {
     let planner = Planner { ctx, shared, key, conn, ports: own_ports(ctx, conn)?, viewer: changes::viewer(ctx, conn)? };
-    match operation.config_id() {
-        Some(id) => planner.plan_config(operation, id),
-        None => planner.plan_discovery(operation),
+    match operation {
+        Operation::VerifyToken { config_id, found } => planner.plan_verify_token(operation, *config_id, found.as_deref()),
+        Operation::Discover { .. } => planner.plan_discovery(operation),
+        _ => match operation.config_id() {
+            Some(id) => planner.plan_config(operation, id),
+            None => Err(ToolError::Internal("an operation without a configuration".to_string())),
+        },
     }
 }
 
@@ -617,6 +669,7 @@ fn ask_to_go_on(ctx: &Arc<AppContext>, shared: &Arc<Shared>, key: KeyHash, opera
             issuer_url: issuer_url.clone(),
             found: Some(refused.origin.clone()),
         },
+        Operation::VerifyToken { config_id, .. } => Operation::VerifyToken { config_id: *config_id, found: Some(refused.origin.clone()) },
         other => other.clone(),
     };
     let conn = ctx.db.lock().ok()?;
@@ -697,6 +750,13 @@ async fn execute(ctx: &AppContext, config_id: Option<i64>, input: Input, urls: &
         }
         Input::VerifyDocument(config) => {
             let finished = actions::verify_client_document_as(ctx, id, reachable.map(|()| *config), &caller).await;
+            match finished.result {
+                Ok(checks) => done(finished.result_id, ToolRunOutcome::Checks { checks }),
+                Err(error) => failed(finished.result_id, error),
+            }
+        }
+        Input::VerifyToken { issuer_url, token } => {
+            let finished = actions::verify_token_as(ctx, id, reachable.map(|()| issuer_url), &token, &caller).await;
             match finished.result {
                 Ok(checks) => done(finished.result_id, ToolRunOutcome::Checks { checks }),
                 Err(error) => failed(finished.result_id, error),

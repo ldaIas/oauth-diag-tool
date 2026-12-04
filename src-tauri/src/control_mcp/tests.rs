@@ -599,6 +599,8 @@ fn no_planted_secret_appears_in_any_output() {
         token_endpoint_auth_methods_supported: String::new(),
         scopes_supported: String::new(),
         challenge_scope: String::new(),
+        jwks_uri: String::new(),
+        id_token_signing_alg_values_supported: String::new(),
         trace: steps(),
     };
     app.add_result(None, OperationKind::Discovery, |r| r.discovery(&Ok(found)));

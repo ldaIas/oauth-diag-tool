@@ -88,6 +88,10 @@ pub struct ClientConfig {
     pub mcp_url: String,
     /// With both URLs set, whether tokens are requested for the MCP URL.
     pub token_for_mcp: bool,
+    /// The `id_token_signed_response_alg` a DCR registration or CIMD document asks for; empty for none.
+    pub signing_alg: String,
+    /// Space-separated `id_token_signing_alg_values_supported` from discovery.
+    pub signing_algs_supported: String,
 }
 
 /// Field payload shared by the create and update client-config commands.
@@ -117,6 +121,10 @@ pub struct ClientConfigInput {
     pub mcp_url: String,
     /// With both URLs set, whether tokens are requested for the MCP URL.
     pub token_for_mcp: bool,
+    /// The `id_token_signed_response_alg` a DCR registration or CIMD document asks for; empty for none.
+    pub signing_alg: String,
+    /// Space-separated `id_token_signing_alg_values_supported` from discovery.
+    pub signing_algs_supported: String,
 }
 
 /// A client config resolved from the database with its JSON blobs parsed.
@@ -141,6 +149,8 @@ pub struct ResolvedClientConfig {
     pub mcp_url: String,
     /// With both URLs set, whether tokens are requested for the MCP URL.
     pub token_for_mcp: bool,
+    /// Asked for in the generated client metadata document; empty for none
+    pub signing_alg: String,
 }
 
 impl ResolvedClientConfig {
@@ -355,7 +365,7 @@ struct CallbackState {
 pub fn get_all(conn: &Connection) -> Result<Vec<ClientConfig>, String> {
     log::info!("get_client_configs called");
     let mut stmt = conn
-        .prepare("SELECT id, name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, refresh_token, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp FROM oauth_client_configs")
+        .prepare("SELECT id, name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, refresh_token, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, signing_algs_supported FROM oauth_client_configs")
         .map_err(|e| {
             log::error!("failed to prepare query: {}", e);
             e.to_string()
@@ -384,6 +394,8 @@ pub fn get_all(conn: &Connection) -> Result<Vec<ClientConfig>, String> {
                 serve_client_metadata: row.get(18)?,
                 mcp_url: row.get(19)?,
                 token_for_mcp: row.get(20)?,
+                signing_alg: row.get(21)?,
+                signing_algs_supported: row.get(22)?,
             })
         })
         .map_err(|e| e.to_string())?
@@ -414,8 +426,8 @@ pub fn create(conn: &Connection, config: &ClientConfigInput) -> Result<i64, Stri
     log::info!("create_client_config: name={}", name);
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, config.client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp],
+        "INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, signing_algs_supported) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, config.client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp, config.signing_alg.trim(), config.signing_algs_supported],
     )
     .map_err(|e| {
         log::error!("failed to insert client config: {}", e);
@@ -441,8 +453,8 @@ pub fn update(conn: &Connection, id: i64, config: &ClientConfigInput) -> Result<
     let local_id = local_client_id(id, config);
     let client_id = local_id.as_deref().unwrap_or(&config.client_id);
     conn.execute(
-        "UPDATE oauth_client_configs SET name = ?1, issuer_url = ?2, authorization_url = ?3, token_url = ?4, client_id = ?5, client_secret = ?6, scopes = ?7, grant_type = ?8, extra_params = ?9, disabled_params = ?10, disabled_token_params = ?11, scopes_supported = ?12, disabled_refresh_params = ?13, resource_url = ?14, registration_mode = ?15, token_auth_method = ?16, serve_client_metadata = ?17, mcp_url = ?18, token_for_mcp = ?19 WHERE id = ?20",
-        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp, id],
+        "UPDATE oauth_client_configs SET name = ?1, issuer_url = ?2, authorization_url = ?3, token_url = ?4, client_id = ?5, client_secret = ?6, scopes = ?7, grant_type = ?8, extra_params = ?9, disabled_params = ?10, disabled_token_params = ?11, scopes_supported = ?12, disabled_refresh_params = ?13, resource_url = ?14, registration_mode = ?15, token_auth_method = ?16, serve_client_metadata = ?17, mcp_url = ?18, token_for_mcp = ?19, signing_alg = ?20, signing_algs_supported = ?21 WHERE id = ?22",
+        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp, config.signing_alg.trim(), config.signing_algs_supported, id],
     )
     .map_err(|e| {
         log::error!("failed to update client config: {}", e);
@@ -488,10 +500,15 @@ fn parse_disabled_set(json: &str) -> HashSet<String> {
     map.into_iter().filter(|(_, v)| *v).map(|(k, _)| k).collect()
 }
 
+pub fn issuer_url(conn: &Connection, id: i64) -> Result<String, String> {
+    conn.query_row("SELECT issuer_url FROM oauth_client_configs WHERE id = ?1", rusqlite::params![id], |row| row.get(0))
+        .map_err(|e| e.to_string())
+}
+
 pub fn lookup_config(conn: &Connection, id: i64) -> Result<ResolvedClientConfig, String> {
-    let (name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params_str, disabled_params_str, disabled_token_params_str, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp) = conn
+    let (name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params_str, disabled_params_str, disabled_token_params_str, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg) = conn
         .query_row(
-            "SELECT name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params, disabled_params, disabled_token_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp FROM oauth_client_configs WHERE id = ?1",
+            "SELECT name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params, disabled_params, disabled_token_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg FROM oauth_client_configs WHERE id = ?1",
             rusqlite::params![id],
             |row| {
                 Ok((
@@ -511,6 +528,7 @@ pub fn lookup_config(conn: &Connection, id: i64) -> Result<ResolvedClientConfig,
                     row.get::<_, bool>(13)?,
                     row.get::<_, String>(14)?,
                     row.get::<_, bool>(15)?,
+                    row.get::<_, String>(16)?,
                 ))
             },
         )
@@ -540,6 +558,7 @@ pub fn lookup_config(conn: &Connection, id: i64) -> Result<ResolvedClientConfig,
         serve_client_metadata,
         mcp_url,
         token_for_mcp,
+        signing_alg,
     })
 }
 
@@ -885,7 +904,7 @@ fn local_client_document(config: &ResolvedClientConfig) -> Option<LocalDocument>
     if config.registration_mode != RegistrationMode::Cimd || !config.serve_client_metadata {
         return None;
     }
-    let doc = client_registration::client_metadata_document(&config.client_id, &config.name, &callback_url(), &config.scopes);
+    let doc = client_registration::client_metadata_document(&config.client_id, &config.name, &callback_url(), &config.scopes, &config.signing_alg);
     Some(LocalDocument { config_id: config.id, body: doc.to_string() })
 }
 
@@ -1306,6 +1325,8 @@ mod tests {
             serve_client_metadata: true,
             mcp_url: "https://mcp.example.com/mcp-endpoint".to_string(),
             token_for_mcp: true,
+            signing_alg: "ML-DSA-65".to_string(),
+            signing_algs_supported: "RS256 ML-DSA-65".to_string(),
         }
     }
 
@@ -1561,6 +1582,7 @@ mod tests {
             serve_client_metadata: false,
             mcp_url: String::new(),
             token_for_mcp: false,
+            signing_alg: String::new(),
         }
     }
 

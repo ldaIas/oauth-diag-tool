@@ -5,7 +5,8 @@
       "clientId": "http://127.0.0.1:5757/client-metadata/3",
       "name": "My Client",
       "redirectUri": "http://localhost:5757/callback",
-      "scopes": " openid offline_access "
+      "scopes": " openid offline_access ",
+      "signingAlg": ""
     },
     "expected": {
       "client_id": "http://127.0.0.1:5757/client-metadata/3",
@@ -23,7 +24,8 @@
       "clientId": "https://client.example.com/oauth/metadata.json",
       "name": "Plain",
       "redirectUri": "http://localhost:5757/callback",
-      "scopes": "   "
+      "scopes": "   ",
+      "signingAlg": "ML-DSA-65"
     },
     "expected": {
       "client_id": "https://client.example.com/oauth/metadata.json",
@@ -31,7 +33,8 @@
       "redirect_uris": ["http://localhost:5757/callback"],
       "grant_types": ["authorization_code", "refresh_token"],
       "response_types": ["code"],
-      "token_endpoint_auth_method": "none"
+      "token_endpoint_auth_method": "none",
+      "id_token_signed_response_alg": "ML-DSA-65"
     }
   }
 ]

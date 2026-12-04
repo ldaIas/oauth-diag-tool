@@ -29,6 +29,10 @@ export interface ClientConfigFields {
   tokenAuthMethod: TokenAuthMethod;
   /** In `cimd` mode, whether the callback listener serves the config's metadata document. */
   serveClientMetadata: boolean;
+  /** The `id_token_signed_response_alg` the client registers with; empty leaves it to the server. */
+  signingAlg: string;
+  /** Space-separated algorithms the server's metadata listed for ID tokens. */
+  signingAlgsSupported: string;
 }
 
 export interface ParsedClientConfig extends ClientConfigFields {

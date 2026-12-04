@@ -7,6 +7,8 @@ export interface ClientMetadataSubject {
   name: string;
   redirectUri: string;
   scopes: string;
+  /** `id_token_signed_response_alg`; empty for none. */
+  signingAlg: string;
 }
 
 /**
@@ -15,6 +17,7 @@ export interface ClientMetadataSubject {
  */
 export function clientMetadataDocument(subject: ClientMetadataSubject): Record<string, unknown> {
   const scope = subject.scopes.trim();
+  const signingAlg = subject.signingAlg.trim();
   return {
     client_id: subject.clientId,
     client_name: subject.name,
@@ -23,6 +26,7 @@ export function clientMetadataDocument(subject: ClientMetadataSubject): Record<s
     response_types: ["code"],
     token_endpoint_auth_method: "none",
     ...(scope === "" ? {} : { scope }),
+    ...(signingAlg === "" ? {} : { id_token_signed_response_alg: signingAlg }),
   };
 }
 

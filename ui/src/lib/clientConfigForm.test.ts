@@ -3,6 +3,7 @@
 
 import { describe, expect, test } from "vitest";
 import {
+  signingAlgOptions,
   applyMetadata,
   applyRegistration,
   canFetchMetadata,
@@ -51,6 +52,8 @@ const sampleConfig: ParsedClientConfig = {
   registrationMode: "dcr",
   tokenAuthMethod: "client_secret_post",
   serveClientMetadata: true,
+  signingAlg: "",
+  signingAlgsSupported: "",
 };
 
 describe("ClientConfigForm", () => {
@@ -76,6 +79,8 @@ describe("ClientConfigForm", () => {
         registrationMode: sampleConfig.registrationMode,
         tokenAuthMethod: sampleConfig.tokenAuthMethod,
         serveClientMetadata: sampleConfig.serveClientMetadata,
+        signingAlg: "",
+        signingAlgsSupported: "",
       });
     });
 
@@ -167,6 +172,8 @@ describe("metadata pull", () => {
     tokenEndpointAuthMethodsSupported: "",
     scopesSupported: "openid",
     challengeScope: "",
+    jwksUri: "",
+    idTokenSigningAlgValuesSupported: "",
     trace: [],
   };
   const form = { ...initClientConfigForm(), issuerUrl: "http://issuer", useServerMetadata: true };
@@ -178,6 +185,12 @@ describe("metadata pull", () => {
       scopesSupported: "openid",
       pulledFrom: { issuerUrl: "http://issuer", resourceUrl: "", resourceKind: "resource" },
     });
+  });
+
+  test("applyMetadata takes the ID token signing algorithms and keeps the chosen one", () => {
+    const chosen = { ...form, signingAlg: "ML-DSA-65" };
+    const applied = applyMetadata(chosen, { ...metadata, idTokenSigningAlgValuesSupported: "RS256 ML-DSA-65" });
+    expect(applied).toMatchObject({ signingAlg: "ML-DSA-65", signingAlgsSupported: "RS256 ML-DSA-65" });
   });
 
   test("a save fetches only when metadata is wanted and not already pulled for this source", () => {
@@ -372,5 +385,13 @@ describe("validateClientConfigForm", () => {
     const form = { ...valid, clientId: "", registrationMode: "cimd" as const, serveClientMetadata: true };
     expect(validateClientConfigForm(form)).toEqual({});
     expect(validateClientConfigForm({ ...form, serveClientMetadata: false }).clientId).toBeDefined();
+  });
+});
+
+describe("signingAlgOptions", () => {
+  test("lists what the server advertised and keeps a saved choice it no longer lists", () => {
+    expect(signingAlgOptions({ signingAlg: "", signingAlgsSupported: "RS256  ML-DSA-65" })).toEqual(["RS256", "ML-DSA-65"]);
+    expect(signingAlgOptions({ signingAlg: "ES256", signingAlgsSupported: "RS256" })).toEqual(["RS256", "ES256"]);
+    expect(signingAlgOptions({ signingAlg: "", signingAlgsSupported: "" })).toEqual([]);
   });
 });

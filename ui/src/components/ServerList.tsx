@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useState, type ReactNode } from "react";
-import type { OAuthClient, ServerConfig, ServerUser } from "../bindings";
+import type { OAuthClient, PublishedKey_Deserialize, ServerConfig, ServerUser } from "../bindings";
 import { confirmDelete } from "../confirmDelete";
 import type { ServerListUi } from "../hooks/useServerListUi";
 import { deleteClientMessage, deleteServerMessage, deleteUserMessage } from "../lib/deleteMessages";
@@ -14,6 +14,7 @@ import { matchesSearch } from "../lib/search";
 import { clientIdHost, clientSearchTerms, hasSecret, registrationLabel } from "../lib/serverClients";
 import type { ClientMetadataFetch } from "../lib/serverEvents";
 import { settingsChanged } from "../lib/serverSettings";
+import { clientSigningAlgOptions, keyStatus, openIdUrls, signingAlgorithms } from "../lib/openid";
 import { serverUrls } from "../lib/serverUrls";
 import { canSaveUserEdit, defaultUserData, userEditChanged, type AddUserDraft, type UserEdit } from "../lib/serverUsers";
 import { useAppState, type ResourceAccess } from "../state";
@@ -187,6 +188,7 @@ function ServerCard({ server, ui, onImportClient }: ServerCardProps) {
           />
         )}
       </div>
+      {server.oidcEnabled && <OpenIdSection server={server} />}
       {server.mcpEnabled && <McpSection server={server} />}
       <ResourceSection issuerUrl={server.issuerUrl} access={resourceAccess[server.id]} />
       {(server.cimdEnabled || (clientMetadataFetches[server.id] ?? []).length > 0) && (
@@ -214,6 +216,8 @@ function ServerCard({ server, ui, onImportClient }: ServerCardProps) {
                 <ClientCard
                   key={client.id}
                   client={client}
+                  algorithms={signingAlgorithms(server)}
+                  onSigningAlg={(alg) => void api.setServerClientSigningAlg(client.id, alg)}
                   onImport={() => importClient(client)}
                   onDelete={() => void deleteClient(client)}
                 />
@@ -250,6 +254,66 @@ function McpSection({ server }: { server: ServerConfig }) {
       )}
       <CopyLine label="URL" text={url} />
       <CopyLine label="Claude Code" text={command} />
+    </div>
+  );
+}
+
+function OpenIdSection({ server }: { server: ServerConfig }) {
+  const { api } = useAppState();
+  const [rotating, setRotating] = useState(false);
+  const urls = openIdUrls(server.issuerUrl);
+
+  async function rotate() {
+    setRotating(true);
+    await api.rotateServerKeys(server.id);
+    setRotating(false);
+  }
+
+  return (
+    <div className="resource-section">
+      <div className="resource-section-header">
+        <span className="section-label label-with-help">
+          OpenID Connect
+          <HelpTip text={helpText("server.openid")} />
+        </span>
+      </div>
+      <div className="resource-hint">{`Signs with ${signingAlgorithms(server).join(" and ")}`}</div>
+      <CopyLine label="JWKS" text={urls.jwks} />
+      <CopyLine label="Discovery" text={urls.discovery} />
+      <div className="copy-line">
+        <span className="detail-label label-with-help">
+          Keys
+          <HelpTip text={helpText("server.signingKeys")} />
+        </span>
+        {server.running ? (
+          <KeyList keys={server.signingKeys} />
+        ) : (
+          <span className="resource-hint">New keys are made when the server starts.</span>
+        )}
+        <button
+          type="button"
+          className="btn-import"
+          disabled={!server.running || rotating}
+          title={server.running ? undefined : "Start the server to rotate its keys"}
+          onClick={() => void rotate()}
+        >
+          {rotating ? "Rotating..." : "Rotate Keys"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function KeyList({ keys }: { keys: readonly PublishedKey_Deserialize[] }) {
+  return (
+    <div className="key-list">
+      {keys.map((key) => (
+        <div className="key-row" key={key.kid}>
+          <span className="key-alg">{key.alg}</span>
+          <code className="copy-line-text">{key.kid}</code>
+          <span className="resource-hint">{keyStatus(key)}</span>
+        </div>
+      ))}
     </div>
   );
 }
@@ -346,10 +410,15 @@ function MetadataFetchSection({ fetches }: { fetches: readonly ClientMetadataFet
 
 function ClientCard({
   client,
+  algorithms,
+  onSigningAlg,
   onImport,
   onDelete,
 }: {
   client: OAuthClient;
+  /** What the server signs with; empty when it is not an OpenID Provider. */
+  algorithms: readonly string[];
+  onSigningAlg: (alg: string) => void;
   onImport: () => void;
   onDelete: () => void;
 }) {
@@ -377,6 +446,27 @@ function ClientCard({
       <div className="client-details">
         <Detail label="Client ID" value={client.clientId} help="server.clientId" />
         {hasSecret(client) && <Detail label="Secret" value={client.clientSecret} help="server.clientSecret" />}
+        {algorithms.length > 0 ? (
+          <div className="server-detail">
+            <FieldLabel className="detail-label" label="Signing alg" help="server.signingAlg" />
+            <select
+              className="form-input form-select client-alg-select"
+              value={client.idTokenSignedResponseAlg}
+              onChange={(e) => onSigningAlg(e.target.value)}
+            >
+              <option value="">Server default</option>
+              {clientSigningAlgOptions(algorithms, client.idTokenSignedResponseAlg).map((alg) => (
+                <option key={alg} value={alg}>
+                  {algorithms.includes(alg) ? alg : `${alg} (no key)`}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : (
+          client.idTokenSignedResponseAlg !== "" && (
+            <Detail label="Signing alg" value={client.idTokenSignedResponseAlg} help="server.signingAlg" />
+          )
+        )}
         {client.registration === "dynamic" && (
           <>
             {client.clientName !== "" && <Detail label="Name" value={client.clientName} help="server.clientName" />}

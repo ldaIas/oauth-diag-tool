@@ -17,6 +17,7 @@ use crate::auth_client::{self, AuthResponse, Login, LoginError, LoginPhase, Logi
 use crate::auth_server::{self, RunningServers};
 use crate::client_registration::{self, CheckResult, RegistrationMode, TokenAuthMethod};
 use crate::discovery::{self, DiscoveryFailure, ResourceKind, ServerMetadataResponse};
+use crate::jwks_verify;
 use crate::mcp_probe::{self, ProbeReport};
 use crate::net::{Net, Resolver, REQUEST_TIMEOUT};
 use crate::redact::{self, Redactor};
@@ -535,9 +536,50 @@ async fn run_verify_client_document(config: &ResolvedClientConfig, net: &Net) ->
         client_id: &config.client_id,
         client_name: &config.name,
         scopes: &config.scopes,
+        signing_alg: &config.signing_alg,
         serve_locally: config.serve_client_metadata,
     };
     Ok(client_registration::verify_client_document(net, &subject).await)
+}
+
+/// Checks a token against the JWKS of the config's issuer. The token is only read, never sent.
+pub async fn verify_token(ctx: &AppContext, id: i64, token: &str) -> Result<Vec<CheckResult>, String> {
+    let issuer = ctx.with_db(|conn| auth_client::issuer_url(conn, id));
+    verify_token_as(ctx, id, issuer, token, &Caller::user(ctx)).await.result
+}
+
+/// `issuer` is the config's issuer URL, or why it cannot be used.
+pub async fn verify_token_as(
+    ctx: &AppContext,
+    id: i64,
+    issuer: Result<String, String>,
+    token: &str,
+    caller: &Caller,
+) -> Finished<Vec<CheckResult>> {
+    log::info!("verify_token called: id={}", id);
+    let net = caller.begin_flow(ctx, FlowKind::VerifyToken, Some(id), &[]);
+    let result = match issuer {
+        Ok(issuer) => jwks_verify::verify_token(&net, &issuer, token).await,
+        Err(error) => Err(error),
+    };
+    log_failure(&net, result.as_ref().err().map(String::as_str));
+    for check in result.iter().flatten().filter(|check| !check.passed) {
+        log_failure(&net, Some(&check.message));
+    }
+    let secrets = KnownSecrets(vec![token.to_string()]);
+    let result_id = record(ctx, id, OperationKind::VerifyToken, secrets, None, |r| match &result {
+        Ok(checks) => r.checks(checks),
+        Err(error) => r.failed(error),
+    });
+    Finished { result, result_id }
+}
+
+/// Replaces a running OpenID Provider's signing keys. The old ones stay published until the
+/// tokens they signed have expired. Blocks while the new keys are generated.
+pub fn rotate_server_keys(ctx: &AppContext, id: i64) -> Result<(), String> {
+    let (ring, retire_after) = ctx.running.lock().map_err(|e| e.to_string())?.key_ring(id)?;
+    let now = chrono::Utc::now().timestamp();
+    ring.rotate(now, now + retire_after)
 }
 
 pub async fn register_client(
@@ -546,9 +588,10 @@ pub async fn register_client(
     client_name: &str,
     scopes: &str,
     token_auth_method: TokenAuthMethod,
+    signing_alg: &str,
 ) -> Result<AuthResponse, String> {
     log::info!("register_client called: endpoint={}", registration_endpoint);
-    let body = client_registration::registration_request(client_name, &auth_client::callback_url(), token_auth_method, scopes);
+    let body = client_registration::registration_request(client_name, &auth_client::callback_url(), token_auth_method, scopes, signing_alg);
     let net = Caller::user(ctx).begin_flow(ctx, FlowKind::Registration, None, &[registration_endpoint]);
     let result = client_registration::register_client(&net, registration_endpoint, &body).await;
     log_failure(&net, result.as_ref().err().map(String::as_str));
@@ -647,6 +690,8 @@ mod tests {
             serve_client_metadata: false,
             mcp_url: format!("{base}/mcp"),
             token_for_mcp: false,
+            signing_alg: String::new(),
+            signing_algs_supported: String::new(),
         }
     }
 
@@ -854,9 +899,9 @@ mod tests {
             ))
             .await;
             let endpoint = format!("{base}/register?token=plantedquery");
-            let response = register_client(&ctx, &endpoint, "n", "", TokenAuthMethod::None).await.unwrap();
+            let response = register_client(&ctx, &endpoint, "n", "", TokenAuthMethod::None, "").await.unwrap();
             assert!(response.body.contains("plantedreg1"));
-            register_client(&ctx, "ftp://u:plantedpw@h.test", "n", "", TokenAuthMethod::None).await.unwrap_err();
+            register_client(&ctx, "ftp://u:plantedpw@h.test", "n", "", TokenAuthMethod::None, "").await.unwrap_err();
             discover(&ctx, "", ResourceKind::Resource, &base).await.err().expect("no metadata is served");
 
             let results = ctx.results.without_config();

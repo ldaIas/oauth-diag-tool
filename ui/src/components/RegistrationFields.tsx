@@ -9,6 +9,7 @@ import {
   canRegister,
   cimdClientId,
   formCredentialStyle,
+  signingAlgOptions,
   toggleServeLocally,
   withRegistrationMode,
   type ClientConfigFormModel,
@@ -58,13 +59,20 @@ export function RegistrationFields({ model, clientIdError, onChange }: Registrat
   const localUrl = model.editingId === null ? null : localClientMetadataUrl(callbackUrl, model.editingId);
   const documentClientId = cimdClientId(model, localUrl);
   const clientIdWarnings = clientIdUrlWarnings(documentClientId);
+  const algOptions = signingAlgOptions(model);
 
   async function register() {
     if (support === null) {
       return;
     }
     setRegisterState({ kind: "loading" });
-    const outcome = await api.registerClient(support.registrationEndpoint, model.name, model.scopes, model.tokenAuthMethod);
+    const outcome = await api.registerClient(
+      support.registrationEndpoint,
+      model.name,
+      model.scopes,
+      model.tokenAuthMethod,
+      model.signingAlg,
+    );
     if (outcome.kind === "failure") {
       setRegisterState({ kind: "error", error: outcome.error });
       return;
@@ -106,6 +114,26 @@ export function RegistrationFields({ model, clientIdError, onChange }: Registrat
           </span>
         ))}
       </div>
+      {model.registrationMode !== "preregistered" && (
+        <div className="form-field">
+          <FieldLabel className="form-label" label="ID Token Signing Alg" help="clientConfig.signingAlg" />
+          <select
+            className="form-input form-select"
+            value={model.signingAlg}
+            onChange={(e) => onChange({ ...model, signingAlg: e.target.value })}
+          >
+            <option value="">Server default</option>
+            {algOptions.map((alg) => (
+              <option key={alg} value={alg}>
+                {alg}
+              </option>
+            ))}
+          </select>
+          {model.signingAlgsSupported === "" && (
+            <span className="registration-note">Pull metadata from an OpenID Provider to choose from the algorithms it signs with.</span>
+          )}
+        </div>
+      )}
       {model.registrationMode === "cimd" && (
         <>
           <div className="form-field form-field-checkbox">
@@ -147,7 +175,13 @@ export function RegistrationFields({ model, clientIdError, onChange }: Registrat
           )}
           {documentClientId.trim() !== "" && callbackUrl !== "" && (
             <ClientMetadataDocumentView
-              subject={{ clientId: documentClientId, name: model.name, redirectUri: callbackUrl, scopes: model.scopes }}
+              subject={{
+                clientId: documentClientId,
+                name: model.name,
+                redirectUri: callbackUrl,
+                scopes: model.scopes,
+                signingAlg: model.signingAlg,
+              }}
             />
           )}
         </>

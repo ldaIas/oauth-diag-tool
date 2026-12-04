@@ -29,6 +29,8 @@ export function parseClientConfig(raw: ClientConfig): ParsedClientConfig {
     registrationMode: raw.registrationMode,
     tokenAuthMethod: raw.tokenAuthMethod,
     serveClientMetadata: raw.serveClientMetadata,
+    signingAlg: raw.signingAlg,
+    signingAlgsSupported: raw.signingAlgsSupported,
   };
 }
 
@@ -54,5 +56,7 @@ export function toClientConfigInput(fields: ClientConfigFields): ClientConfigInp
     registrationMode: fields.registrationMode,
     tokenAuthMethod: fields.tokenAuthMethod,
     serveClientMetadata: fields.serveClientMetadata,
+    signingAlg: fields.signingAlg,
+    signingAlgsSupported: fields.signingAlgsSupported,
   };
 }

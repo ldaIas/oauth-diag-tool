@@ -49,6 +49,20 @@ export function findAccessToken(body: string): string | null {
   return splitAtAccessToken(body)?.token ?? null;
 }
 
+/** The `id_token` string in a token response body, or null when there is none. */
+export function findIdToken(body: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+    const token: unknown = (parsed as Record<string, unknown>)["id_token"];
+    return typeof token === "string" && token !== "" ? token : null;
+  } catch {
+    return null;
+  }
+}
+
 function decodeSegment(segment: string): unknown {
   const base64 = segment.replace(/-/g, "+").replace(/_/g, "/");
   const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);

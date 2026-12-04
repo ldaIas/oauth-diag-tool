@@ -49,6 +49,10 @@ pub struct ServerMetadataResponse {
     pub scopes_supported: String,
     /// The `scope` parameter of the resource's challenge; empty when it sent none.
     pub challenge_scope: String,
+    /// Where the server publishes its public keys; empty when it advertises none.
+    pub jwks_uri: String,
+    /// Space-separated algorithms an OpenID Provider signs ID tokens with.
+    pub id_token_signing_alg_values_supported: String,
     pub trace: Vec<DiscoveryStep>,
 }
 
@@ -532,6 +536,8 @@ async fn run(d: &mut Discovery, resource_url: &str, kind: ResourceKind, issuer_u
         token_endpoint_auth_methods_supported: space_separated(&as_metadata, "token_endpoint_auth_methods_supported"),
         scopes_supported,
         challenge_scope,
+        jwks_uri: text_field(&as_metadata, "jwks_uri"),
+        id_token_signing_alg_values_supported: space_separated(&as_metadata, "id_token_signing_alg_values_supported"),
         trace: Vec::new(),
     })
 }

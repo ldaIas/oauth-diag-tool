@@ -36,6 +36,8 @@ export interface ClientConfigFormModel {
   registrationMode: RegistrationMode;
   tokenAuthMethod: TokenAuthMethod;
   serveClientMetadata: boolean;
+  signingAlg: string;
+  signingAlgsSupported: string;
   /** What the last metadata fetch said about registration; null until metadata has been pulled in this form. */
   registration: RegistrationSupport | null;
   useServerMetadata: boolean;
@@ -63,6 +65,7 @@ interface MetadataTarget {
   tokenUrl: string;
   scopes: string;
   scopesSupported: string;
+  signingAlgsSupported: string;
 }
 
 export interface ImportedClientFields {
@@ -97,6 +100,8 @@ export function initClientConfigForm(): ClientConfigFormModel {
     registrationMode: "preregistered",
     tokenAuthMethod: "none",
     serveClientMetadata: false,
+    signingAlg: "",
+    signingAlgsSupported: "",
     registration: null,
     useServerMetadata: false,
     pulledFrom: null,
@@ -138,6 +143,8 @@ export function initFromEdit(config: ParsedClientConfig): ClientConfigFormModel 
     registrationMode: config.registrationMode,
     tokenAuthMethod: config.tokenAuthMethod,
     serveClientMetadata: config.serveClientMetadata,
+    signingAlg: config.signingAlg,
+    signingAlgsSupported: config.signingAlgsSupported,
     registration: null,
     useServerMetadata: false,
     pulledFrom: null,
@@ -207,6 +214,7 @@ export function mergeMetadata<T extends MetadataTarget>(target: T, metadata: Ser
     authorizationUrl: metadata.authorizationEndpoint,
     tokenUrl: metadata.tokenEndpoint,
     scopesSupported: metadata.scopesSupported,
+    signingAlgsSupported: metadata.idTokenSigningAlgValuesSupported,
     scopes: target.scopes === "" ? metadata.challengeScope : target.scopes,
   };
 }
@@ -354,7 +362,19 @@ export function toConfigInput(form: ClientConfigFormModel): ClientConfigFields {
     registrationMode: form.registrationMode,
     tokenAuthMethod: form.tokenAuthMethod,
     serveClientMetadata: form.serveClientMetadata,
+    signingAlg: form.signingAlg.trim(),
+    signingAlgsSupported: form.signingAlgsSupported,
   };
+}
+
+/**
+ * The algorithms the form offers: what the server listed, plus a saved choice it no longer lists,
+ * so editing a config never silently drops it.
+ */
+export function signingAlgOptions(form: Pick<ClientConfigFormModel, "signingAlg" | "signingAlgsSupported">): string[] {
+  const listed = form.signingAlgsSupported.split(/\s+/).filter((alg) => alg !== "");
+  const saved = form.signingAlg.trim();
+  return saved === "" || listed.includes(saved) ? listed : [...listed, saved];
 }
 
 export function removeAt<T>(index: number, list: readonly T[]): T[] {

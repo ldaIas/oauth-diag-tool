@@ -42,6 +42,10 @@ export interface Api {
   deleteServerConfig(id: number): Promise<boolean>;
   addClientToServer(authServerId: number): Promise<boolean>;
   deleteClient(id: number): Promise<boolean>;
+  /** Empty `alg` leaves the choice to the server. */
+  setServerClientSigningAlg(id: number, alg: string): Promise<boolean>;
+  /** Replaces a running OpenID Provider's keys; the old ones stay published until their tokens expire. */
+  rotateServerKeys(id: number): Promise<boolean>;
   startServer(id: number): Promise<boolean>;
   stopServer(id: number): Promise<boolean>;
   restartServer(id: number): Promise<boolean>;
@@ -61,9 +65,17 @@ export interface Api {
   /** Runs the MCP initialize / initialized / tools/list sequence against the config's resource URL. */
   probeMcp(id: number, accessToken: string): Promise<ProbeOutcome>;
   /** POSTs an RFC 7591 registration request for this app to the endpoint; error bodies are responses, not failures. */
-  registerClient(registrationEndpoint: string, clientName: string, scopes: string, method: TokenAuthMethod): Promise<AuthOutcome>;
+  registerClient(
+    registrationEndpoint: string,
+    clientName: string,
+    scopes: string,
+    method: TokenAuthMethod,
+    signingAlg: string,
+  ): Promise<AuthOutcome>;
   /** Fetches or generates the config's client metadata document and checks it. */
   verifyClientDocument(id: number): Promise<VerifyOutcome>;
+  /** Checks a token's signature against the JWKS the config's issuer publishes, and its issuer and expiry. */
+  verifyToken(id: number, token: string): Promise<VerifyOutcome>;
   /** The control MCP server's calls return their errors, which the settings menu shows. */
   getControlMcpStatus(): Promise<CommandResult<ControlMcpStatus>>;
   setControlMcpEnabled(enabled: boolean): Promise<CommandResult<ControlMcpChange_Serialize>>;
@@ -148,6 +160,9 @@ export function createApi(callbacks: ApiCallbacks): Api {
     addClientToServer: (authServerId) =>
       mutate("add_client_to_server", () => commands.addClientToServer(authServerId), loadServerConfigs),
     deleteClient: (id) => mutate("delete_client", () => commands.deleteClient(id), loadServerConfigs),
+    setServerClientSigningAlg: (id, alg) =>
+      mutate("set_server_client_signing_alg", () => commands.setServerClientSigningAlg(id, alg), loadServerConfigs),
+    rotateServerKeys: (id) => mutate("rotate_server_keys", () => commands.rotateServerKeys(id), loadServerConfigs),
     startServer: (id) => mutate("start_server", () => commands.startServer(id), loadServerConfigs),
     stopServer: (id) => mutate("stop_server", () => commands.stopServer(id), loadServerConfigs),
     restartServer: (id) => mutate("restart_server", () => commands.restartServer(id), loadServerConfigs),
@@ -198,13 +213,18 @@ export function createApi(callbacks: ApiCallbacks): Api {
     async probeMcp(id, accessToken) {
       return toProbeOutcome(await unreported("probe_mcp", () => commands.probeMcp(id, accessToken)));
     },
-    async registerClient(registrationEndpoint, clientName, scopes, method) {
+    async registerClient(registrationEndpoint, clientName, scopes, method, signingAlg) {
       return toAuthOutcome(
-        await unreported("register_client", () => commands.registerClient(registrationEndpoint, clientName, scopes, method)),
+        await unreported("register_client", () =>
+          commands.registerClient(registrationEndpoint, clientName, scopes, method, signingAlg),
+        ),
       );
     },
     async verifyClientDocument(id) {
       return toVerifyOutcome(await unreported("verify_client_document", () => commands.verifyClientDocument(id)));
+    },
+    async verifyToken(id, token) {
+      return toVerifyOutcome(await unreported("verify_token", () => commands.verifyToken(id, token)));
     },
     getControlMcpStatus: () => unreported("get_control_mcp_status", () => commands.getControlMcpStatus()),
     setControlMcpEnabled: (enabled) => unreported("set_control_mcp_enabled", () => commands.setControlMcpEnabled(enabled)),

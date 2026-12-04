@@ -133,7 +133,7 @@ pub fn client_credentials(
 /// The metadata document this app serves for a config; `client_id` is the document's own URL.
 /// The TypeScript generator in `ui/src/lib/clientMetadataDocument.ts` produces the same
 /// document, which `clientMetadataDocument.fixtures.json` pins on both sides.
-pub fn client_metadata_document(client_id: &str, client_name: &str, redirect_uri: &str, scopes: &str) -> Value {
+pub fn client_metadata_document(client_id: &str, client_name: &str, redirect_uri: &str, scopes: &str, signing_alg: &str) -> Value {
     let mut doc = json!({
         "client_id": client_id,
         "client_name": client_name,
@@ -145,6 +145,10 @@ pub fn client_metadata_document(client_id: &str, client_name: &str, redirect_uri
     let scopes = scopes.trim();
     if !scopes.is_empty() {
         doc["scope"] = json!(scopes);
+    }
+    let signing_alg = signing_alg.trim();
+    if !signing_alg.is_empty() {
+        doc["id_token_signed_response_alg"] = json!(signing_alg);
     }
     doc
 }
@@ -159,7 +163,7 @@ pub fn local_document_url(config_id: i64) -> String {
 }
 
 /// The RFC 7591 registration request body for this client.
-pub fn registration_request(client_name: &str, redirect_uri: &str, method: TokenAuthMethod, scopes: &str) -> Value {
+pub fn registration_request(client_name: &str, redirect_uri: &str, method: TokenAuthMethod, scopes: &str, signing_alg: &str) -> Value {
     let mut body = json!({
         "client_name": client_name,
         "redirect_uris": [redirect_uri],
@@ -170,6 +174,10 @@ pub fn registration_request(client_name: &str, redirect_uri: &str, method: Token
     let scopes = scopes.trim();
     if !scopes.is_empty() {
         body["scope"] = json!(scopes);
+    }
+    let signing_alg = signing_alg.trim();
+    if !signing_alg.is_empty() {
+        body["id_token_signed_response_alg"] = json!(signing_alg);
     }
     body
 }
@@ -210,6 +218,7 @@ pub struct DocumentSubject<'a> {
     pub client_id: &'a str,
     pub client_name: &'a str,
     pub scopes: &'a str,
+    pub signing_alg: &'a str,
     pub serve_locally: bool,
 }
 
@@ -250,7 +259,7 @@ pub async fn verify_client_document(net: &Net, subject: &DocumentSubject<'_>) ->
 
     let doc = if served_by_this_app(subject) {
         checks.push(pass("Checked the document generated from this configuration; this app serves it on the callback port during authorization"));
-        client_metadata_document(subject.client_id, subject.client_name, &callback_url, subject.scopes)
+        client_metadata_document(subject.client_id, subject.client_name, &callback_url, subject.scopes, subject.signing_alg)
     } else {
         let client = net.client(url.as_str(), Redirects::None, cimd::FETCH_TIMEOUT).await;
         let fetched = match client {
@@ -342,7 +351,7 @@ mod tests {
 
     #[test]
     fn metadata_document_has_the_documented_shape() {
-        let doc = client_metadata_document("https://c.example/doc", "My Client", "http://localhost:5757/callback", " a b ");
+        let doc = client_metadata_document("https://c.example/doc", "My Client", "http://localhost:5757/callback", " a b ", "");
         assert_eq!(
             doc,
             json!({
@@ -355,7 +364,7 @@ mod tests {
                 "scope": "a b",
             })
         );
-        assert!(client_metadata_document("u", "n", "r", "  ").get("scope").is_none());
+        assert!(client_metadata_document("u", "n", "r", "  ", "").get("scope").is_none());
     }
 
     #[test]
@@ -366,7 +375,7 @@ mod tests {
         for case in cases {
             let input = &case["input"];
             let text = |key: &str| input[key].as_str().unwrap().to_string();
-            let doc = client_metadata_document(&text("clientId"), &text("name"), &text("redirectUri"), &text("scopes"));
+            let doc = client_metadata_document(&text("clientId"), &text("name"), &text("redirectUri"), &text("scopes"), &text("signingAlg"));
             assert_eq!(doc, case["expected"], "case {}", case["name"]);
         }
     }
@@ -374,7 +383,7 @@ mod tests {
     #[test]
     fn generated_document_passes_the_servers_validation_for_this_apps_callback() {
         let url = local_document_url(4);
-        let doc = client_metadata_document(&url, "c", &auth_client::callback_url(), "");
+        let doc = client_metadata_document(&url, "c", &auth_client::callback_url(), "", "");
         let checks = check_document(&url, &doc, &auth_client::callback_url());
         assert!(checks.iter().all(|c| c.passed), "{checks:?}");
     }
@@ -387,7 +396,7 @@ mod tests {
 
     #[test]
     fn registration_request_body_lists_the_registered_client_properties() {
-        let body = registration_request("My Client", "http://localhost:5757/callback", TokenAuthMethod::None, "mcp:read");
+        let body = registration_request("My Client", "http://localhost:5757/callback", TokenAuthMethod::None, "mcp:read", "");
         assert_eq!(
             body,
             json!({
@@ -403,7 +412,7 @@ mod tests {
 
     #[test]
     fn registration_request_omits_empty_scope_and_names_the_chosen_method() {
-        let body = registration_request("c", "r", TokenAuthMethod::ClientSecretBasic, "");
+        let body = registration_request("c", "r", TokenAuthMethod::ClientSecretBasic, "", "");
         assert!(body.get("scope").is_none());
         assert_eq!(body["token_endpoint_auth_method"], "client_secret_basic");
     }
@@ -427,7 +436,7 @@ mod tests {
             }),
         );
         let base = serve(router).await;
-        let body = registration_request("c", "r", TokenAuthMethod::None, "");
+        let body = registration_request("c", "r", TokenAuthMethod::None, "", "");
         let response = register_client(&Net::default(), &format!("{base}/register"), &body).await.unwrap();
         assert_eq!(response.status_code, 400);
         assert!(response.body.contains("invalid_redirect_uri"));
@@ -443,7 +452,7 @@ mod tests {
     async fn serve_doc(edit: impl FnOnce(&mut Value, &str) + Send + 'static) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://127.0.0.1:{}/doc.json", listener.local_addr().unwrap().port());
-        let mut doc = client_metadata_document(&url, "Mock", &auth_client::callback_url(), "");
+        let mut doc = client_metadata_document(&url, "Mock", &auth_client::callback_url(), "", "");
         edit(&mut doc, &url);
         let router = Router::new().route("/doc.json", get(move || async move { Json(doc) }));
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -451,7 +460,7 @@ mod tests {
     }
 
     fn subject(client_id: &str) -> DocumentSubject<'_> {
-        DocumentSubject { config_id: 1, client_id, client_name: "Mock", scopes: "", serve_locally: false }
+        DocumentSubject { config_id: 1, client_id, client_name: "Mock", scopes: "", signing_alg: "", serve_locally: false }
     }
 
     #[tokio::test]
@@ -508,7 +517,7 @@ mod tests {
     #[tokio::test]
     async fn verify_checks_the_generated_document_for_the_local_url_without_http() {
         let url = local_document_url(9);
-        let local = DocumentSubject { config_id: 9, client_id: &url, client_name: "Local", scopes: "a b", serve_locally: true };
+        let local = DocumentSubject { config_id: 9, client_id: &url, client_name: "Local", scopes: "a b", signing_alg: "", serve_locally: true };
         let checks = verify_client_document(&Net::default(), &local).await;
         assert!(checks.iter().all(|c| c.passed), "{checks:?}");
         assert!(checks[1].message.contains("generated"));
@@ -517,7 +526,7 @@ mod tests {
     #[test]
     fn the_local_url_is_only_served_by_this_app_when_serving_is_on() {
         let url = local_document_url(9);
-        let off = DocumentSubject { config_id: 9, client_id: &url, client_name: "Local", scopes: "", serve_locally: false };
+        let off = DocumentSubject { config_id: 9, client_id: &url, client_name: "Local", scopes: "", signing_alg: "", serve_locally: false };
         assert!(!served_by_this_app(&off));
         assert!(served_by_this_app(&DocumentSubject { serve_locally: true, ..off }));
     }
