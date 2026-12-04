@@ -1699,6 +1699,7 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   font-size: 11px;
 }
 
+.request-log-details .form-error { overflow-wrap: anywhere; }
 .request-log-details table { width: 100%; table-layout: fixed; border-collapse: collapse; }
 
 .request-log-details th,
