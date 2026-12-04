@@ -9,7 +9,7 @@ import { configs, durationText, flowTitle, participantName, serverIds, type Flow
 import { visible } from "../lib/visibleText";
 import { HelpTip } from "./HelpTip";
 import { CopyButton, StepDetails } from "./RequestLogStepDetails";
-import { SequenceDiagram } from "./SequenceDiagram";
+import { SequenceDiagram, type Sideways } from "./SequenceDiagram";
 import { chevron } from "./shared";
 
 type Ui = ReturnType<typeof useRequestLog>;
@@ -21,6 +21,7 @@ export function RequestLogPanel({ onClose }: { onClose: () => void }) {
   const { log, flows, filter } = ui;
   const [view, setView] = useState<View>("timeline");
   const { ref: list, onScroll } = useScrollAnchor(log !== null, ui.detailsComplete);
+  const sideways = useRef<Sideways>(new Map());
   const closeButton = useRef<HTMLButtonElement>(null);
 
   // Without focus in the log, Escape would not reach it.
@@ -117,7 +118,7 @@ export function RequestLogPanel({ onClose }: { onClose: () => void }) {
           <span className="request-log-hint">{log.flows.length === 0 ? "Nothing recorded yet." : "No flows match the filters."}</span>
         )}
         {flows.map((group) => (
-          <FlowView key={group.flow.id} ui={ui} group={group} view={view} />
+          <FlowView key={group.flow.id} ui={ui} group={group} view={view} sideways={sideways.current} />
         ))}
       </div>
     </section>
@@ -163,7 +164,7 @@ function ExportButtons({ ui, flows, what = "" }: { ui: Ui; flows: readonly FlowS
   );
 }
 
-function FlowView({ ui, group, view }: { ui: Ui; group: FlowSteps; view: View }) {
+function FlowView({ ui, group, view, sideways }: { ui: Ui; group: FlowSteps; view: View; sideways: Sideways }) {
   const { flow, steps } = group;
   return (
     <article className="request-log-flow">
@@ -179,7 +180,7 @@ function FlowView({ ui, group, view }: { ui: Ui; group: FlowSteps; view: View })
         {steps.length > 0 && <CopyButton label="Copy as Mermaid" start={() => ui.mermaidOf(group)} />}
       </div>
       {view === "diagram" ? (
-        <SequenceDiagram ui={ui} group={group} />
+        <SequenceDiagram ui={ui} group={group} sideways={sideways} />
       ) : (
         <ol className="request-log-steps">
           {steps.map((step) => (

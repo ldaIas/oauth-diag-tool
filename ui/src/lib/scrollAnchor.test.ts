@@ -6,9 +6,10 @@ import { anchorOf, firstVisible, shiftFor, type Row } from "./scrollAnchor";
 
 const list = { top: 0, bottom: 100 };
 let measured = 0;
-const row = (key: string, top: number, open = false): Row => ({
+const row = (key: string, top: number, open = false, covered = 0): Row => ({
   key,
   open,
+  covered,
   edges: () => {
     measured += 1;
     return { top, bottom: top + 50 };
@@ -35,4 +36,22 @@ it("measures few rows", () => {
   measured = 0;
   expect(firstVisible(rows, 0)).toBe(700);
   expect(measured).toBeLessThan(15);
+});
+
+it("takes the place below what stays at the top as the beginning", () => {
+  const below = [row("a", -30, false, 40), row("b", 20, false, 40)];
+  const anchor = anchorOf(below, list, true);
+  expect(anchor).toEqual({ key: "b", top: -20 });
+  const timeline = [row("a", 0), row("b", 60)];
+  expect(anchor && shiftFor(anchor, timeline)).toBe(80);
+  expect(shiftFor({ key: "b", top: 0 }, below)).toBe(-20);
+  // The row is on the screen although it begins below the covered part of the list.
+  expect(anchorOf([row("a", 40, false, 40), row("b", 90, true, 40)], list, false)).toEqual({ key: "a", top: 0 });
+  expect(anchorOf([row("a", 40, false, 40), row("b", 110, true, 40)], list, false)).toBeNull();
+});
+
+it("shows a row in full that became too short to be seen where it was", () => {
+  expect(shiftFor({ key: "a", top: -80 }, [row("a", 200)])).toBe(200);
+  expect(shiftFor({ key: "a", top: -49 }, [row("a", 200)])).toBe(249);
+  expect(shiftFor({ key: "a", top: -50 }, [row("a", 200, false, 40)])).toBe(160);
 });

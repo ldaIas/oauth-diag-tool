@@ -9,8 +9,11 @@ import { StepDetails } from "./RequestLogStepDetails";
 
 type Ui = ReturnType<typeof useRequestLog>;
 
+/** How far each flow is scrolled sideways, kept while its diagram is not shown. */
+export type Sideways = Map<number, number>;
+
 /** Each step is a row with its own drawing, so that it is a button and its details fit below it. */
-export function SequenceDiagram({ ui, group }: { ui: Ui; group: FlowSteps }) {
+export function SequenceDiagram({ ui, group, sideways }: { ui: Ui; group: FlowSteps; sideways: Sideways }) {
   const diagram = useMemo(() => diagramOf(group, ui.serverName), [group, ui.serverName]);
   const head = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
@@ -22,6 +25,21 @@ export function SequenceDiagram({ ui, group }: { ui: Ui; group: FlowSteps }) {
     }
   }
   useLayoutEffect(alignHead);
+
+  const flowId = group.flow.id;
+  useLayoutEffect(() => {
+    if (body.current !== null) {
+      body.current.scrollLeft = sideways.get(flowId) ?? 0;
+    }
+    alignHead();
+  }, [flowId, sideways]);
+
+  function onScroll() {
+    if (body.current !== null) {
+      sideways.set(flowId, body.current.scrollLeft);
+    }
+    alignHead();
+  }
 
   return (
     <>
@@ -35,7 +53,7 @@ export function SequenceDiagram({ ui, group }: { ui: Ui; group: FlowSteps }) {
           ))}
         </svg>
       </div>
-      <div className="sequence-body" ref={body} onScroll={alignHead}>
+      <div className="sequence-body" ref={body} onScroll={onScroll}>
         <ol className="sequence-rows" style={{ width: diagram.width }}>
           {diagram.rows.map((row) => (
             <Row key={row.step.id} ui={ui} diagram={diagram} row={row} />
