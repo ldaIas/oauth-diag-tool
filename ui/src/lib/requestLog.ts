@@ -223,7 +223,8 @@ function endingText(entry: LogEntry): string | null {
   }
 }
 
-export function outcomeOf(entry: LogEntry): StepOutcome {
+/** `purpose` is the step's: only the side that sent the request knows it. */
+export function outcomeOf(entry: LogEntry, purpose = entry.purpose): StepOutcome {
   const status = entry.status === null ? null : String(entry.status);
   const ending = endingText(entry);
   if (entry.error !== null) {
@@ -232,7 +233,9 @@ export function outcomeOf(entry: LogEntry): StepOutcome {
   if (entry.pending) {
     return { kind: "pending", text: entry.kind === "browser" ? "waiting for the user" : "waiting" };
   }
-  if (entry.status !== null && entry.status >= 400) {
+  // Discovery sends this request without a token to get a 401 with the metadata URL.
+  const challenged = purpose === "challenge" && entry.status === 401;
+  if (entry.status !== null && entry.status >= 400 && !challenged) {
     return { kind: "error", text: String(entry.status) };
   }
   return status === null ? { kind: "info", text: ending ?? "" } : { kind: "ok", text: status };
@@ -255,7 +258,7 @@ export function stepsOf(flow: LogFlow, entries: readonly LogEntry[]): Step[] {
       continue;
     }
     const otherSide = partner ?? null;
-    const outcomes = [outcomeOf(entry), ...(otherSide === null ? [] : [outcomeOf(otherSide)])];
+    const outcomes = [outcomeOf(entry), ...(otherSide === null ? [] : [outcomeOf(otherSide, entry.purpose)])];
     steps.push({
       id: entry.id,
       isWait: false,

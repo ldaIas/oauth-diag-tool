@@ -86,6 +86,13 @@ describe("steps", () => {
 
   it("marks errors, also the other side's, and opens them", () => {
     expect(outcomeOf(entry({ status: 401 }))).toEqual({ kind: "error", text: "401" });
+    expect(outcomeOf(entry({ status: 401, purpose: "challenge" }))).toEqual({ kind: "ok", text: "401" });
+    expect(outcomeOf(entry({ status: 403, purpose: "challenge" })).kind).toBe("error");
+    const [asked] = stepsOf(flow(), [
+      entry({ pairId: 2, status: 401, purpose: "challenge" }),
+      entry({ id: 2, kind: "serverRequest", status: 401, pairId: 1 }),
+    ]);
+    expect(asked?.outcome).toEqual({ kind: "ok", text: "401" });
     expect(outcomeOf(entry({ status: null, error: "refused" }))).toEqual({ kind: "error", text: "failed" });
     expect(outcomeOf(entry({ status: null, pending: true })).kind).toBe("pending");
     const [step] = stepsOf(flow(), [entry({ pairId: 2 }), entry({ id: 2, kind: "serverRequest", status: 500, pairId: 1 })]);
