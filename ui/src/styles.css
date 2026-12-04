@@ -1713,3 +1713,101 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 
 .request-log-details th { width: 30%; color: var(--text-dim); }
 .request-log-details .auth-body-content { max-height: 260px; }
+
+.request-log-views { gap: 4px; }
+
+.request-log-views [aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.sequence-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  overflow: hidden;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border-hi);
+}
+
+.sequence-body {
+  overflow-x: auto;
+  container-type: inline-size;
+}
+
+.sequence-rows { list-style: none; min-width: 100%; }
+.sequence-head svg, .sequence-step svg { display: block; }
+
+.sequence-head text,
+.sequence-step text {
+  font-family: var(--font);
+  font-size: 11px;
+  fill: var(--text);
+}
+
+.sequence-head text { font-weight: 600; }
+
+.sequence-step {
+  --line: var(--text);
+  --row: var(--surface);
+  display: block;
+  width: 100%;
+  padding: 0;
+  background: var(--row);
+  border: none;
+  cursor: pointer;
+  /* Clear of the participant names, which stay at the top. */
+  scroll-margin-top: 72px;
+}
+
+.sequence-step-ok { --line: var(--accent); }
+.sequence-step-pending { --line: var(--warning); }
+.sequence-step-error { --line: var(--danger); }
+
+.sequence-step:hover,
+.sequence-step:focus-visible,
+.sequence-step[aria-expanded="true"] { --row: var(--bg); }
+
+.sequence-step:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.sequence-lifeline { stroke: var(--border-hi); }
+
+.sequence-step text {
+  /* Keeps text readable across a lifeline. */
+  paint-order: stroke;
+  stroke: var(--row);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+
+.sequence-step .sequence-result { fill: var(--line); }
+
+.sequence-line {
+  fill: none;
+  stroke: var(--line);
+  stroke-width: 1.25px;
+}
+
+.sequence-step-pending .sequence-line { stroke-dasharray: 5 4; }
+.sequence-arrowhead { fill: var(--line); }
+.sequence-step-pending .sequence-arrowhead { fill: var(--row); stroke: var(--line); }
+.sequence-cross { stroke: var(--line); stroke-width: 2px; }
+
+.sequence-step:hover .sequence-line,
+.sequence-step:focus-visible .sequence-line,
+.sequence-step[aria-expanded="true"] .sequence-line { stroke-width: 2.5px; }
+
+.sequence-details {
+  position: sticky;
+  left: 0;
+  width: 100%;
+  width: 100cqw;
+  padding: 10px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.sequence-details-error { border-left: 3px solid var(--danger); }
