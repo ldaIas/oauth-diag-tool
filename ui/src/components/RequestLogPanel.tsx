@@ -30,7 +30,7 @@ type Ui = ReturnType<typeof useRequestLog>;
 export function RequestLogPanel({ onClose }: { onClose: () => void }) {
   const ui = useRequestLog();
   const { log, flows, filter } = ui;
-  const { ref: list, onScroll } = useScrollAnchor();
+  const { ref: list, onScroll } = useScrollAnchor(log !== null, ui.detailsComplete);
   const closeButton = useRef<HTMLButtonElement>(null);
 
   // Without focus in the log, Escape would not reach it.
@@ -40,6 +40,8 @@ export function RequestLogPanel({ onClose }: { onClose: () => void }) {
     <section
       className="request-log"
       aria-label="Request log"
+      // Takes the focus when plain text is clicked, so that Escape still arrives here.
+      tabIndex={-1}
       onKeyDown={(e) => {
         // An open select or help tip closes itself on Escape.
         const inControl = e.target instanceof HTMLSelectElement || (e.target instanceof Element && e.target.closest(".help-tip") !== null);
@@ -214,7 +216,7 @@ function StepView({ ui, group, step }: { ui: Ui; group: FlowSteps; step: Step })
   const to = participantName(step.to, step, group.flow, ui.serverName);
   const result = [step.outcome.text, durationText(step.durationMs)].filter((text) => text !== "").join(" · ");
   return (
-    <li className={`request-log-step request-log-step-${step.outcome.kind}`} data-anchor={`step-${step.id}`}>
+    <li className={`request-log-step request-log-step-${step.outcome.kind}`} data-anchor={`step-${step.id}`} data-open={open}>
       <button type="button" className="request-log-step-toggle" aria-expanded={open} onClick={() => ui.toggle(step)}>
         <span>{chevron(open)}</span>
         <span className="request-log-who">{from === to ? from : `${from} → ${to}`}</span>

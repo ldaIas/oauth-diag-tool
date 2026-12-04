@@ -45,17 +45,22 @@ export function useRequestLog() {
     };
   }, []);
 
+  // Answers to a read that started before the log was cleared hold what is gone.
+  const clears = useRef(0);
+
   const load = useMemo(
     () =>
       coalesced(async () => {
         const wanted = latestReveal.current;
+        const clearsBefore = clears.current;
         const result = await api.getRequestLog(wanted);
-        if (wanted !== latestReveal.current) {
+        if (wanted !== latestReveal.current || clearsBefore !== clears.current) {
           return;
         }
         if (result.status === "ok") {
           setLog(result.data);
           setLoadError(null);
+          setActionError(null);
         } else {
           setLoadError(result.error);
         }
@@ -84,19 +89,25 @@ export function useRequestLog() {
     [api],
   );
 
+  const openIds = useMemo(
+    () => flows.flatMap(({ steps }) => entryIds(steps.filter((step) => isExpanded(step, choices)))),
+    [flows, choices],
+  );
   const wantedIds = useRef<readonly number[]>([]);
   const loadDetails = useMemo(
     () =>
       coalesced(async () => {
         const wanted = latestReveal.current;
+        const clearsBefore = clears.current;
+        const isCurrent = () => wanted === latestReveal.current && clearsBefore === clears.current;
         try {
           const found = await fetchDetails(wantedIds.current, wanted);
-          if (wanted === latestReveal.current) {
+          if (isCurrent()) {
             setDetails(found);
             setDetailsError(null);
           }
         } catch (err) {
-          if (wanted === latestReveal.current) {
+          if (isCurrent()) {
             setDetailsError(String(err));
           }
         }
@@ -106,9 +117,9 @@ export function useRequestLog() {
 
   // Read again with every change, because a secret learned later is then hidden here too.
   useEffect(() => {
-    wantedIds.current = flows.flatMap(({ steps }) => entryIds(steps.filter((step) => isExpanded(step, choices))));
+    wantedIds.current = openIds;
     void loadDetails();
-  }, [flows, choices, reveal, loadDetails]);
+  }, [openIds, reveal, loadDetails]);
 
   const serverName = useCallback(
     (id: number) => servers.find((server) => server.id === id)?.configName ?? `Server #${id}`,
@@ -142,6 +153,7 @@ export function useRequestLog() {
     details,
     reveal,
     filter: shownFilter,
+    detailsComplete: detailsError !== null || openIds.every((id) => details.has(id)),
     error: loadError ?? detailsError ?? actionError,
     isFiltered: isFiltered(shownFilter),
     serverName,
@@ -163,6 +175,9 @@ export function useRequestLog() {
         setActionError(result.error);
         return;
       }
+      clears.current += 1;
+      setLog(null);
+      setDetails(NO_DETAILS);
       setActionError(null);
       setFilter(NO_FILTER);
       setChoices(new Map());
