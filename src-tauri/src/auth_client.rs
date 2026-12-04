@@ -23,12 +23,42 @@ use axum::{
 use crate::client_registration::{
     self, ClientCredentials, CredentialStyle, RegistrationMode, TokenAuthMethod,
 };
+use crate::net::{self, Net, Redirects};
 
 pub const CALLBACK_PORT: u16 = 5757;
 
 /// A launched browser that exits sooner than this most likely handed the URL to an
 /// already-running instance of the same profile, so its exit says nothing about the page.
 const BROWSER_HANDOFF_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// How long a new login waits for a cancelled one to give up the callback port.
+const CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+pub type BrowserOpener = Arc<dyn Fn(&str) -> Result<Option<LaunchedBrowser>, String> + Send + Sync>;
+
+/// The surroundings of a browser login.
+#[derive(Clone)]
+pub struct LoginSettings {
+    pub callback_port: u16,
+    pub open_browser: BrowserOpener,
+    pub timeout: std::time::Duration,
+}
+
+impl Default for LoginSettings {
+    fn default() -> Self {
+        Self { callback_port: CALLBACK_PORT, open_browser: default_browser(), timeout: LOGIN_TIMEOUT }
+    }
+}
+
+#[cfg(not(test))]
+fn default_browser() -> BrowserOpener {
+    Arc::new(open_browser)
+}
+
+#[cfg(test)]
+fn default_browser() -> BrowserOpener {
+    Arc::new(|_| Err("Tests open no browser".to_string()))
+}
 
 #[derive(Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -140,7 +170,7 @@ pub struct TokenRequest {
     pub basic: Option<(String, String)>,
 }
 
-#[derive(Debug, Serialize, specta::Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthResponse {
     pub status_code: u16,
@@ -148,7 +178,149 @@ pub struct AuthResponse {
     pub body: String,
 }
 
-pub type PendingAuthorizations = Arc<Mutex<HashMap<i64, tokio::sync::oneshot::Sender<()>>>>;
+/// Who started a login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartedBy {
+    User,
+    Tool,
+}
+
+struct PendingLogin {
+    /// Tells logins of the same config apart.
+    serial: u64,
+    config_id: i64,
+    config_name: String,
+    started_by: StartedBy,
+    /// Taken by the first cancellation; the login keeps its place until it has cleaned up.
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+struct PendingState {
+    serial: u64,
+    current: Option<PendingLogin>,
+}
+
+/// The browser login that is running. There is one at a time, because there is one callback port.
+#[derive(Clone, Default)]
+pub struct PendingLogins {
+    state: Arc<Mutex<PendingState>>,
+    ended: Arc<tokio::sync::Notify>,
+}
+
+/// A login's place, given up on drop however the login ends.
+pub struct PendingGuard {
+    logins: PendingLogins,
+    serial: u64,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let mut state = self.logins.lock();
+        if state.current.as_ref().is_some_and(|login| login.serial == self.serial) {
+            state.current = None;
+        }
+        drop(state);
+        self.logins.ended.notify_waiters();
+    }
+}
+
+impl PendingLogins {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PendingState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Why a login of this config cannot start now.
+    pub fn conflict(&self, config_id: i64) -> Option<String> {
+        let state = self.lock();
+        let login = state.current.as_ref().filter(|login| login.cancel.is_some())?;
+        Some(if login.config_id == config_id {
+            "An authorization is already in progress for this configuration. Cancel it first.".to_string()
+        } else {
+            let by = match login.started_by {
+                StartedBy::User => "",
+                StartedBy::Tool => " an AI tool started",
+            };
+            format!("Only one browser login can run at a time. A login{by} for \"{}\" is in progress. Finish or cancel it first.", login.config_name)
+        })
+    }
+
+    /// Takes the place, waiting a moment for a cancelled login to clean up.
+    pub async fn begin(
+        &self,
+        config_id: i64,
+        config_name: &str,
+        started_by: StartedBy,
+    ) -> Result<(PendingGuard, tokio::sync::oneshot::Receiver<()>), String> {
+        let deadline = tokio::time::Instant::now() + CLEANUP_WAIT;
+        loop {
+            let ended = self.ended.notified();
+            if let Some(conflict) = self.conflict(config_id) {
+                return Err(conflict);
+            }
+            if let Some(taken) = self.take(config_id, config_name, started_by) {
+                return Ok(taken);
+            }
+            if tokio::time::timeout_at(deadline, ended).await.is_err() {
+                return Err("The previous login has not finished cancelling. Try again.".to_string());
+            }
+        }
+    }
+
+    fn take(&self, config_id: i64, config_name: &str, started_by: StartedBy) -> Option<(PendingGuard, tokio::sync::oneshot::Receiver<()>)> {
+        let mut state = self.lock();
+        if state.current.is_some() {
+            return None;
+        }
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        state.serial += 1;
+        let serial = state.serial;
+        state.current =
+            Some(PendingLogin { serial, config_id, config_name: config_name.to_string(), started_by, cancel: Some(cancel) });
+        Some((PendingGuard { logins: self.clone(), serial }, cancelled))
+    }
+
+    /// Cancels the running login if it is one of this config, whoever started it.
+    pub fn cancel(&self, config_id: i64) {
+        log::info!("cancel_authorization: id={}", config_id);
+        let mut state = self.lock();
+        let login = state.current.as_mut().filter(|login| login.config_id == config_id);
+        if let Some(cancel) = login.and_then(|login| login.cancel.take()) {
+            let _ = cancel.send(());
+            log::info!("authorization cancelled for id={}", config_id);
+        }
+    }
+}
+
+/// Why a login ended without a token response.
+#[derive(Debug, PartialEq)]
+pub enum LoginError {
+    Cancelled,
+    TimedOut(String),
+    Failed(String),
+}
+
+impl LoginError {
+    pub fn into_message(self) -> String {
+        match self {
+            LoginError::Cancelled => "Authorization cancelled".to_string(),
+            LoginError::TimedOut(message) | LoginError::Failed(message) => message,
+        }
+    }
+}
+
+impl From<String> for LoginError {
+    fn from(message: String) -> Self {
+        LoginError::Failed(message)
+    }
+}
+
+/// How far a browser login has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginPhase {
+    WaitingForUser,
+    Exchanging,
+}
 
 #[derive(Deserialize)]
 struct CallbackQuery {
@@ -295,7 +467,11 @@ pub fn exists(conn: &Connection, id: i64) -> Result<bool, String> {
 }
 
 pub fn callback_url() -> String {
-    format!("http://localhost:{}/callback", CALLBACK_PORT)
+    callback_url_on(CALLBACK_PORT)
+}
+
+fn callback_url_on(port: u16) -> String {
+    format!("http://localhost:{}/callback", port)
 }
 
 fn parse_disabled_set(json: &str) -> HashSet<String> {
@@ -379,7 +555,7 @@ pub fn refresh_resource_param(config: &ResolvedClientConfig, disabled: &HashSet<
     Some(config.extra_params.get("resource").cloned().unwrap_or_else(|| resource.to_string()))
 }
 
-pub async fn authorize_client_credentials(config: ResolvedClientConfig) -> Result<AuthResponse, String> {
+pub async fn authorize_client_credentials(net: &Net, config: ResolvedClientConfig) -> Result<AuthResponse, String> {
     let style = config.credential_style();
     let disabled = &config.disabled_params;
     let credentials = client_registration::client_credentials(style, &config.client_id, &config.client_secret, disabled);
@@ -402,12 +578,14 @@ pub async fn authorize_client_credentials(config: ResolvedClientConfig) -> Resul
         }
     }
 
-    post_with_local_document(&config, &TokenRequest { params, basic: credentials.basic }).await
+    post_with_local_document(net, &config, &TokenRequest { params, basic: credentials.basic }).await
 }
 
-/// Posts a form to the token endpoint and reports whatever comes back, errors included.
-pub async fn post_token_request(token_url: &str, request: &TokenRequest) -> Result<AuthResponse, String> {
-    let mut builder = reqwest::Client::new().post(token_url).form(&request.params);
+/// Posts a form to the token endpoint and reports whatever comes back, errors and redirects
+/// included: following one would hand the credentials to whatever address it names.
+pub async fn post_token_request(net: &Net, token_url: &str, request: &TokenRequest) -> Result<AuthResponse, String> {
+    let client = net.client(token_url, Redirects::None, net.timeout).await?;
+    let mut builder = client.post(token_url).form(&request.params);
     if let Some((id, secret)) = &request.basic {
         builder = builder.basic_auth(id, Some(secret));
     }
@@ -506,13 +684,60 @@ fn generate_pkce() -> (String, String) {
     (code_verifier, code_challenge)
 }
 
+/// Whether an authorization URL an AI tool brought up can be opened: absolute http(s), with a
+/// host and no credentials, and only characters that URLs are made of.
+pub fn check_authorization_url(raw: &str) -> Result<(), String> {
+    let refuse = |why: &str| Err(format!("The authorization URL cannot be opened: {why}"));
+    if !raw.chars().all(|c| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&()*+,;=%".contains(c)) {
+        return refuse("it contains characters that are not valid in a URL");
+    }
+    let lower = raw.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return refuse("it is not an absolute http or https URL");
+    }
+    match reqwest::Url::parse(raw) {
+        Ok(url) if !url.username().is_empty() || url.password().is_some() => refuse("it contains a user name or password"),
+        Ok(url) if url.host_str().is_some_and(|host| !host.is_empty()) => Ok(()),
+        _ => refuse("it has no valid host"),
+    }
+}
+
+/// What a browser login needs besides its config.
+pub struct Login<'a> {
+    pub net: &'a Net,
+    pub settings: &'a LoginSettings,
+    pub started_by: StartedBy,
+    pub cancelled: tokio::sync::oneshot::Receiver<()>,
+    pub on_phase: &'a (dyn Fn(LoginPhase) + Send + Sync),
+}
+
+/// Aborts the task when dropped, so that nothing it holds outlives its owner.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Shuts down the callback listener and waits until the port is free.
+async fn stop_listener(shutdown: tokio::sync::oneshot::Sender<()>, mut server: AbortOnDrop) {
+    let _ = shutdown.send(());
+    // A connection the browser keeps open must not hold up the result.
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut server.0).await.is_err() {
+        server.0.abort();
+        let _ = (&mut server.0).await;
+    }
+}
+
 /// The flow's one-time secrets (code verifier and authorization code) are added to `secrets`, so
 /// the caller can hide them in whatever it keeps of the outcome.
 pub async fn authorize_code_flow(
     config: ResolvedClientConfig,
-    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    login: Login<'_>,
     secrets: &mut Vec<String>,
-) -> Result<AuthResponse, String> {
+) -> Result<AuthResponse, LoginError> {
+    let Login { net, settings, started_by, mut cancelled, on_phase } = login;
     let disabled = &config.disabled_params;
     let state_param = uuid::Uuid::new_v4().to_string();
 
@@ -520,12 +745,8 @@ pub async fn authorize_code_flow(
     secrets.push(code_verifier.clone());
     log::info!("PKCE: generated code_verifier and code_challenge (S256)");
 
-    let redirect_uri = callback_url();
-    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", CALLBACK_PORT))
-        .await
-        .map_err(|e| format!("Failed to bind callback server on port {}: {}", CALLBACK_PORT, e))?;
-    log::info!("Auth code callback server on port {}", CALLBACK_PORT);
-
+    let port = settings.callback_port;
+    let redirect_uri = callback_url_on(port);
     let send_state = !disabled.contains("state");
 
     let auth_url = {
@@ -561,6 +782,14 @@ pub async fn authorize_code_flow(
         }
         format!("{}?{}", config.authorization_url, query.finish())
     };
+    if started_by == StartedBy::Tool {
+        check_authorization_url(&auth_url)?;
+    }
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("Failed to bind callback server on port {}: {}", port, e))?;
+    log::info!("Auth code callback server on port {}", port);
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     let callback_state = CallbackState {
@@ -572,63 +801,53 @@ pub async fn authorize_code_flow(
     let router = callback_router(callback_state);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server_handle = tokio::spawn(async move {
+    let server = AbortOnDrop(tokio::spawn(async move {
         axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = shutdown_rx.await;
             })
             .await
             .ok();
-    });
+    }));
 
-    let trampoline_url = format!("http://localhost:{}/start", CALLBACK_PORT);
-    let browser = open_browser(&trampoline_url)?;
+    let trampoline_url = format!("http://localhost:{}/start", port);
+    let browser = (settings.open_browser)(&trampoline_url)?;
     log::info!("Opened browser for authorization");
+    on_phase(LoginPhase::WaitingForUser);
 
     let code = tokio::select! {
         // A callback that arrives together with the browser closing wins.
         biased;
-        result = rx => {
-            match result {
-                Ok(Ok(code)) => code,
-                Ok(Err(e)) => {
-                    let _ = shutdown_tx.send(());
-                    let _ = server_handle.await;
-                    return Err(format!("Authorization failed: {}", e));
-                }
-                Err(_) => {
-                    let _ = shutdown_tx.send(());
-                    let _ = server_handle.await;
-                    return Err("Callback channel closed unexpectedly".to_string());
-                }
-            }
-        }
-        _ = cancel_rx => {
-            let _ = shutdown_tx.send(());
-            let _ = server_handle.await;
-            return Err("Authorization cancelled".to_string());
-        }
+        _ = &mut cancelled => Err(LoginError::Cancelled),
+        result = rx => match result {
+            Ok(Ok(code)) => Ok(code),
+            Ok(Err(e)) => Err(LoginError::Failed(format!("Authorization failed: {}", e))),
+            Err(_) => Err(LoginError::Failed("Callback channel closed unexpectedly".to_string())),
+        },
         _ = browser_closed(browser, BROWSER_HANDOFF_WINDOW) => {
-            let _ = shutdown_tx.send(());
-            let _ = server_handle.await;
-            return Err("Browser closed before authorization completed".to_string());
+            Err(LoginError::Failed("Browser closed before authorization completed".to_string()))
         }
-        _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {
-            let _ = shutdown_tx.send(());
-            let _ = server_handle.await;
-            return Err("Authorization timed out (5 minutes)".to_string());
+        _ = tokio::time::sleep(settings.timeout) => {
+            Err(LoginError::TimedOut(format!("Authorization timed out ({} minutes)", settings.timeout.as_secs() / 60)))
         }
     };
-    log::info!("Received auth code, exchanging for tokens");
-    secrets.push(code.clone());
-
-    // The listener stays up through the exchange: the authorization server may re-fetch
-    // the client metadata document while it handles the token request.
-    let request = code_exchange_request(&config, &code, &redirect_uri, &code_verifier);
-    let result = post_token_request(&config.token_url, &request).await;
-
-    let _ = shutdown_tx.send(());
-    let _ = server_handle.await;
+    let result = match code {
+        Ok(code) => {
+            log::info!("Received auth code, exchanging for tokens");
+            secrets.push(code.clone());
+            on_phase(LoginPhase::Exchanging);
+            // The listener stays up through the exchange: the authorization server may re-fetch
+            // the client metadata document while it handles the token request.
+            let request = code_exchange_request(&config, &code, &redirect_uri, &code_verifier);
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => Err(LoginError::Cancelled),
+                response = post_token_request(net, &config.token_url, &request) => response.map_err(LoginError::Failed),
+            }
+        }
+        Err(error) => Err(error),
+    };
+    stop_listener(shutdown_tx, server).await;
     result
 }
 
@@ -672,16 +891,6 @@ async fn client_metadata_handler(
             .into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
-}
-
-pub fn cancel(pending: &PendingAuthorizations, id: i64) -> Result<(), String> {
-    log::info!("cancel_authorization: id={}", id);
-    let mut pending_map = pending.lock().map_err(|e| e.to_string())?;
-    if let Some(tx) = pending_map.remove(&id) {
-        let _ = tx.send(());
-        log::info!("authorization cancelled for id={}", id);
-    }
-    Ok(())
 }
 
 async fn trampoline_handler(
@@ -743,7 +952,7 @@ pub(crate) async fn build_auth_response(response: reqwest::Response) -> Result<A
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
         .collect();
-    let body = response.text().await.map_err(|e| e.to_string())?;
+    let body = net::read_text(response).await?;
 
     log::info!("authorize_client response: status={}", status_code);
     Ok(AuthResponse {
@@ -782,6 +991,7 @@ pub fn lookup_disabled_refresh_params(conn: &Connection, id: i64) -> Result<Hash
 }
 
 pub async fn refresh_token_flow(
+    net: &Net,
     config: &ResolvedClientConfig,
     refresh_token: String,
     resource: Option<String>,
@@ -808,14 +1018,14 @@ pub async fn refresh_token_flow(
         params.push(("resource".to_string(), resource));
     }
 
-    post_with_local_document(config, &TokenRequest { params, basic: credentials.basic }).await
+    post_with_local_document(net, config, &TokenRequest { params, basic: credentials.basic }).await
 }
 
 /// Posts a token request that happens outside an authorization flow, when no callback listener
 /// is up. The server authenticates a metadata-document client by fetching its document, so a
 /// locally served one has to be reachable for the length of the request.
-async fn post_with_local_document(config: &ResolvedClientConfig, request: &TokenRequest) -> Result<AuthResponse, String> {
-    let post = post_token_request(&config.token_url, request);
+async fn post_with_local_document(net: &Net, config: &ResolvedClientConfig, request: &TokenRequest) -> Result<AuthResponse, String> {
+    let post = post_token_request(net, &config.token_url, request);
     let Some(document) = local_client_document(config) else {
         return post.await;
     };
@@ -831,30 +1041,27 @@ async fn while_serving_document<F: std::future::Future>(
     work: F,
 ) -> F::Output {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
+    let server = AbortOnDrop(tokio::spawn(async move {
         axum::serve(listener, document_router(Some(document)))
             .with_graceful_shutdown(async {
                 let _ = shutdown_rx.await;
             })
             .await
             .ok();
-    });
+    }));
     let output = work.await;
-    let _ = shutdown_tx.send(());
-    let _ = server.await;
+    stop_listener(shutdown_tx, server).await;
     output
 }
 
 /// GETs the config's resource URL with the access token, reporting whatever the resource
-/// answers (including 401s) as a response rather than an error.
-pub async fn call_resource(resource_url: &str, access_token: &str) -> Result<AuthResponse, String> {
+/// answers (including 401s) as a response rather than an error. A redirect to another origin is
+/// the response too, so that the token stays with the origin it was meant for.
+pub async fn call_resource(net: &Net, resource_url: &str, access_token: &str) -> Result<AuthResponse, String> {
     if resource_url.trim().is_empty() {
         return Err("This configuration has no resource URL".to_string());
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = net.client(resource_url, Redirects::SameOrigin, net.timeout).await?;
     let response = client
         .get(resource_url.trim())
         .bearer_auth(access_token)
@@ -877,7 +1084,7 @@ const CHROME_PATHS: &[&str] = &[
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 const CHROME_PATHS: &[&str] = &["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];
 
-struct LaunchedBrowser {
+pub struct LaunchedBrowser {
     child: tokio::process::Child,
     launched_at: std::time::Instant,
 }
@@ -898,6 +1105,7 @@ async fn browser_closed(browser: Option<LaunchedBrowser>, handoff_window: std::t
 /// flow); fall back to the OS default browser when Chrome isn't available.
 /// Returns the Chrome process so its exit can be observed; the fallback browser is
 /// not trackable and yields `None`.
+#[cfg_attr(test, allow(dead_code))]
 fn open_browser(url: &str) -> Result<Option<LaunchedBrowser>, String> {
     let tmp_dir = std::env::temp_dir().join("oauth-diag-chrome");
     for chrome in CHROME_PATHS {
@@ -1423,7 +1631,7 @@ mod tests {
             token_url: format!("{base}/token"),
             ..exchange_config(RegistrationMode::Dcr, TokenAuthMethod::None)
         };
-        let response = refresh_token_flow(&config, "rt".to_string(), None, HashSet::new()).await.unwrap();
+        let response = refresh_token_flow(&Net::default(), &config, "rt".to_string(), None, HashSet::new()).await.unwrap();
         let echoed: HashMap<String, String> = serde_json::from_str(&response.body).unwrap();
         assert_eq!(echoed.get("client_id").map(String::as_str), Some("the-id"));
         assert_eq!(echoed.get("refresh_token").map(String::as_str), Some("rt"));
@@ -1511,5 +1719,205 @@ mod tests {
         let callback = reqwest::get(format!("{base}/callback?code=abc")).await.unwrap();
         assert_eq!(callback.status(), 200);
         assert_eq!(reqwest::get(format!("{base}/client-metadata/5")).await.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_login_cancelled_late_does_not_touch_the_next_one() {
+        let logins = PendingLogins::default();
+        let (first, mut first_cancelled) = logins.begin(1, "a", StartedBy::User).await.unwrap();
+        logins.cancel(1);
+        assert_eq!(first_cancelled.try_recv(), Ok(()));
+
+        // The second one starts before the first has cleaned up.
+        let second = tokio::spawn({
+            let logins = logins.clone();
+            async move { logins.begin(1, "a", StartedBy::User).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!second.is_finished(), "it waits for the callback port");
+        // Cancelling again while it waits has nothing to cancel.
+        logins.cancel(1);
+        drop(first);
+        let (second, mut second_cancelled) = second.await.unwrap();
+        assert!(second_cancelled.try_recv().is_err(), "the first one's end leaves it alone");
+        assert!(logins.conflict(1).is_some(), "it keeps its place");
+
+        // A guard that no longer holds the place must not clear it.
+        drop(PendingGuard { logins: logins.clone(), serial: second.serial - 1 });
+        logins.cancel(1);
+        assert_eq!(second_cancelled.try_recv(), Ok(()));
+        drop(second);
+        assert!(logins.begin(2, "b", StartedBy::Tool).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn one_login_runs_at_a_time_and_only_its_own_config_cancels_it() {
+        let logins = PendingLogins::default();
+        let (_place, mut cancelled) = logins.begin(1, "mine", StartedBy::Tool).await.unwrap();
+        assert!(logins.begin(1, "mine", StartedBy::User).await.err().unwrap().contains("for this configuration"));
+        let error = logins.begin(2, "b", StartedBy::User).await.err().unwrap();
+        assert!(error.contains("AI tool") && error.contains("\"mine\""), "{error}");
+        logins.cancel(2);
+        assert!(cancelled.try_recv().is_err());
+    }
+
+    #[test]
+    fn authorization_urls_are_checked_before_they_are_opened() {
+        for good in ["https://idp.test/authorize?a=b&c=%27", "http://localhost:9500/authorize?x=1", "HTTPS://idp.test", "http://[::1]:9/a"] {
+            assert_eq!(check_authorization_url(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "", "/authorize", "idp.test/authorize", "//idp.test/", "javascript:alert(1)", "file:///etc", "data:text/html,x", "https:", "https://", "https:///a b",
+            "https://idp.test/'", "https://idp.test/\"", "https://idp.test/<", "https://idp.test/>", "https://idp.test/\\", "https://idp.test/ ",
+            " https://idp.test/", "https://idp.test/\n", "https://idp.test/\t", "https://idp.test/`", "https://idp.test/\u{7f}", "https://idp.test/é",
+            "https://idp.test/{x}", "https://u@idp.test/", "https://u:p@idp.test/", "https://idp.test:99999/",
+        ] {
+            assert!(check_authorization_url(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn login_config(base: &str) -> ResolvedClientConfig {
+        ResolvedClientConfig {
+            authorization_url: format!("{base}/authorize"),
+            token_url: format!("{base}/token"),
+            ..exchange_config(RegistrationMode::Preregistered, TokenAuthMethod::None)
+        }
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// Settings whose browser runs `visit` with the start URL.
+    fn settings(visit: impl Fn(String) + Send + Sync + 'static) -> LoginSettings {
+        LoginSettings {
+            callback_port: free_port(),
+            open_browser: Arc::new(move |url| {
+                visit(url.to_string());
+                Ok(None)
+            }),
+            timeout: std::time::Duration::from_secs(20),
+        }
+    }
+
+    async fn run_login(config: ResolvedClientConfig, settings: &LoginSettings, cancelled: tokio::sync::oneshot::Receiver<()>, net: Net) -> Result<AuthResponse, LoginError> {
+        let login = Login { net: &net, settings, started_by: StartedBy::Tool, cancelled, on_phase: &|_| {} };
+        authorize_code_flow(config, login, &mut Vec::new()).await
+    }
+
+    #[tokio::test]
+    async fn a_dropped_login_frees_the_callback_port() {
+        let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = opened.clone();
+        let settings = settings(move |_| seen.store(true, std::sync::atomic::Ordering::SeqCst));
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let settings = settings.clone();
+            async move { run_login(login_config("http://127.0.0.1:1"), &settings, cancelled, Net::default()).await }
+        });
+        while !opened.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(std::net::TcpListener::bind(("127.0.0.1", settings.callback_port)).is_err());
+        task.abort();
+        let _ = task.await;
+        let mut free = false;
+        for _ in 0..50 {
+            free |= std::net::TcpListener::bind(("127.0.0.1", settings.callback_port)).is_ok();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(free);
+    }
+
+    #[tokio::test]
+    async fn a_tools_login_opens_no_browser_for_a_bad_address() {
+        let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = opened.clone();
+        let settings = settings(move |_| seen.store(true, std::sync::atomic::Ordering::SeqCst));
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        let mut config = login_config("http://127.0.0.1:1");
+        config.authorization_url = "http://127.0.0.1:1/'+x+'".to_string();
+        assert!(matches!(run_login(config, &settings, cancelled, Net::default()).await, Err(LoginError::Failed(_))));
+        assert!(!opened.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_login_that_nobody_finishes_times_out() {
+        let mut settings = settings(|_| {});
+        settings.timeout = std::time::Duration::from_millis(50);
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        let error = run_login(login_config("http://127.0.0.1:1"), &settings, cancelled, Net::default()).await.unwrap_err();
+        assert!(matches!(error, LoginError::TimedOut(_)));
+    }
+
+    #[tokio::test]
+    async fn the_exchange_can_be_cancelled_and_times_out() {
+        use axum::routing::post;
+        // Accepts the request and never answers.
+        let router = AxumRouter::new().route("/token", post(std::future::pending::<&'static str>));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for cancel_it in [true, false] {
+            let settings = settings(|start| {
+                let callback = start.replace("localhost", "127.0.0.1").replace("/start", "/callback?code=abc");
+                tokio::spawn(reqwest::get(callback));
+            });
+            let mut config = login_config(&base);
+            config.disabled_params.insert("state".to_string());
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
+            let net = Net::new(std::time::Duration::from_millis(if cancel_it { 10_000 } else { 200 }), None);
+            let cancelling = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                if cancel_it {
+                    let _ = cancel.send(());
+                }
+                std::future::pending::<()>().await
+            };
+            let result = tokio::select! {
+                result = run_login(config, &settings, cancelled, net) => result,
+                _ = cancelling => unreachable!(),
+            };
+            match result.unwrap_err() {
+                LoginError::Cancelled => assert!(cancel_it),
+                LoginError::Failed(error) => assert!(!cancel_it && error.contains("timed out"), "{error}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_of_the_token_endpoint_is_the_response() {
+        use axum::routing::{any, post};
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        let elsewhere = AxumRouter::new().fallback(any(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "" }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/steal", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, elsewhere).await.unwrap() });
+        for status in [301u16, 302, 303, 307, 308] {
+            let location = target.clone();
+            let moved = post(move || async move { (StatusCode::from_u16(status).unwrap(), [(header::LOCATION, location)]) });
+            let router = AxumRouter::new().route("/token", moved);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+            let config = || login_config(&base);
+            let net = Net::default();
+            let responses = [
+                authorize_client_credentials(&net, config()).await.unwrap(),
+                refresh_token_flow(&net, &config(), "rt".to_string(), None, HashSet::new()).await.unwrap(),
+                client_registration::register_client(&net, &format!("{base}/token"), &serde_json::json!({})).await.unwrap(),
+            ];
+            for response in responses {
+                assert_eq!(response.status_code, status);
+                assert!(response.headers.contains(&("location".to_string(), target.clone())));
+            }
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

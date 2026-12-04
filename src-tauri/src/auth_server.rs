@@ -18,6 +18,9 @@ use crate::cimd::{self, ClientIdKind};
 use crate::dcr::ClientRegistration;
 use crate::oauth_server;
 
+/// How long a stopping server's open requests may take.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Ten years; keeps `now + expiry` far from overflow and the value exact in JavaScript.
 pub(crate) const MAX_TOKEN_EXPIRY_SECS: i64 = 315_360_000;
 
@@ -165,6 +168,11 @@ impl RunningServers {
 
     pub fn is_running(&self, id: &i64) -> bool {
         self.servers.contains_key(id)
+    }
+
+    /// Whether a running server listens on the port.
+    pub fn has_port(&self, port: u16) -> bool {
+        self.servers.values().any(|server| server.port == port && !server.handle.is_finished())
     }
 
     /// The public URL a running server started with.
@@ -728,10 +736,20 @@ pub struct StoppingServer {
 }
 
 impl StoppingServer {
-    /// Waits until the port is free. Callers hold no locks: an open request may need the
-    /// database before it can finish.
+    /// Returns once the port is free. Open requests get a moment to finish. Callers hold no
+    /// locks: an open request may need the database before it can finish.
     pub fn wait(self) {
-        let _ = self.runtime.block_on(self.handle);
+        self.wait_at_most(STOP_TIMEOUT);
+    }
+
+    fn wait_at_most(mut self, limit: std::time::Duration) {
+        self.runtime.block_on(async {
+            if tokio::time::timeout(limit, &mut self.handle).await.is_err() {
+                log::warn!("server did not finish its open requests: id={}", self.id);
+                self.handle.abort();
+                let _ = (&mut self.handle).await;
+            }
+        });
         log::info!("server stopped: id={}", self.id);
     }
 }
@@ -1371,5 +1389,32 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM auth_server_clients", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn a_request_that_never_ends_cannot_hold_up_stopping() {
+        use std::io::Write;
+        let conn = crate::db::open_test_connection();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let id = create(&conn, "s", &format!("http://localhost:{port}/authorize"), &format!("http://localhost:{port}/token")).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let mut running = RunningServers::new(tokio::runtime::Runtime::new().unwrap());
+        start(&db, &db.lock().unwrap(), &mut running, id, None).unwrap();
+        assert!(running.has_port(port));
+        let mut stuck = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stuck.write_all(b"POST /token HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let stopping = begin_stop(&mut running, id).unwrap();
+        let (done, stopped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let at = std::time::Instant::now();
+            stopping.wait_at_most(std::time::Duration::from_millis(300));
+            done.send(at.elapsed()).unwrap();
+        });
+        let took = stopped.recv_timeout(std::time::Duration::from_secs(10)).expect("stopping is bounded");
+        assert!(took >= std::time::Duration::from_millis(300), "the request was open: {took:?}");
+        assert!(!running.has_port(port));
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
     }
 }

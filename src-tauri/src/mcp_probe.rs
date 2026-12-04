@@ -8,14 +8,14 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::discovery::bearer_param;
+use crate::net::{self, Net, Redirects};
 
 const PROBE_PROTOCOL_VERSION: &str = "2025-11-25";
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Response headers worth showing; everything else is noise for a protocol check.
-const REPORTED_HEADERS: [&str; 6] =
-    ["content-type", "www-authenticate", "mcp-session-id", "mcp-protocol-version", "allow", "retry-after"];
+const REPORTED_HEADERS: [&str; 7] =
+    ["content-type", "location", "www-authenticate", "mcp-session-id", "mcp-protocol-version", "allow", "retry-after"];
 
-#[derive(Serialize, specta::Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeStep {
     /// The JSON-RPC method this step sent
@@ -32,7 +32,7 @@ pub struct ProbeStep {
     pub problem: String,
 }
 
-#[derive(Serialize, specta::Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeReport {
     pub steps: Vec<ProbeStep>,
@@ -148,7 +148,7 @@ impl Probe {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream"));
-        let text = match response.text().await {
+        let text = match net::read_text(response).await {
             Ok(text) => text,
             Err(e) => {
                 self.fail(step, format!("Failed to read the response body: {}", e));
@@ -215,12 +215,14 @@ fn unauthorized_hint(www_authenticate: &[String]) -> String {
     hint
 }
 
-pub async fn probe(mcp_url: &str, access_token: &str) -> Result<ProbeReport, String> {
+/// A redirect to another origin ends the probe, so that the token stays with the origin it was
+/// meant for.
+pub async fn probe(net: &Net, mcp_url: &str, access_token: &str) -> Result<ProbeReport, String> {
     let url = mcp_url.trim();
     if url.is_empty() {
         return Err("This configuration has no MCP URL".to_string());
     }
-    let client = reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build().map_err(|e| e.to_string())?;
+    let client = net.client(url, Redirects::SameOrigin, net.timeout).await?;
     let mut probe = Probe {
         client,
         url: url.to_string(),
@@ -372,7 +374,7 @@ mod tests {
     #[tokio::test]
     async fn probe_runs_all_three_steps_over_json_and_carries_the_negotiated_version() {
         let (url, mock) = start_mock(Transport::Json, false).await;
-        let report = probe(&url, "tok").await.unwrap();
+        let report = probe(&Net::default(), &url, "tok").await.unwrap();
         assert!(report.success, "{:?}", report.steps.iter().map(|s| &s.problem).collect::<Vec<_>>());
         let methods: Vec<_> = report.steps.iter().map(|s| s.method.as_str()).collect();
         assert_eq!(methods, ["initialize", "notifications/initialized", "tools/list"]);
@@ -388,7 +390,7 @@ mod tests {
     #[tokio::test]
     async fn probe_extracts_responses_from_event_streams() {
         let (url, _) = start_mock(Transport::Sse, false).await;
-        let report = probe(&url, "tok").await.unwrap();
+        let report = probe(&Net::default(), &url, "tok").await.unwrap();
         assert!(report.success);
         assert!(report.steps[0].body.contains("protocolVersion"));
         assert!(report.steps[2].body.contains("\"tools\""));
@@ -397,7 +399,7 @@ mod tests {
     #[tokio::test]
     async fn probe_round_trips_the_session_id() {
         let (url, mock) = start_mock(Transport::Json, true).await;
-        let report = probe(&url, "tok").await.unwrap();
+        let report = probe(&Net::default(), &url, "tok").await.unwrap();
         assert!(report.success);
         assert!(report.steps[0].headers.iter().any(|(n, v)| n == "mcp-session-id" && v == "sess-1"));
         let seen = mock.seen.lock().unwrap();
@@ -409,7 +411,7 @@ mod tests {
     #[tokio::test]
     async fn probe_stops_at_a_401_and_surfaces_the_challenge() {
         let (url, mock) = start_mock(Transport::Json, false).await;
-        let report = probe(&url, "wrong").await.unwrap();
+        let report = probe(&Net::default(), &url, "wrong").await.unwrap();
         assert!(!report.success);
         assert_eq!(report.steps.len(), 1);
         assert_eq!(report.steps[0].status, 401);
@@ -421,10 +423,10 @@ mod tests {
 
     #[tokio::test]
     async fn probe_reports_transport_failures_and_empty_urls() {
-        let report = probe("http://127.0.0.1:1/mcp", "tok").await.unwrap();
+        let report = probe(&Net::default(), "http://127.0.0.1:1/mcp", "tok").await.unwrap();
         assert!(!report.success);
         assert_eq!(report.steps[0].status, 0);
         assert!(report.steps[0].problem.starts_with("Request failed"));
-        assert!(probe("  ", "tok").await.is_err());
+        assert!(probe(&Net::default(), "  ", "tok").await.is_err());
     }
 }

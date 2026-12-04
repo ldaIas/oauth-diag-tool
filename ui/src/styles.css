@@ -1473,6 +1473,8 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 .approval-actions button[aria-disabled="true"] { opacity: 0.5; cursor: default; }
 .approval-approve { border-color: var(--warning); color: var(--warning); }
 
+.tool-run-note { margin: 6px 0; color: var(--text-dim); }
+
 .tool-change-warning {
   display: flex;
   flex-wrap: wrap;

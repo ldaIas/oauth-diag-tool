@@ -13,18 +13,23 @@
 //! - copy a local server's client secret into a configuration that is not for that server;
 //! - change a server reachable from outside, start exposing one, or redirect its codes;
 //! - put a server on a local port that a saved configuration sends its requests to.
+//!
+//! Logins and tests follow the same path; `operations.rs` has their rules.
 
 use reqwest::Url;
 use rusqlite::Connection;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::approvals::{display, ApprovalPrompt, Fingerprint, PromptChange};
 use super::arguments::MAX_PARAMS;
-use super::settings::{self, MIN_PORT};
+use super::operations::{self, Grant, Operation, PlannedRun};
+use super::settings::{self, KeyHash, MIN_PORT};
 use super::tools::ToolError;
 use super::views::Viewer;
+use super::Shared;
 use crate::actions::{self, AppContext};
 use crate::auth_client::{self, ClientConfig, ClientConfigInput};
 use crate::auth_server::{self, OAuthClient, Registration, ServerConfig, ServerSettingsInput, StoppingServer};
@@ -93,6 +98,7 @@ pub enum Change {
     AddServerClient { server_id: i64 },
     CreateConfig { patch: Box<ConfigPatch> },
     UpdateConfig { id: i64, patch: Box<ConfigPatch> },
+    Run(Operation),
 }
 
 /// What a finished change left behind.
@@ -101,10 +107,12 @@ pub enum Target {
     Server(i64),
     ServerClient { server_id: i64, client_id: i64 },
     Config { id: i64, tokens_cleared: bool },
+    /// A run that was started.
+    Run(i64),
 }
 
 /// How to carry out a planned change.
-enum Step {
+pub enum Step {
     CreateServer { name: String, port: u16 },
     UpdateServer { id: i64, settings: ServerSettingsInput },
     StartServer { id: i64 },
@@ -112,14 +120,17 @@ enum Step {
     RestartServer { id: i64, public_url: String },
     AddServerClient { server_id: i64 },
     SaveConfig { id: Option<i64>, input: Box<ClientConfigInput>, clear_tokens: bool },
+    Run(Box<PlannedRun>),
 }
 
 pub struct Plan {
-    step: Step,
+    pub step: Step,
     pub fingerprint: Fingerprint,
     pub prompt: ApprovalPrompt,
     /// What the AI tool can do instead of waiting.
     pub alternative: Option<&'static str>,
+    /// What an approval of this plan also covers later on.
+    pub grants: Vec<Grant>,
 }
 
 impl Plan {
@@ -136,11 +147,11 @@ pub struct Progress {
     restart: Option<(i64, String)>,
 }
 
-fn invalid<T>(message: impl Into<String>) -> Result<T, ToolError> {
+pub fn invalid<T>(message: impl Into<String>) -> Result<T, ToolError> {
     Err(ToolError::Arguments(message.into()))
 }
 
-fn fingerprint(parts: &impl Serialize) -> Result<Fingerprint, ToolError> {
+pub fn fingerprint(parts: &impl Serialize) -> Result<Fingerprint, ToolError> {
     let bytes = serde_json::to_vec(parts).map_err(|e| ToolError::Internal(e.to_string()))?;
     Ok(Sha256::digest(bytes).into())
 }
@@ -149,7 +160,7 @@ fn yes_no(value: bool) -> String {
     if value { "on" } else { "off" }.to_string()
 }
 
-fn quoted(name: &str) -> String {
+pub fn quoted(name: &str) -> String {
     format!("\"{}\"", display(name, 100))
 }
 
@@ -159,7 +170,7 @@ fn destination(raw: &str) -> Option<String> {
 }
 
 fn line(label: &str, before: String, after: String) -> PromptChange {
-    PromptChange { label: label.to_string(), before, after, destination: None }
+    PromptChange { label: label.to_string(), before, after, destination: None, is_change: true }
 }
 
 fn url_line(viewer: &Viewer, label: &str, before: &str, after: &str) -> PromptChange {
@@ -168,11 +179,16 @@ fn url_line(viewer: &Viewer, label: &str, before: &str, after: &str) -> PromptCh
         before: display(&viewer.url(before), MAX_URL_SHOWN),
         after: display(after, MAX_URL_SHOWN),
         destination: destination(after),
+        is_change: true,
     }
 }
 
 pub fn busy(ctx: &AppContext, change: &Change) -> bool {
-    matches!(change, Change::UpdateConfig { id, .. } if ctx.in_flight.is_busy(*id))
+    match change {
+        Change::UpdateConfig { id, .. } => ctx.in_flight.is_busy(*id),
+        Change::Run(operation) => operation.conflict(ctx).is_some(),
+        _ => false,
+    }
 }
 
 pub fn find_server(ctx: &AppContext, conn: &Connection, id: i64) -> Result<ServerConfig, ToolError> {
@@ -190,8 +206,10 @@ pub fn find_config(conn: &Connection, id: i64) -> Result<ClientConfig, ToolError
     })
 }
 
-pub fn plan(ctx: &AppContext, conn: &Connection, change: &Change) -> Result<Plan, ToolError> {
+/// The key is the one that asks for the change.
+pub fn plan(ctx: &Arc<AppContext>, shared: &Shared, key: &KeyHash, conn: &Connection, change: &Change) -> Result<Plan, ToolError> {
     match change {
+        Change::Run(operation) => operations::plan(ctx, shared, key, conn, operation),
         Change::CreateServer { name, port } => plan_create_server(ctx, conn, name, *port),
         Change::UpdateServer { id, patch } => plan_update_server(ctx, conn, *id, patch),
         Change::StartServer { id } => plan_start(ctx, conn, *id, false),
@@ -220,15 +238,15 @@ pub fn plan(ctx: &AppContext, conn: &Connection, change: &Change) -> Result<Plan
 
 fn unapproved(step: Step) -> Result<Plan, ToolError> {
     let prompt = ApprovalPrompt { title: String::new(), reasons: Vec::new(), changes: Vec::new(), notes: Vec::new() };
-    Ok(Plan { step, fingerprint: [0; 32], prompt, alternative: None })
+    Ok(Plan { step, fingerprint: [0; 32], prompt, alternative: None, grants: Vec::new() })
 }
 
-fn viewer(ctx: &AppContext, conn: &Connection) -> Result<Viewer, ToolError> {
+pub fn viewer(ctx: &AppContext, conn: &Connection) -> Result<Viewer, ToolError> {
     Ok(Viewer::new(&ctx.known_secrets(conn).map_err(ToolError::Internal)?))
 }
 
 /// The port of a URL on this machine.
-fn local_port(raw: &str) -> Option<u16> {
+pub fn local_port(raw: &str) -> Option<u16> {
     let url = Url::parse(raw.trim()).ok()?;
     let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
     let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok();
@@ -294,7 +312,7 @@ fn plan_create_server(ctx: &AppContext, conn: &Connection, name: &str, port: Opt
         ],
         notes: Vec::new(),
     };
-    Ok(Plan { step, fingerprint: fingerprint(&used_by)?, prompt, alternative: Some("Leave out port to get one that nothing uses.") })
+    Ok(Plan { step, fingerprint: fingerprint(&used_by)?, prompt, alternative: Some("Leave out port to get one that nothing uses."), grants: Vec::new() })
 }
 
 fn plan_update_server(ctx: &AppContext, conn: &Connection, id: i64, patch: &SettingsPatch) -> Result<Plan, ToolError> {
@@ -375,6 +393,7 @@ fn plan_update_server(ctx: &AppContext, conn: &Connection, id: i64, patch: &Sett
         step: Step::UpdateServer { id, settings: next },
         prompt,
         alternative: None,
+        grants: Vec::new(),
     })
 }
 
@@ -411,7 +430,7 @@ fn plan_start(ctx: &AppContext, conn: &Connection, id: i64, restart: bool) -> Re
             yes_no(settings.user_based), yes_no(settings.dcr_enabled), yes_no(settings.mcp_enabled)
         )],
     };
-    Ok(Plan { step, fingerprint: fingerprint(&(format!("{settings:?}"), applied, &server.config_name))?, prompt, alternative: None })
+    Ok(Plan { step, fingerprint: fingerprint(&(format!("{settings:?}"), applied, &server.config_name))?, prompt, alternative: None, grants: Vec::new() })
 }
 
 fn url_fields(config: &ClientConfig) -> [(&'static str, &str); 5] {
@@ -424,28 +443,28 @@ fn url_fields(config: &ClientConfig) -> [(&'static str, &str); 5] {
     ]
 }
 
-fn parse_params(json: &str) -> Option<BTreeMap<String, String>> {
+pub fn parse_params(json: &str) -> Option<BTreeMap<String, String>> {
     if json.is_empty() {
         return Some(BTreeMap::new());
     }
     serde_json::from_str(json).ok()
 }
 
-fn is_hidden_param(name: &str, value: &str) -> bool {
+pub fn is_hidden_param(name: &str, value: &str) -> bool {
     !value.is_empty() && (is_secret_name(name) || !secrets::in_param(name, value).is_empty())
 }
 
 /// A saved value that requests carry along, and the request parameter that carries it.
-struct SavedValue {
-    label: String,
-    param: String,
+pub struct SavedValue {
+    pub label: String,
+    pub param: String,
 }
 
 fn saved_value(label: impl Into<String>, param: &str) -> SavedValue {
     SavedValue { label: label.into(), param: param.to_string() }
 }
 
-fn saved_values(config: &ClientConfig, has_access_token: bool) -> Vec<SavedValue> {
+pub fn saved_values(config: &ClientConfig, has_access_token: bool) -> Vec<SavedValue> {
     let mut values = Vec::new();
     if !config.client_secret.is_empty() {
         values.push(saved_value("client secret", "client_secret"));
@@ -547,7 +566,7 @@ fn patch_disabled(json: &str, patch: &BTreeMap<String, bool>) -> Result<String, 
     to_json(&map)
 }
 
-fn disabled_set(json: &str) -> BTreeSet<String> {
+pub fn disabled_set(json: &str) -> BTreeSet<String> {
     let map: BTreeMap<String, bool> = serde_json::from_str(json).unwrap_or_default();
     map.into_iter().filter(|(_, disabled)| *disabled).map(|(name, _)| name).collect()
 }
@@ -708,6 +727,7 @@ fn plan_config(ctx: &AppContext, conn: &Connection, existing: Option<ClientConfi
         step: Step::SaveConfig { id, input: Box::new(into_input(next)), clear_tokens: clear_tokens && id.is_some() },
         prompt: ApprovalPrompt { title, reasons, changes, notes },
         alternative,
+        grants: Vec::new(),
     })
 }
 
@@ -894,11 +914,25 @@ fn changes_of(saved: &ClientConfig, next: &ClientConfig, patch: &ConfigPatch) ->
 /// Carries out the part of a plan that needs the database lock, which the caller still holds
 /// from planning. Values the change replaces or removes are remembered as secrets first, and
 /// taken out of the stored results, because the memory for them is limited.
-pub fn apply(ctx: &AppContext, conn: &Connection, plan: Plan, app: Option<tauri::AppHandle>) -> Result<Progress, ToolError> {
+pub fn apply(
+    ctx: &Arc<AppContext>,
+    shared: &Arc<Shared>,
+    key: KeyHash,
+    conn: &Connection,
+    plan: Plan,
+    app: Option<tauri::AppHandle>,
+) -> Result<Progress, ToolError> {
+    let step = match plan.step {
+        Step::Run(run) => {
+            let target = Target::Run(operations::start(ctx, shared, key, conn, *run)?);
+            return Ok(Progress { target, stopping: None, restart: None });
+        }
+        step => step,
+    };
     let internal = ToolError::Internal;
     let known = ctx.known_secrets(conn).map_err(internal)?;
     let before: BTreeSet<String> = secrets::stored(conn).map_err(|e| internal(e.to_string()))?.into_iter().collect();
-    let progress = carry_out(ctx, conn, plan.step, app)?;
+    let progress = carry_out(ctx, conn, step, app)?;
     ctx.known_secrets(conn).map_err(internal)?;
     let after: BTreeSet<String> = secrets::stored(conn).map_err(|e| internal(e.to_string()))?.into_iter().collect();
     if !before.is_subset(&after) {
@@ -912,6 +946,7 @@ fn carry_out(ctx: &AppContext, conn: &Connection, step: Step, app: Option<tauri:
     let internal = ToolError::Internal;
     let done = |target| Ok(Progress { target, stopping: None, restart: None });
     match step {
+        Step::Run(_) => Err(internal("a run is started by apply".to_string())),
         Step::CreateServer { name, port } => {
             let issuer = format!("http://localhost:{port}");
             let id = auth_server::create(conn, &name, &format!("{issuer}/authorize"), &format!("{issuer}/token")).map_err(internal)?;

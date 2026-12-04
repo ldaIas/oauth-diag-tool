@@ -13,11 +13,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::access_tokens::{find_access_token, AccessTokens};
-use crate::auth_client::{self, AuthResponse, PendingAuthorizations, ResolvedClientConfig};
+use crate::auth_client::{self, AuthResponse, Login, LoginError, LoginPhase, LoginSettings, PendingLogins, ResolvedClientConfig, StartedBy};
 use crate::auth_server::{self, RunningServers};
 use crate::client_registration::{self, CheckResult, RegistrationMode, TokenAuthMethod};
 use crate::discovery::{self, DiscoveryFailure, ResourceKind, ServerMetadataResponse};
 use crate::mcp_probe::{self, ProbeReport};
+use crate::net::{Net, Resolver, REQUEST_TIMEOUT};
 use crate::redact::{self, Redactor};
 use crate::secrets::{self, SecretMemory};
 use crate::results::{OperationKind, Recorder, ResultStore, StoredOutcome, StoredText};
@@ -26,27 +27,50 @@ use crate::results::{OperationKind, Recorder, ResultStore, StoredOutcome, Stored
 pub struct AppContext {
     pub db: Arc<Mutex<Connection>>,
     pub running: Mutex<RunningServers>,
-    pub pending: PendingAuthorizations,
+    pub pending: PendingLogins,
     pub results: ResultStore,
     pub access_tokens: AccessTokens,
     /// Logins and refreshes that are running, by config.
     pub in_flight: InFlight,
     /// Configs that AI tools created since the app started and the user has not edited.
     pub tool_made_configs: Mutex<HashSet<i64>>,
+    pub login_settings: LoginSettings,
+    pub request_timeout: std::time::Duration,
+    pub resolver: Resolver,
     secret_memory: SecretMemory,
+}
+
+/// Who runs an operation, and what it may reach.
+pub struct Caller {
+    pub net: Net,
+    pub started_by: StartedBy,
+    pub on_phase: Box<dyn Fn(LoginPhase) + Send + Sync>,
+}
+
+impl Caller {
+    pub fn user(ctx: &AppContext) -> Self {
+        Self { net: Net::new(ctx.request_timeout, None), started_by: StartedBy::User, on_phase: Box::new(|_| {}) }
+    }
+}
+
+/// An operation's answer, and the id of the stored result. There is none if the config was
+/// deleted meanwhile.
+pub struct Finished<T, E = String> {
+    pub result: Result<T, E>,
+    pub result_id: Option<u64>,
 }
 
 /// Counts the running token requests of each config. They read the config's URLs at the start
 /// and save tokens at the end, so AI tools must not change the config in between.
-#[derive(Default)]
-pub struct InFlight(Mutex<HashMap<i64, usize>>);
+#[derive(Clone, Default)]
+pub struct InFlight(Arc<Mutex<HashMap<i64, usize>>>);
 
-pub struct InFlightGuard<'a>(&'a InFlight, i64);
+pub struct InFlightGuard(InFlight, i64);
 
 impl InFlight {
-    pub fn begin(&self, id: i64) -> InFlightGuard<'_> {
+    pub fn begin(&self, id: i64) -> InFlightGuard {
         *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(id).or_default() += 1;
-        InFlightGuard(self, id)
+        InFlightGuard(self.clone(), id)
     }
 
     pub fn is_busy(&self, id: i64) -> bool {
@@ -54,7 +78,7 @@ impl InFlight {
     }
 }
 
-impl Drop for InFlightGuard<'_> {
+impl Drop for InFlightGuard {
     fn drop(&mut self) {
         let mut running = self.0 .0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(count) = running.get_mut(&self.1) {
@@ -71,11 +95,14 @@ impl AppContext {
         Self {
             db: Arc::new(Mutex::new(conn)),
             running: Mutex::new(running),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: PendingLogins::default(),
             results: ResultStore::default(),
             access_tokens: AccessTokens::default(),
             in_flight: InFlight::default(),
             tool_made_configs: Mutex::default(),
+            login_settings: LoginSettings::default(),
+            request_timeout: REQUEST_TIMEOUT,
+            resolver: Resolver::default(),
             secret_memory: SecretMemory::default(),
         }
     }
@@ -132,19 +159,20 @@ fn record(
     mut secrets: KnownSecrets,
     issued_token: Option<String>,
     outcome: impl FnOnce(&Recorder) -> StoredOutcome,
-) {
+) -> Option<u64> {
     secrets.add_current(ctx);
     let redactor = Redactor::new(&secrets.0);
     let outcome = outcome(&Recorder(&redactor));
-    let _ = ctx.with_db(|conn| {
-        if auth_client::exists(conn, id)? {
-            if let Some(token) = issued_token {
-                ctx.access_tokens.set(id, token);
-            }
-            ctx.results.add(Some(id), kind, StoredText::default(), outcome);
+    ctx.with_db(|conn| {
+        if !auth_client::exists(conn, id)? {
+            return Ok(None);
         }
-        Ok(())
-    });
+        if let Some(token) = issued_token {
+            ctx.access_tokens.set(id, token);
+        }
+        Ok(Some(ctx.results.add(Some(id), kind, StoredText::default(), outcome)))
+    })
+    .unwrap_or_default()
 }
 
 fn record_response(
@@ -152,8 +180,8 @@ fn record_response(
     id: i64,
     kind: OperationKind,
     mut secrets: KnownSecrets,
-    result: &Result<AuthResponse, String>,
-) {
+    result: Result<&AuthResponse, &str>,
+) -> Option<u64> {
     let mut issued_token = None;
     if let Ok(response) = result {
         secrets.0.extend(redact::secrets_in_json(&response.body));
@@ -164,7 +192,7 @@ fn record_response(
     record(ctx, id, kind, secrets, issued_token, |r| match result {
         Ok(response) => r.response(response),
         Err(error) => r.failed(error),
-    });
+    })
 }
 
 /// An edit by the user, who from then on relies on the config's URLs.
@@ -260,81 +288,133 @@ fn save_refresh_token(ctx: &AppContext, id: i64, response: &AuthResponse) -> Res
 }
 
 pub async fn authorize(ctx: &AppContext, id: i64) -> Result<AuthResponse, String> {
-    log::info!("authorize_client called: id={}", id);
     let _in_flight = ctx.in_flight.begin(id);
-    let mut secrets = KnownSecrets::default();
-    let result = run_authorize(ctx, id, &mut secrets).await;
-    record_response(ctx, id, OperationKind::Authorize, secrets, &result);
-    result
+    let config = ctx.with_db(|conn| auth_client::lookup_config(conn, id));
+    authorize_as(ctx, id, config, &Caller::user(ctx)).await.result.map_err(LoginError::into_message)
 }
 
-async fn run_authorize(ctx: &AppContext, id: i64, secrets: &mut KnownSecrets) -> Result<AuthResponse, String> {
-    let config = ctx.with_db(|conn| auth_client::lookup_config(conn, id))?;
+/// Runs the config's grant. Callers hold its `in_flight` entry.
+pub async fn authorize_as(
+    ctx: &AppContext,
+    id: i64,
+    config: Result<ResolvedClientConfig, String>,
+    caller: &Caller,
+) -> Finished<AuthResponse, LoginError> {
+    log::info!("authorize_client called: id={}", id);
+    let mut secrets = KnownSecrets::default();
+    let result = match config {
+        Ok(config) => run_authorize(ctx, config, caller, &mut secrets).await,
+        Err(error) => Err(error.into()),
+    };
+    let recorded = match &result {
+        Ok(response) => Ok(response),
+        Err(LoginError::Cancelled) => Err("Authorization cancelled"),
+        Err(LoginError::TimedOut(error) | LoginError::Failed(error)) => Err(error.as_str()),
+    };
+    let result_id = record_response(ctx, id, OperationKind::Authorize, secrets, recorded);
+    Finished { result, result_id }
+}
+
+async fn run_authorize(
+    ctx: &AppContext,
+    config: ResolvedClientConfig,
+    caller: &Caller,
+    secrets: &mut KnownSecrets,
+) -> Result<AuthResponse, LoginError> {
+    let id = config.id;
     secrets.add_config(&config);
     let first_url = if config.grant_type == "authorization_code" { &config.authorization_url } else { &config.token_url };
     check_local_target(ctx, first_url, metadata_document_client_id(&config)).await?;
 
     let response = match config.grant_type.as_str() {
         "authorization_code" => {
-            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-            {
-                let mut pending = ctx.pending.lock().map_err(|e| e.to_string())?;
-                // A second flow would race the first for the callback port; make the
-                // conflict explicit instead.
-                if pending.contains_key(&id) {
-                    return Err("An authorization is already in progress for this configuration. Cancel it first.".to_string());
-                }
-                pending.insert(id, cancel_tx);
-            }
-            let result = auth_client::authorize_code_flow(config, cancel_rx, &mut secrets.0).await;
-            if let Ok(mut pending) = ctx.pending.lock() {
-                pending.remove(&id);
-            }
-            result?
+            let (_place, cancelled) = ctx.pending.begin(id, &config.name, caller.started_by).await?;
+            let login = Login {
+                net: &caller.net,
+                settings: &ctx.login_settings,
+                started_by: caller.started_by,
+                cancelled,
+                on_phase: caller.on_phase.as_ref(),
+            };
+            auth_client::authorize_code_flow(config, login, &mut secrets.0).await?
         }
-        "client_credentials" => auth_client::authorize_client_credentials(config).await?,
-        other => return Err(format!("Unsupported grant type: {}", other)),
+        "client_credentials" => auth_client::authorize_client_credentials(&caller.net, config).await?,
+        other => return Err(format!("Unsupported grant type: {}", other).into()),
     };
     save_refresh_token(ctx, id, &response)?;
     Ok(response)
 }
 
-pub async fn refresh(ctx: &AppContext, id: i64) -> Result<AuthResponse, String> {
-    log::info!("refresh_token called: id={}", id);
-    let _in_flight = ctx.in_flight.begin(id);
-    let mut secrets = KnownSecrets::default();
-    let result = run_refresh(ctx, id, &mut secrets).await;
-    record_response(ctx, id, OperationKind::Refresh, secrets, &result);
-    result
+/// A saved refresh token with the config it belongs to.
+pub struct RefreshInput {
+    pub config: ResolvedClientConfig,
+    refresh_token: String,
+    disabled: HashSet<String>,
 }
 
-async fn run_refresh(ctx: &AppContext, id: i64, secrets: &mut KnownSecrets) -> Result<AuthResponse, String> {
-    let (config, refresh_token, disabled) = ctx.with_db(|conn| {
-        let config = auth_client::lookup_config(conn, id)?;
-        let refresh_token = auth_client::lookup_refresh_token(conn, id)?;
-        if refresh_token.is_empty() {
-            return Err("No refresh token stored for this config".to_string());
-        }
-        let disabled = auth_client::lookup_disabled_refresh_params(conn, id)?;
-        Ok((config, refresh_token, disabled))
-    })?;
+pub fn refresh_input(conn: &Connection, id: i64) -> Result<RefreshInput, String> {
+    let config = auth_client::lookup_config(conn, id)?;
+    let refresh_token = auth_client::lookup_refresh_token(conn, id)?;
+    if refresh_token.is_empty() {
+        return Err("No refresh token stored for this config".to_string());
+    }
+    let disabled = auth_client::lookup_disabled_refresh_params(conn, id)?;
+    Ok(RefreshInput { config, refresh_token, disabled })
+}
+
+pub async fn refresh(ctx: &AppContext, id: i64) -> Result<AuthResponse, String> {
+    let _in_flight = ctx.in_flight.begin(id);
+    let input = ctx.with_db(|conn| refresh_input(conn, id));
+    refresh_as(ctx, id, input, &Caller::user(ctx)).await.result
+}
+
+/// Callers hold the config's `in_flight` entry.
+pub async fn refresh_as(ctx: &AppContext, id: i64, input: Result<RefreshInput, String>, caller: &Caller) -> Finished<AuthResponse> {
+    log::info!("refresh_token called: id={}", id);
+    let mut secrets = KnownSecrets::default();
+    let result = match input {
+        Ok(input) => run_refresh(ctx, input, caller, &mut secrets).await,
+        Err(error) => Err(error),
+    };
+    let result_id = record_response(ctx, id, OperationKind::Refresh, secrets, result.as_ref().map_err(String::as_str));
+    Finished { result, result_id }
+}
+
+async fn run_refresh(ctx: &AppContext, input: RefreshInput, caller: &Caller, secrets: &mut KnownSecrets) -> Result<AuthResponse, String> {
+    let RefreshInput { config, refresh_token, disabled } = input;
     secrets.add_config(&config);
     secrets.0.push(refresh_token.clone());
     check_local_target(ctx, &config.token_url, metadata_document_client_id(&config)).await?;
     let resource = auth_client::refresh_resource_param(&config, &disabled);
 
-    let response = auth_client::refresh_token_flow(&config, refresh_token, resource, disabled).await?;
+    let response = auth_client::refresh_token_flow(&caller.net, &config, refresh_token, resource, disabled).await?;
     // A server that rotates refresh tokens sends a new one.
-    save_refresh_token(ctx, id, &response)?;
+    save_refresh_token(ctx, config.id, &response)?;
     Ok(response)
 }
 
 pub async fn call_resource(ctx: &AppContext, id: i64, access_token: &str) -> Result<AuthResponse, String> {
+    let url = config_for_token(ctx, id, access_token).map(|config| config.resource_url);
+    call_resource_as(ctx, id, url, access_token, &Caller::user(ctx)).await.result
+}
+
+pub async fn call_resource_as(
+    ctx: &AppContext,
+    id: i64,
+    resource_url: Result<String, String>,
+    access_token: &str,
+    caller: &Caller,
+) -> Finished<AuthResponse> {
     log::info!("call_resource called: id={}", id);
-    let result = run_call_resource(ctx, id, access_token).await;
+    let run = async {
+        let resource_url = resource_url?;
+        check_local_target(ctx, &resource_url, None).await?;
+        auth_client::call_resource(&caller.net, &resource_url, access_token).await
+    };
+    let result = run.await;
     let secrets = KnownSecrets(vec![access_token.to_string()]);
-    record_response(ctx, id, OperationKind::Resource, secrets, &result);
-    result
+    let result_id = record_response(ctx, id, OperationKind::Resource, secrets, result.as_ref().map_err(String::as_str));
+    Finished { result, result_id }
 }
 
 /// The config a token is about to be sent for, read together with whether the token may be.
@@ -347,41 +427,57 @@ fn config_for_token(ctx: &AppContext, id: i64, access_token: &str) -> Result<Res
     })
 }
 
-async fn run_call_resource(ctx: &AppContext, id: i64, access_token: &str) -> Result<AuthResponse, String> {
-    let resource_url = config_for_token(ctx, id, access_token)?.resource_url;
-    check_local_target(ctx, &resource_url, None).await?;
-    auth_client::call_resource(&resource_url, access_token).await
+pub async fn probe_mcp(ctx: &AppContext, id: i64, access_token: &str) -> Result<ProbeReport, String> {
+    let url = config_for_token(ctx, id, access_token).map(|config| config.mcp_url);
+    probe_mcp_as(ctx, id, url, access_token, &Caller::user(ctx)).await.result
 }
 
-pub async fn probe_mcp(ctx: &AppContext, id: i64, access_token: &str) -> Result<ProbeReport, String> {
+pub async fn probe_mcp_as(
+    ctx: &AppContext,
+    id: i64,
+    mcp_url: Result<String, String>,
+    access_token: &str,
+    caller: &Caller,
+) -> Finished<ProbeReport> {
     log::info!("probe_mcp called: id={}", id);
-    let result = run_probe_mcp(ctx, id, access_token).await;
+    let run = async {
+        let mcp_url = mcp_url?;
+        check_local_target(ctx, &mcp_url, None).await?;
+        mcp_probe::probe(&caller.net, &mcp_url, access_token).await
+    };
+    let result = run.await;
     let secrets = KnownSecrets(vec![access_token.to_string()]);
-    record(ctx, id, OperationKind::McpProbe, secrets, None, |r| match &result {
+    let result_id = record(ctx, id, OperationKind::McpProbe, secrets, None, |r| match &result {
         Ok(report) => r.probe(report),
         Err(error) => r.failed(error),
     });
-    result
-}
-
-async fn run_probe_mcp(ctx: &AppContext, id: i64, access_token: &str) -> Result<ProbeReport, String> {
-    let mcp_url = config_for_token(ctx, id, access_token)?.mcp_url;
-    check_local_target(ctx, &mcp_url, None).await?;
-    mcp_probe::probe(&mcp_url, access_token).await
+    Finished { result, result_id }
 }
 
 pub async fn verify_client_document(ctx: &AppContext, id: i64) -> Result<Vec<CheckResult>, String> {
+    let config = ctx.with_db(|conn| auth_client::lookup_config(conn, id));
+    verify_client_document_as(ctx, id, config, &Caller::user(ctx)).await.result
+}
+
+pub async fn verify_client_document_as(
+    ctx: &AppContext,
+    id: i64,
+    config: Result<ResolvedClientConfig, String>,
+    caller: &Caller,
+) -> Finished<Vec<CheckResult>> {
     log::info!("verify_client_document called: id={}", id);
-    let result = run_verify_client_document(ctx, id).await;
-    record(ctx, id, OperationKind::VerifyDocument, KnownSecrets::default(), None, |r| match &result {
+    let result = match config {
+        Ok(config) => run_verify_client_document(&config, caller).await,
+        Err(error) => Err(error),
+    };
+    let result_id = record(ctx, id, OperationKind::VerifyDocument, KnownSecrets::default(), None, |r| match &result {
         Ok(checks) => r.checks(checks),
         Err(error) => r.failed(error),
     });
-    result
+    Finished { result, result_id }
 }
 
-async fn run_verify_client_document(ctx: &AppContext, id: i64) -> Result<Vec<CheckResult>, String> {
-    let config = ctx.with_db(|conn| auth_client::lookup_config(conn, id))?;
+async fn run_verify_client_document(config: &ResolvedClientConfig, caller: &Caller) -> Result<Vec<CheckResult>, String> {
     if config.registration_mode != RegistrationMode::Cimd {
         return Err("This configuration does not use a client metadata document".to_string());
     }
@@ -392,7 +488,7 @@ async fn run_verify_client_document(ctx: &AppContext, id: i64) -> Result<Vec<Che
         scopes: &config.scopes,
         serve_locally: config.serve_client_metadata,
     };
-    Ok(client_registration::verify_client_document(&subject).await)
+    Ok(client_registration::verify_client_document(&caller.net, &subject).await)
 }
 
 pub async fn register_client(
@@ -404,7 +500,7 @@ pub async fn register_client(
 ) -> Result<AuthResponse, String> {
     log::info!("register_client called: endpoint={}", registration_endpoint);
     let body = client_registration::registration_request(client_name, &auth_client::callback_url(), token_auth_method, scopes);
-    let result = client_registration::register_client(registration_endpoint, &body).await;
+    let result = client_registration::register_client(&Caller::user(ctx).net, registration_endpoint, &body).await;
 
     let mut secrets = KnownSecrets(result.as_ref().map(|response| redact::secrets_in_json(&response.body)).unwrap_or_default());
     secrets.0.extend(secrets::in_url(registration_endpoint));
@@ -425,15 +521,25 @@ pub async fn discover(
     kind: ResourceKind,
     issuer_url: &str,
 ) -> Result<ServerMetadataResponse, DiscoveryFailure> {
-    let result = discovery::discover(resource_url, kind, issuer_url).await;
+    discover_as(ctx, resource_url, kind, issuer_url, &Caller::user(ctx)).await.result
+}
+
+pub async fn discover_as(
+    ctx: &AppContext,
+    resource_url: &str,
+    kind: ResourceKind,
+    issuer_url: &str,
+    caller: &Caller,
+) -> Finished<ServerMetadataResponse, DiscoveryFailure> {
+    let result = discovery::discover(&caller.net, resource_url, kind, issuer_url).await;
     let mut secrets = KnownSecrets(secrets::in_url(issuer_url));
     secrets.0.extend(secrets::in_url(resource_url));
     secrets.add_current(ctx);
     let redactor = Redactor::new(&secrets.0);
     let recorder = Recorder(&redactor);
     let target = if resource_url.trim().is_empty() { issuer_url } else { resource_url };
-    ctx.results.add(None, OperationKind::Discovery, recorder.text(target), recorder.discovery(&result));
-    result
+    let result_id = ctx.results.add(None, OperationKind::Discovery, recorder.text(target), recorder.discovery(&result));
+    Finished { result, result_id: Some(result_id) }
 }
 
 #[cfg(test)]
@@ -607,14 +713,14 @@ mod tests {
         run(|ctx| async move {
             let base = serve(Router::new()).await;
             let id = create(&ctx, &ClientConfigInput { grant_type: "authorization_code".into(), ..input(&base) });
-            let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel();
-            ctx.pending.lock().unwrap().insert(id, cancel_tx);
+            let (_place, mut cancelled) = ctx.pending.begin(id, "c", StartedBy::User).await.unwrap();
 
             let error = authorize(&ctx, id).await.unwrap_err();
 
             assert_eq!(error, "An authorization is already in progress for this configuration. Cancel it first.");
             assert_eq!(latest_error(&ctx, id), error);
-            assert!(ctx.pending.lock().unwrap().contains_key(&id), "the first flow must stay cancellable");
+            ctx.pending.cancel(id);
+            assert_eq!(cancelled.try_recv(), Ok(()), "the first flow must stay cancellable");
         });
     }
 

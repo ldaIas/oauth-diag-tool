@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DOCUMENT_BYTES: usize = 5 * 1024;
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_CACHE_TTL: Duration = Duration::from_secs(3600);

@@ -12,7 +12,7 @@ export const REPLACE_KEY_MESSAGE =
   "Replace the access key? AI tools using the current key lose access until you give them the new one.";
 
 export const FULL_CONTROL_MESSAGE =
-  "Let AI tools change things? They will be able to create and change client configurations, and create, change, start and stop local servers. They cannot delete anything, run logins or read secrets. Sending saved secrets somewhere new needs your approval each time.";
+  "Let AI tools change and run things? They will be able to create and change client configurations, create, change, start and stop local servers, and run logins and tests. They cannot delete anything or read secrets. Every browser login, and sending anything to a new place outside this app, needs your approval.";
 
 export type PortInput = { kind: "valid"; port: number } | { kind: "invalid"; error: string };
 

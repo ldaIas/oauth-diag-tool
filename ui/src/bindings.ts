@@ -201,7 +201,9 @@ export type ControlMcpChange_Serialize = {
 };
 
 /**  What changed through the control MCP server, for the UI. */
-export type ControlMcpNotice = { kind: "server"; serverId: number } | { kind: "clientConfig"; configId: number; tokensCleared: boolean } | { kind: "approvals" };
+export type ControlMcpNotice = { kind: "server"; serverId: number } | { kind: "clientConfig"; configId: number; tokensCleared: boolean } | { kind: "approvals" } | 
+/**  Only for runs of a configuration. */
+{ kind: "runStarted"; runId: number; configId: number; runKind: RunKind; opensBrowser: boolean } | { kind: "runFinished"; runId: number; configId: number; runKind: RunKind; outcome: ToolRunOutcome };
 
 export type ControlMcpRun = { state: "stopped" } | { state: "running" } | 
 /**  Turned on, but not listening. */
@@ -272,6 +274,8 @@ export type PromptChange_Deserialize = {
 	after: string,
 	/**  Scheme, host and port of a new URL, as the app will understand it. */
 	destination?: string | null,
+	/**  False for something to know, which has no value before. */
+	isChange: boolean,
 };
 
 export type PromptChange_Serialize = {
@@ -280,6 +284,8 @@ export type PromptChange_Serialize = {
 	after: string,
 	/**  Scheme, host and port of a new URL, as the app will understand it. */
 	destination: string | null,
+	/**  False for something to know, which has no value before. */
+	isChange: boolean,
 };
 
 /**  How a client came to exist on a server. */
@@ -320,6 +326,8 @@ export type ResourceAccessInfo_Serialize = {
 
 /**  What kind of endpoint discovery starts from, which decides how it is probed. */
 export type ResourceKind = "resource" | "mcp";
+
+export type RunKind = "login" | "refresh" | "callResource" | "probeMcp" | "verifyDocument" | "discover";
 
 /**  Emitted when a client registers through `/register` so the UI can reload its client list. */
 export type ServerClientsChanged = {
@@ -411,6 +419,9 @@ export type ServerUsersChanged = {
 
 /**  The `token_endpoint_auth_method` a DCR client registers with. */
 export type TokenAuthMethod = "none" | "client_secret_basic" | "client_secret_post";
+
+/**  How a run ended, as the window shows it. Raw, because the window is the user's. */
+export type ToolRunOutcome = { kind: "response"; response: AuthResponse } | { kind: "probe"; report: ProbeReport } | { kind: "checks"; checks: CheckResult[] } | { kind: "failed"; error: string } | { kind: "cancelled" };
 
 /**  A waiting change, for the app's dialog. */
 export type WaitingApproval = WaitingApproval_Serialize | WaitingApproval_Deserialize;

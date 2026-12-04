@@ -21,7 +21,7 @@ describe("waiting approvals", () => {
   });
 
   test("say how many more there are", () => {
-    expect([0, 1, 2, 3].map(moreWaitingText)).toEqual([null, null, "1 more change is waiting.", "2 more changes are waiting."]);
+    expect([0, 1, 2, 3].map(moreWaitingText)).toEqual([null, null, "1 more request is waiting.", "2 more requests are waiting."]);
   });
 });
 
