@@ -8,13 +8,14 @@ use crate::actions;
 use crate::auth_client::{self, ClientConfig};
 use crate::control_mcp::approvals::{LIFETIME, MAX_WAITING};
 
-const WRITE_TOOLS: [&str; 8] = [
+const WRITE_TOOLS: [&str; 9] = [
     "create_server",
     "update_server",
     "add_server_client",
     "start_server",
     "stop_server",
     "restart_server",
+    "rotate_server_keys",
     "create_client_config",
     "update_client_config",
 ];
@@ -137,7 +138,7 @@ fn in_full_control_the_tools_are_listed_with_strict_schemas() {
         let tool = find(name);
         assert_eq!(tool["annotations"]["readOnlyHint"], false, "{name}");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-        let destructive = !matches!(name, "create_server" | "add_server_client" | "start_server" | "create_client_config");
+        let destructive = !matches!(name, "create_server" | "add_server_client" | "start_server" | "rotate_server_keys" | "create_client_config");
         assert_eq!(tool["annotations"]["destructiveHint"], destructive, "{name}");
     }
     assert_eq!(find("get_approval")["annotations"]["readOnlyHint"], true);
@@ -547,6 +548,8 @@ fn a_login_an_ai_tool_made_changes_freely_until_the_user_edits_it_or_it_holds_to
         serve_client_metadata: saved.serve_client_metadata,
         mcp_url: saved.mcp_url,
         token_for_mcp: saved.token_for_mcp,
+        signing_alg: saved.signing_alg,
+        signing_algs_supported: saved.signing_algs_supported,
     };
     actions::update_client_config(&app.ctx, id, &edited).unwrap();
     app.update_waits(id, json!({ "tokenUrl": "https://c.test/t" }));
@@ -620,6 +623,21 @@ fn a_server_cannot_take_over_a_port_that_saved_configs_use() {
     app.waits("create_server", json!({ "name": "n", "port": port }));
     app.ctx.access_tokens.remove(made["configId"].as_i64().unwrap());
     assert_eq!(app.ok("create_server", json!({ "name": "n", "port": port }))["status"], "done");
+}
+
+#[test]
+fn openid_connect_settings_need_a_signing_algorithm() {
+    let app = App::full();
+    let (id, _) = app.server("s");
+    let error = app.error("update_server", json!({ "serverId": id, "openidConnect": true, "rs256Signing": false }));
+    assert!(error.contains("at least one signing algorithm"), "{error}");
+
+    let args = json!({ "serverId": id, "openidConnect": true, "mlDsa65Signing": true });
+    assert_eq!(app.ok("update_server", args)["status"], "done");
+    let server = app.ok("list_servers", json!({}))["servers"][0].clone();
+    assert_eq!(server["openidConnect"], true);
+    assert_eq!(server["signingAlgorithms"], json!(["RS256", "ML-DSA-65"]));
+    assert!(server["jwksUrl"].as_str().unwrap().ends_with("/jwks"));
 }
 
 #[test]
@@ -1028,3 +1046,35 @@ async fn an_ai_tool_sets_up_a_server_and_a_config_that_work() {
     assert!(notices.contains(&ControlMcpNotice::Server { server_id: server.as_i64().unwrap() }));
     assert!(notices.contains(&ControlMcpNotice::ClientConfig { config_id: id, tokens_cleared: false }));
 }
+
+#[test]
+fn keys_rotate_on_a_running_openid_provider_and_ask_when_it_is_exposed() {
+    let app = App::full();
+    let (id, _) = app.server("s");
+    let server = json!({ "serverId": id });
+    assert!(app.error("rotate_server_keys", server.clone()).contains("not running"));
+    app.ok("start_server", server.clone());
+    assert!(app.error("rotate_server_keys", server.clone()).contains("HMAC"));
+    app.ok("update_server", json!({ "serverId": id, "openidConnect": true, "mlDsa65Signing": true }));
+    app.ok("restart_server", server.clone());
+    let keys = |app: &App| app.ok("list_servers", json!({}))["servers"][0]["signingKeys"].as_array().unwrap().clone();
+    let first = keys(&app);
+    assert_eq!(first.len(), 2, "{first:?}");
+    assert!(first.iter().all(|key| key["retiredUntil"].is_null()));
+
+    assert_eq!(app.ok("rotate_server_keys", server.clone())["status"], "done");
+    let rotated = keys(&app);
+    assert_eq!(rotated.len(), 4);
+    assert_eq!(rotated.iter().filter(|key| key["retiredUntil"].is_i64()).count(), 2, "the old keys stay published");
+    assert!(app.notices.0.lock().unwrap().iter().any(|notice| matches!(notice, ControlMcpNotice::Server { server_id } if *server_id == id)));
+
+    app.sql("UPDATE server_configs SET public_url = 'https://t.test'");
+    let restart = app.waits("restart_server", server.clone());
+    app.control.approve(restart).unwrap();
+    let rotate = app.waits("rotate_server_keys", server.clone());
+    assert!(app.prompt().contains("https://t.test"), "{}", app.prompt());
+    app.control.approve(rotate).unwrap();
+    assert_eq!(keys(&app).iter().filter(|key| key["retiredUntil"].is_null()).count(), 2);
+    app.ok("stop_server", server);
+}
+

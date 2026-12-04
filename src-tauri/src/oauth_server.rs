@@ -7,7 +7,9 @@
 //! and RFC 9728 protected resource metadata for `/resource`. Clients are manually
 //! added, registered through RFC 7591 `/register`, or identified by a Client ID
 //! Metadata Document URL. Access tokens are JWTs signed with a per-server HMAC
-//! key; auth codes and refresh tokens live in memory with TTLs.
+//! key, or, when the server is an OpenID Provider, with RS256 or ML-DSA-65 keys it
+//! publishes at `/jwks`; it then also issues ID tokens and serves OpenID discovery.
+//! Auth codes and refresh tokens live in memory with TTLs.
 
 use axum::{
     body::Bytes,
@@ -31,6 +33,7 @@ use tauri_specta::Event;
 use crate::auth_server;
 use crate::cimd::{self, ClientIdKind, ClientMetadata, DocumentCache};
 use crate::dcr::{self, ClientRegistration};
+use crate::jws::{self, KeyRing};
 use crate::mcp;
 use crate::net;
 use crate::request_log::{self, RequestLog, ServerIdentity};
@@ -56,8 +59,8 @@ pub struct ServerState {
     pub access_token_expiry: u64,
     /// Refresh token expiry in seconds (default 86400)
     pub refresh_token_expiry: u64,
-    /// HMAC-SHA256 signing key for JWT access tokens
-    pub signing_key: Vec<u8>,
+    /// How tokens are signed; created at each start, so a restart invalidates every token
+    pub keys: TokenKeys,
     /// When true, authorization requires signing in (or registering) as a server user
     pub user_based: bool,
     /// Accept URL client IDs whose metadata document is fetched from the URL
@@ -75,6 +78,23 @@ pub struct ServerState {
     /// Tauri app handle for emitting events to the frontend; None where no UI exists (tests)
     pub app_handle: Option<AppHandle>,
     pub request_log: RequestLog,
+}
+
+#[derive(Clone)]
+pub enum TokenKeys {
+    /// HS256 with a secret only the server knows; no ID tokens
+    Hmac(Vec<u8>),
+    /// An OpenID Provider's published key pairs
+    Asymmetric(Arc<KeyRing>),
+}
+
+impl TokenKeys {
+    fn openid(&self) -> Option<&KeyRing> {
+        match self {
+            TokenKeys::Hmac(_) => None,
+            TokenKeys::Asymmetric(keys) => Some(keys),
+        }
+    }
 }
 
 impl ServerState {
@@ -142,6 +162,10 @@ pub struct AuthCodeEntry {
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
     pub username: Option<String>,
+    /// Echoed in the ID token
+    pub nonce: Option<String>,
+    /// When the user approved the request, as the ID token's `auth_time`
+    pub auth_time: i64,
     pub expires_at: i64,
 }
 
@@ -150,6 +174,8 @@ pub struct RefreshTokenEntry {
     pub client_id: String,
     pub scope: String,
     pub username: Option<String>,
+    /// Of the authorization that issued the refresh token; carried into refreshed ID tokens
+    pub auth_time: i64,
     pub expires_at: i64,
 }
 
@@ -174,6 +200,24 @@ struct TokenResponse {
     expires_in: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_token: Option<String>,
+}
+
+/// OpenID Connect Core section 2. `sub` is the signed-in user, or the client on servers
+/// without users, where no person signs in.
+#[derive(Serialize)]
+struct IdTokenClaims {
+    iss: String,
+    sub: String,
+    aud: String,
+    exp: i64,
+    iat: i64,
+    auth_time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nonce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preferred_username: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -196,6 +240,13 @@ struct AuthorizationServerMetadata {
     registration_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_id_metadata_document_supported: Option<bool>,
+    /// The fields below are present only on OpenID Providers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jwks_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject_types_supported: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_token_signing_alg_values_supported: Option<Vec<String>>,
 }
 
 /// RFC 9728 protected resource metadata for one of this server's resources. The server
@@ -216,6 +267,7 @@ struct AuthorizeQuery {
     scope: Option<String>,
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
+    nonce: Option<String>,
 }
 
 pub fn build_router(state: ServerState) -> Router {
@@ -223,6 +275,8 @@ pub fn build_router(state: ServerState) -> Router {
     let server = ServerIdentity { id: state.server_id, port: state.port, issuer_url: state.issuer_url.clone() };
     let router = Router::new()
         .route("/.well-known/oauth-authorization-server", get(authorization_server_metadata))
+        .route("/.well-known/openid-configuration", get(openid_configuration))
+        .route("/jwks", get(jwks_endpoint))
         .route("/.well-known/oauth-protected-resource/resource", get(sample_resource_metadata))
         .route("/.well-known/oauth-protected-resource/mcp", get(mcp_resource_metadata))
         // MCP clients fall back to the root form when the path-insertion form is absent, so
@@ -241,7 +295,26 @@ pub fn build_router(state: ServerState) -> Router {
 async fn authorization_server_metadata(
     State(state): State<ServerState>,
 ) -> Json<AuthorizationServerMetadata> {
-    Json(build_metadata(&state.issuer_url, &state.token_url, state.cimd_enabled, state.dcr_enabled))
+    Json(server_metadata(&state))
+}
+
+fn server_metadata(state: &ServerState) -> AuthorizationServerMetadata {
+    build_metadata(&state.issuer_url, &state.token_url, state.cimd_enabled, state.dcr_enabled, state.keys.openid())
+}
+
+/// OpenID Connect Discovery: the same document as the RFC 8414 metadata.
+async fn openid_configuration(State(state): State<ServerState>) -> Response {
+    if state.keys.openid().is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(server_metadata(&state)).into_response()
+}
+
+async fn jwks_endpoint(State(state): State<ServerState>) -> Response {
+    match state.keys.openid() {
+        Some(keys) => Json(keys.jwks(Utc::now().timestamp())).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// A resource this server protects with its own bearer tokens.
@@ -316,6 +389,7 @@ fn build_metadata(
     token_url: &str,
     cimd_enabled: bool,
     dcr_enabled: bool,
+    openid: Option<&KeyRing>,
 ) -> AuthorizationServerMetadata {
     AuthorizationServerMetadata {
         issuer: issuer_url.to_string(),
@@ -338,6 +412,10 @@ fn build_metadata(
         ],
         registration_endpoint: dcr_enabled.then(|| format!("{}/register", issuer_url)),
         client_id_metadata_document_supported: cimd_enabled.then_some(true),
+        jwks_uri: openid.map(|_| format!("{}/jwks", issuer_url)),
+        subject_types_supported: openid.map(|_| vec!["public".to_string()]),
+        id_token_signing_alg_values_supported: openid
+            .map(|keys| keys.algorithms().iter().map(|alg| alg.name().to_string()).collect()),
     }
 }
 
@@ -362,6 +440,8 @@ impl ClientKind {
 pub struct AuthenticatedClient {
     pub client_id: String,
     pub kind: ClientKind,
+    /// The client's `id_token_signed_response_alg`, from its registration or metadata document
+    pub signing_alg: Option<String>,
 }
 
 /// A client row as stored in `auth_server_clients`.
@@ -370,6 +450,7 @@ struct RegisteredRow {
     client_name: String,
     redirect_uris: Vec<String>,
     token_endpoint_auth_method: String,
+    id_token_signed_response_alg: String,
 }
 
 impl RegisteredRow {
@@ -381,7 +462,7 @@ impl RegisteredRow {
 fn lookup_registered_client(state: &ServerState, client_id: &str) -> Result<Option<RegisteredRow>, TokenError> {
     let conn = state.db.lock().map_err(|_| server_error())?;
     let result = conn.query_row(
-        "SELECT client_secret, client_name, redirect_uris, token_endpoint_auth_method
+        "SELECT client_secret, client_name, redirect_uris, token_endpoint_auth_method, id_token_signed_response_alg
          FROM auth_server_clients WHERE auth_server_id = ?1 AND client_id = ?2",
         rusqlite::params![state.server_id, client_id],
         |row| {
@@ -391,6 +472,7 @@ fn lookup_registered_client(state: &ServerState, client_id: &str) -> Result<Opti
                 client_name: row.get(1)?,
                 redirect_uris: serde_json::from_str(&redirect_uris).unwrap_or_default(),
                 token_endpoint_auth_method: row.get(3)?,
+                id_token_signed_response_alg: row.get(4)?,
             })
         },
     );
@@ -568,6 +650,7 @@ async fn authorize_endpoint(
     let scope = params.scope.as_deref().unwrap_or("");
     let code_challenge = params.code_challenge.as_deref().unwrap_or("");
     let code_challenge_method = params.code_challenge_method.as_deref().unwrap_or("");
+    let nonce = params.nonce.as_deref().unwrap_or("");
 
     let (_, client) = match resolve_authorize_client(&state, client_id, redirect_uri, code_challenge).await {
         Ok(resolved) => resolved,
@@ -575,6 +658,13 @@ async fn authorize_endpoint(
     };
 
     let redirect_target = effective_redirect_uri(&state, redirect_uri);
+    if has_scope(scope, "openid") && state.keys.openid().is_none() {
+        let description = "This server is not an OpenID Provider, so it does not accept the openid scope. Turn on OpenID Connect in the server settings.";
+        return match error_redirect(redirect_target, "invalid_scope", description, request_state) {
+            Some(redirect) => redirect,
+            None => error_page(StatusCode::BAD_REQUEST, "OpenID Connect is off", description, &[("Scope", scope)]),
+        };
+    }
     let request = AuthRequest {
         client_id,
         redirect_uri,
@@ -583,6 +673,7 @@ async fn authorize_endpoint(
         scope,
         code_challenge,
         code_challenge_method,
+        nonce,
         client: &client,
     };
 
@@ -592,6 +683,21 @@ async fn authorize_endpoint(
         render_consent_page(&request)
     })
     .into_response()
+}
+
+/// An error response sent to the client's redirect URI, or None when that is not an absolute
+/// http(s) URL and the error must be shown in the browser instead.
+fn error_redirect(redirect_uri: &str, error: &str, description: &str, request_state: &str) -> Option<Response> {
+    if !redirect_uri.starts_with("http://") && !redirect_uri.starts_with("https://") {
+        return None;
+    }
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query.append_pair("error", error);
+    query.append_pair("error_description", description);
+    if !request_state.is_empty() {
+        query.append_pair("state", request_state);
+    }
+    Some(Redirect::to(&format!("{}?{}", redirect_uri, query.finish())).into_response())
 }
 
 /// The override, when configured, replaces where the code is sent. It is applied after the
@@ -611,6 +717,7 @@ struct AuthRequest<'a> {
     scope: &'a str,
     code_challenge: &'a str,
     code_challenge_method: &'a str,
+    nonce: &'a str,
     client: &'a ClientDisplay,
 }
 
@@ -645,6 +752,7 @@ fn render_hidden_fields(request: &AuthRequest, action: &str) -> String {
         ("scope", request.scope),
         ("code_challenge", request.code_challenge),
         ("code_challenge_method", request.code_challenge_method),
+        ("nonce", request.nonce),
         ("action", action),
     ];
     fields
@@ -763,6 +871,7 @@ async fn authorize_submit(
     let scope = params.get("scope").cloned().unwrap_or_default();
     let code_challenge = params.get("code_challenge").cloned().unwrap_or_default();
     let code_challenge_method = params.get("code_challenge_method").cloned().unwrap_or_default();
+    let nonce = params.get("nonce").cloned().unwrap_or_default();
 
     // The consent form's hidden fields are attacker-controllable; re-validate the client
     // against them rather than trusting them.
@@ -831,6 +940,7 @@ async fn authorize_submit(
                 scope: &scope,
                 code_challenge: &code_challenge,
                 code_challenge_method: &code_challenge_method,
+                nonce: &nonce,
                 client: &client,
             };
             return Ok(Html(render_login_page(&request, Some(&message))).into_response());
@@ -859,6 +969,8 @@ async fn authorize_submit(
             code_challenge: if code_challenge.is_empty() { None } else { Some(code_challenge) },
             code_challenge_method: if code_challenge_method.is_empty() { None } else { Some(code_challenge_method) },
             username,
+            nonce: (!nonce.is_empty()).then_some(nonce),
+            auth_time: now,
             expires_at: now + AUTH_CODE_TTL_SECS,
         });
     }
@@ -888,6 +1000,15 @@ async fn register_endpoint(State(state): State<ServerState>, body: Bytes) -> Res
         Ok(registration) => registration,
         Err(e) => return registration_error(e.code, &e.description),
     };
+    if let (Some(keys), Some(alg)) = (state.keys.openid(), &registration.id_token_signed_response_alg) {
+        if !jws::Algorithm::from_name(alg).is_some_and(|alg| keys.has(alg)) {
+            let supported = keys.algorithm_names();
+            return registration_error(
+                "invalid_client_metadata",
+                &format!("id_token_signed_response_alg \"{}\" is not one this server signs with; supported: {}", alg, supported),
+            );
+        }
+    }
 
     let issued = {
         let Ok(conn) = state.db.lock() else {
@@ -938,6 +1059,9 @@ fn registration_response(
     if let Some(scope) = &registration.scope {
         body["scope"] = serde_json::json!(scope);
     }
+    if let Some(alg) = &registration.id_token_signed_response_alg {
+        body["id_token_signed_response_alg"] = serde_json::json!(alg);
+    }
     body
 }
 
@@ -964,9 +1088,16 @@ async fn token_endpoint(
     }
 }
 
+fn signing_failed(e: impl std::fmt::Display) -> TokenError {
+    log::error!("failed to sign a token: {}", e);
+    server_error()
+}
+
+/// OpenID Providers sign with the client's chosen algorithm and mark the token `at+jwt`
+/// (RFC 9068), which tells it apart from an ID token.
 fn create_jwt_access_token(
     state: &ServerState,
-    client_id: &str,
+    client: &AuthenticatedClient,
     scope: &str,
     resource: Option<&str>,
     username: Option<&str>,
@@ -975,7 +1106,7 @@ fn create_jwt_access_token(
     let aud = resource.map(|r| r.to_string());
     let claims = JwtClaims {
         iss: state.issuer_url.clone(),
-        sub: client_id.to_string(),
+        sub: client.client_id.clone(),
         aud,
         exp: now + state.access_token_expiry as i64,
         iat: now,
@@ -984,15 +1115,40 @@ fn create_jwt_access_token(
         username: username.map(str::to_string),
     };
 
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(&state.signing_key),
-    )
-    .map_err(|e| {
-        log::error!("failed to create JWT: {}", e);
-        server_error()
-    })
+    match &state.keys {
+        TokenKeys::Hmac(secret) => encode(&Header::default(), &claims, &EncodingKey::from_secret(secret)).map_err(signing_failed),
+        TokenKeys::Asymmetric(keys) => {
+            let claims = serde_json::to_value(&claims).map_err(signing_failed)?;
+            keys.sign(keys.choose(client.signing_alg.as_deref()), "at+jwt", &claims).map_err(signing_failed)
+        }
+    }
+}
+
+/// An ID token when the server is an OpenID Provider and the grant's scope includes `openid`.
+fn create_id_token(
+    state: &ServerState,
+    client: &AuthenticatedClient,
+    scope: &str,
+    username: Option<&str>,
+    auth_time: i64,
+    nonce: Option<&str>,
+) -> Result<Option<String>, TokenError> {
+    let Some(keys) = state.keys.openid().filter(|_| has_scope(scope, "openid")) else {
+        return Ok(None);
+    };
+    let now = Utc::now().timestamp();
+    let claims = IdTokenClaims {
+        iss: state.issuer_url.clone(),
+        sub: username.unwrap_or(&client.client_id).to_string(),
+        aud: client.client_id.clone(),
+        exp: now + state.access_token_expiry as i64,
+        iat: now,
+        auth_time,
+        nonce: nonce.map(str::to_string),
+        preferred_username: username.map(str::to_string),
+    };
+    let claims = serde_json::to_value(&claims).map_err(signing_failed)?;
+    keys.sign(keys.choose(client.signing_alg.as_deref()), "JWT", &claims).map(Some).map_err(signing_failed)
 }
 
 fn create_refresh_token(
@@ -1000,6 +1156,7 @@ fn create_refresh_token(
     client_id: &str,
     scope: &str,
     username: Option<&str>,
+    auth_time: i64,
 ) -> Result<String, TokenError> {
     let token = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().timestamp();
@@ -1012,14 +1169,19 @@ fn create_refresh_token(
         client_id: client_id.to_string(),
         scope: scope.to_string(),
         username: username.map(str::to_string),
+        auth_time,
         expires_at,
     });
 
     Ok(token)
 }
 
+fn has_scope(scope: &str, wanted: &str) -> bool {
+    scope.split_whitespace().any(|s| s == wanted)
+}
+
 fn has_offline_access(scope: &str) -> bool {
-    scope.split_whitespace().any(|s| s == "offline_access")
+    has_scope(scope, "offline_access")
 }
 
 /// Ok(true) = verifier matches the challenge, Ok(false) = mismatch,
@@ -1063,19 +1225,21 @@ async fn token_client_credentials(
     let scope = param(params, "scope").unwrap_or("");
     let resource = param(params, "resource");
 
-    let access_token = create_jwt_access_token(state, &client.client_id, scope, resource, None)?;
+    let access_token = create_jwt_access_token(state, &client, scope, resource, None)?;
 
     let refresh_token = if has_offline_access(scope) {
-        Some(create_refresh_token(state, &client.client_id, scope, None)?)
+        Some(create_refresh_token(state, &client.client_id, scope, None, Utc::now().timestamp())?)
     } else {
         None
     };
 
+    // No one signs in for client_credentials, so there is no ID token.
     Ok(Json(TokenResponse {
         access_token,
         token_type: "Bearer".to_string(),
         expires_in: state.access_token_expiry,
         refresh_token,
+        id_token: None,
     }))
 }
 
@@ -1160,10 +1324,12 @@ async fn token_authorization_code(
 
     let resource = param(params, "resource");
 
-    let access_token = create_jwt_access_token(state, &client.client_id, &entry.scope, resource, entry.username.as_deref())?;
+    let username = entry.username.as_deref();
+    let access_token = create_jwt_access_token(state, &client, &entry.scope, resource, username)?;
+    let id_token = create_id_token(state, &client, &entry.scope, username, entry.auth_time, entry.nonce.as_deref())?;
 
     let refresh_token = if has_offline_access(&entry.scope) {
-        Some(create_refresh_token(state, &client.client_id, &entry.scope, entry.username.as_deref())?)
+        Some(create_refresh_token(state, &client.client_id, &entry.scope, username, entry.auth_time)?)
     } else {
         None
     };
@@ -1173,6 +1339,7 @@ async fn token_authorization_code(
         token_type: "Bearer".to_string(),
         expires_in: state.access_token_expiry,
         refresh_token,
+        id_token,
     }))
 }
 
@@ -1220,13 +1387,17 @@ async fn token_refresh(
 
     let resource = param(params, "resource");
 
-    let access_token = create_jwt_access_token(state, &client.client_id, &entry.scope, resource, entry.username.as_deref())?;
+    let username = entry.username.as_deref();
+    let access_token = create_jwt_access_token(state, &client, &entry.scope, resource, username)?;
+    // OpenID Connect Core 12.2: a refreshed ID token keeps auth_time and has no nonce.
+    let id_token = create_id_token(state, &client, &entry.scope, username, entry.auth_time, None)?;
 
     Ok(Json(TokenResponse {
         access_token,
         token_type: "Bearer".to_string(),
         expires_in: state.access_token_expiry,
         refresh_token: None,
+        id_token,
     }))
 }
 
@@ -1266,10 +1437,14 @@ async fn authenticate_client(
             if !state.cimd_enabled {
                 return Err(invalid_client(disabled_cimd_message()));
             }
-            load_client_metadata(state, &client_id, &url, None)
+            let metadata = load_client_metadata(state, &client_id, &url, None)
                 .await
                 .map_err(|message| invalid_client(&format!("Client metadata document rejected: {}", message)))?;
-            return Ok(AuthenticatedClient { client_id, kind: ClientKind::MetadataDocument });
+            return Ok(AuthenticatedClient {
+                client_id,
+                kind: ClientKind::MetadataDocument,
+                signing_alg: metadata.id_token_signed_response_alg,
+            });
         }
         ClientIdKind::Ineligible(reason) => Some(reason),
         ClientIdKind::NotAUrl => None,
@@ -1282,15 +1457,18 @@ async fn authenticate_client(
         }));
     };
 
+    let signing_alg = (!row.id_token_signed_response_alg.is_empty()).then(|| row.id_token_signed_response_alg.clone());
     if row.is_public() {
-        return Ok(AuthenticatedClient { client_id, kind: ClientKind::Public });
+        return Ok(AuthenticatedClient { client_id, kind: ClientKind::Public, signing_alg });
     }
     // This tool exists to diagnose failures, so it says which part of the credentials is wrong.
     match client_secret {
         None => Err(invalid_client(
             "This client is confidential, but the request presented no client_secret (send it in the body or an Authorization: Basic header)",
         )),
-        Some(secret) if secret == row.client_secret => Ok(AuthenticatedClient { client_id, kind: ClientKind::Confidential }),
+        Some(secret) if secret == row.client_secret => {
+            Ok(AuthenticatedClient { client_id, kind: ClientKind::Confidential, signing_alg })
+        }
         Some(_) => Err(invalid_client("Invalid client_secret")),
     }
 }
@@ -1381,26 +1559,8 @@ fn authenticate_bearer(
         return Err(reject("", None, None, "invalid_request", "Authorization header must use Bearer scheme"));
     };
 
-    // Decode without audience validation so a mismatched audience can be reported
-    // with the actual claim value below.
-    let mut validation_no_aud = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-    validation_no_aud.validate_aud = false;
-
-    let claims = match jsonwebtoken::decode::<JwtClaims>(
-        token,
-        &jsonwebtoken::DecodingKey::from_secret(&state.signing_key),
-        &validation_no_aud,
-    ) {
-        Ok(data) => data.claims,
-        Err(e) => {
-            let description = if matches!(e.kind(), jsonwebtoken::errors::ErrorKind::InvalidSignature) {
-                "Token signature is not valid for this server. The signing key changes each time the server starts, so tokens issued before a restart are rejected: get a new token.".to_string()
-            } else {
-                format!("Token validation failed: {}", e)
-            };
-            return Err(reject("", None, Some("invalid_token"), "invalid_token", &description));
-        }
-    };
+    let claims = verify_access_token(&state.keys, token, Utc::now().timestamp())
+        .map_err(|description| reject("", None, Some("invalid_token"), "invalid_token", &description))?;
 
     let expected_aud = resource_identifier(&state.issuer_url, resource);
     let token_aud = claims.aud.as_deref().unwrap_or("");
@@ -1415,6 +1575,45 @@ fn authenticate_bearer(
     }
 
     Ok(claims)
+}
+
+/// How much later than `exp` a token is still accepted, as jsonwebtoken allows by default.
+const EXPIRY_LEEWAY_SECS: i64 = 60;
+
+/// Checks the signature and expiry of an access token. The audience is left to the caller,
+/// so a mismatch can be reported with the actual claim value.
+fn verify_access_token(keys: &TokenKeys, token: &str, now: i64) -> Result<JwtClaims, String> {
+    match keys {
+        TokenKeys::Hmac(secret) => {
+            let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+            validation.validate_aud = false;
+            jsonwebtoken::decode::<JwtClaims>(token, &jsonwebtoken::DecodingKey::from_secret(secret), &validation)
+                .map(|data| data.claims)
+                .map_err(|e| {
+                    if matches!(e.kind(), jsonwebtoken::errors::ErrorKind::InvalidSignature) {
+                        "Token signature is not valid for this server. The signing key changes each time the server starts, so tokens issued before a restart are rejected: get a new token.".to_string()
+                    } else {
+                        format!("Token validation failed: {}", e)
+                    }
+                })
+        }
+        TokenKeys::Asymmetric(keys) => {
+            let (header, payload) = keys.verify(token, now)?;
+            let typ = header.get("typ").and_then(serde_json::Value::as_str).unwrap_or("");
+            if typ != "at+jwt" {
+                return Err(format!(
+                    "Token typ is \"{}\", not \"at+jwt\": it is not an access token from this server (an ID token cannot be used as one)",
+                    typ
+                ));
+            }
+            let claims: JwtClaims =
+                serde_json::from_value(payload).map_err(|e| format!("Token validation failed: {}", e))?;
+            if claims.exp + EXPIRY_LEEWAY_SECS < now {
+                return Err("Token validation failed: ExpiredSignature".to_string());
+            }
+            Ok(claims)
+        }
+    }
 }
 
 /// The response body for an authenticated request. Read at request time so edits to a
@@ -1515,6 +1714,7 @@ pub(crate) mod tests {
             "http://localhost:9500/token",
             true,
             true,
+            None,
         ))
         .unwrap();
         assert_eq!(json["issuer"], "http://localhost:9500");
@@ -1749,6 +1949,7 @@ pub(crate) mod tests {
             scope: "openid <b>",
             code_challenge: "chal",
             code_challenge_method: "S256",
+            nonce: "n<1>",
         }
     }
 
@@ -1793,12 +1994,12 @@ pub(crate) mod tests {
 
     #[test]
     fn metadata_advertises_public_auth_and_enabled_registration_methods() {
-        let on = serde_json::to_value(build_metadata("http://localhost:9500", "http://localhost:9500/token", true, true)).unwrap();
+        let on = serde_json::to_value(build_metadata("http://localhost:9500", "http://localhost:9500/token", true, true, None)).unwrap();
         assert_eq!(on["client_id_metadata_document_supported"], true);
         assert_eq!(on["registration_endpoint"], "http://localhost:9500/register");
         assert!(on["token_endpoint_auth_methods_supported"].as_array().unwrap().contains(&serde_json::json!("none")));
 
-        let off = serde_json::to_value(build_metadata("http://localhost:9500", "http://localhost:9500/token", false, false)).unwrap();
+        let off = serde_json::to_value(build_metadata("http://localhost:9500", "http://localhost:9500/token", false, false, None)).unwrap();
         assert!(off.get("client_id_metadata_document_supported").is_none());
         assert!(off.get("registration_endpoint").is_none());
         assert!(off["token_endpoint_auth_methods_supported"].as_array().unwrap().contains(&serde_json::json!("none")));
@@ -1806,11 +2007,11 @@ pub(crate) mod tests {
 
     #[test]
     fn metadata_supports_each_method_independently() {
-        let cimd_only = serde_json::to_value(build_metadata("http://x:1", "http://x:1/token", true, false)).unwrap();
+        let cimd_only = serde_json::to_value(build_metadata("http://x:1", "http://x:1/token", true, false, None)).unwrap();
         assert_eq!(cimd_only["client_id_metadata_document_supported"], true);
         assert!(cimd_only.get("registration_endpoint").is_none());
 
-        let dcr_only = serde_json::to_value(build_metadata("http://x:1", "http://x:1/token", false, true)).unwrap();
+        let dcr_only = serde_json::to_value(build_metadata("http://x:1", "http://x:1/token", false, true, None)).unwrap();
         assert!(dcr_only.get("client_id_metadata_document_supported").is_none());
         assert_eq!(dcr_only["registration_endpoint"], "http://x:1/register");
     }
@@ -1878,6 +2079,7 @@ pub(crate) mod tests {
             response_types: vec!["code".to_string()],
             token_endpoint_auth_method: "none".to_string(),
             scope: Some("openid".to_string()),
+            id_token_signed_response_alg: Some("ML-DSA-65".to_string()),
         };
         let issued = auth_server::RegisteredClient { client_id: "abc".to_string(), client_secret: None, issued_at: 42 };
         let body = registration_response(&registration, &issued);
@@ -1885,6 +2087,7 @@ pub(crate) mod tests {
         assert_eq!(body["client_id_issued_at"], 42);
         assert_eq!(body["client_name"], "App");
         assert_eq!(body["scope"], "openid");
+        assert_eq!(body["id_token_signed_response_alg"], "ML-DSA-65");
         assert_eq!(body["token_endpoint_auth_method"], "none");
         assert_eq!(body["redirect_uris"], serde_json::json!(["http://localhost/cb"]));
         assert!(body.get("client_secret").is_none());
@@ -1900,6 +2103,7 @@ pub(crate) mod tests {
             response_types: vec!["code".to_string()],
             token_endpoint_auth_method: "client_secret_basic".to_string(),
             scope: None,
+            id_token_signed_response_alg: None,
         };
         let issued = auth_server::RegisteredClient { client_id: "abc".to_string(), client_secret: Some("s".to_string()), issued_at: 1 };
         let body = registration_response(&registration, &issued);
@@ -1938,6 +2142,8 @@ pub(crate) mod tests {
             code_challenge: challenge.map(str::to_string),
             code_challenge_method: challenge.map(|_| "S256".to_string()),
             username: None,
+            nonce: None,
+            auth_time: 0,
             expires_at: i64::MAX,
         }
     }
@@ -2004,7 +2210,7 @@ pub(crate) mod tests {
                 redirect_url_override: None,
                 access_token_expiry: 3600,
                 refresh_token_expiry: 86400,
-                signing_key: vec![7; 32],
+                keys: TokenKeys::Hmac(vec![7; 32]),
                 user_based: false,
                 cimd_enabled: true,
                 dcr_enabled: true,
@@ -2085,7 +2291,7 @@ pub(crate) mod tests {
                         ("client_id", client_id),
                         ("redirect_uri", redirect_uri),
                         ("state", "xyz"),
-                        ("scope", "openid offline_access"),
+                        ("scope", "read offline_access"),
                         ("code_challenge", challenge),
                         ("code_challenge_method", "S256"),
                     ])
@@ -2104,7 +2310,7 @@ pub(crate) mod tests {
                         ("client_id", client_id),
                         ("redirect_uri", redirect_uri),
                         ("state", "xyz"),
-                        ("scope", "openid offline_access"),
+                        ("scope", "read offline_access"),
                         ("code_challenge", challenge),
                         ("code_challenge_method", "S256"),
                         ("action", "approve"),
@@ -2382,7 +2588,7 @@ pub(crate) mod tests {
             token_url: format!("{}/token", ts.base),
             client_id: client_id.to_string(),
             client_secret: secret.to_string(),
-            scopes: "openid offline_access".to_string(),
+            scopes: "read offline_access".to_string(),
             extra_params: HashMap::new(),
             disabled_params: HashSet::new(),
             disabled_token_params: HashSet::new(),
@@ -2392,6 +2598,7 @@ pub(crate) mod tests {
             serve_client_metadata: false,
             mcp_url: String::new(),
             token_for_mcp: false,
+            signing_alg: String::new(),
         }
     }
 
@@ -2413,7 +2620,7 @@ pub(crate) mod tests {
         let ts = start(|_| {}).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client_id = format!("http://127.0.0.1:{}/client-metadata/1", listener.local_addr().unwrap().port());
-        let doc = client_registration::client_metadata_document(&client_id, "E2E", &callback_url(), "openid offline_access");
+        let doc = client_registration::client_metadata_document(&client_id, "E2E", &callback_url(), "read offline_access", "");
         let router = axum::Router::new().route("/client-metadata/1", axum::routing::get(move || {
             let doc = doc.clone();
             async move { Json(doc) }
@@ -2433,7 +2640,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn client_code_completes_a_dcr_flow_as_a_public_client() {
         let ts = start(|_| {}).await;
-        let request = client_registration::registration_request("E2E", &callback_url(), TokenAuthMethod::None, "");
+        let request = client_registration::registration_request("E2E", &callback_url(), TokenAuthMethod::None, "", "");
         let response = client_registration::register_client(&Net::default(), &format!("{}/register", ts.base), &request).await.unwrap();
         assert_eq!(response.status_code, 201, "{}", response.body);
         let registered: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -2449,7 +2656,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn client_code_completes_a_dcr_flow_as_a_confidential_client_with_basic_auth() {
         let ts = start(|_| {}).await;
-        let request = client_registration::registration_request("E2E", &callback_url(), TokenAuthMethod::ClientSecretBasic, "");
+        let request = client_registration::registration_request("E2E", &callback_url(), TokenAuthMethod::ClientSecretBasic, "", "");
         let response = client_registration::register_client(&Net::default(), &format!("{}/register", ts.base), &request).await.unwrap();
         assert_eq!(response.status_code, 201, "{}", response.body);
         let registered: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -2651,7 +2858,7 @@ pub(crate) mod tests {
         let body = body_params(&[("client_id", "manual"), ("client_secret", "s3cret")]);
         assert_eq!(
             authenticate_client(&state, &HeaderMap::new(), &body).await.unwrap(),
-            AuthenticatedClient { client_id: "manual".to_string(), kind: ClientKind::Confidential }
+            AuthenticatedClient { client_id: "manual".to_string(), kind: ClientKind::Confidential, signing_alg: None }
         );
 
         let encoded = base64::engine::general_purpose::STANDARD.encode("manual:s3cret");
@@ -2661,7 +2868,7 @@ pub(crate) mod tests {
         let public = body_params(&[("client_id", "open")]);
         assert_eq!(
             authenticate_client(&state, &HeaderMap::new(), &public).await.unwrap(),
-            AuthenticatedClient { client_id: "open".to_string(), kind: ClientKind::Public }
+            AuthenticatedClient { client_id: "open".to_string(), kind: ClientKind::Public, signing_alg: None }
         );
         // A public client that also sends a secret is still identified by its ID alone.
         let with_secret = body_params(&[("client_id", "open"), ("client_secret", "ignored")]);
@@ -2713,7 +2920,8 @@ pub(crate) mod tests {
     }
 
     fn mcp_token(ts: &TestServer, aud: &str, username: Option<&str>) -> String {
-        create_jwt_access_token(&ts.state, "client-1", "openid", Some(aud), username).ok().unwrap()
+        let client = AuthenticatedClient { client_id: "client-1".to_string(), kind: ClientKind::Confidential, signing_alg: None };
+        create_jwt_access_token(&ts.state, &client, "openid", Some(aud), username).ok().unwrap()
     }
 
     fn mcp_url(ts: &TestServer) -> String {
@@ -2986,11 +3194,7 @@ pub(crate) mod tests {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let token = body["access_token"].as_str().unwrap().to_string();
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-        validation.validate_aud = false;
-        let claims = jsonwebtoken::decode::<JwtClaims>(&token, &jsonwebtoken::DecodingKey::from_secret(&ts.state.signing_key), &validation)
-            .unwrap()
-            .claims;
+        let claims = verify_access_token(&ts.state.keys, &token, Utc::now().timestamp()).unwrap();
         (token, claims)
     }
 
@@ -3023,5 +3227,281 @@ pub(crate) mod tests {
         let description = body["error_description"].as_str().unwrap();
         assert!(description.contains(&format!("\"{PUBLIC_URL}/mcp\"")), "{description}");
     }
-}
 
+    fn openid_server(rsa: bool, ml_dsa: bool) -> impl FnOnce(&mut ServerState) {
+        move |state| {
+            let keys = if rsa && ml_dsa { crate::jws::test_keys::both() } else { Arc::new(KeyRing::generate(rsa, ml_dsa).unwrap()) };
+            state.keys = TokenKeys::Asymmetric(keys);
+        }
+    }
+
+    async fn fetch(ts: &TestServer, path: &str) -> (StatusCode, serde_json::Value) {
+        let response = ts.http.get(format!("{}{}", ts.base, path)).send().await.unwrap();
+        (response.status(), response.json().await.unwrap_or_default())
+    }
+
+    async fn register_public(ts: &TestServer, alg: Option<&str>) -> (StatusCode, serde_json::Value) {
+        let mut body = serde_json::json!({ "redirect_uris": [REDIRECT], "token_endpoint_auth_method": "none" });
+        if let Some(alg) = alg {
+            body["id_token_signed_response_alg"] = serde_json::json!(alg);
+        }
+        ts.register(&body).await
+    }
+
+    fn location(response: &reqwest::Response) -> HashMap<String, String> {
+        let target = reqwest::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
+        target.query_pairs().into_owned().collect()
+    }
+
+    async fn openid_login(ts: &TestServer, client_id: &str, scope: &str, nonce: &str) -> serde_json::Value {
+        let response = ts
+            .http
+            .post(format!("{}/authorize", ts.base))
+            .form(&[
+                ("client_id", client_id),
+                ("redirect_uri", REDIRECT),
+                ("state", "xyz"),
+                ("scope", scope),
+                ("code_challenge", challenge().as_str()),
+                ("code_challenge_method", "S256"),
+                ("nonce", nonce),
+                ("action", "approve"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        let code = location(&response)["code"].clone();
+        let resource = format!("{}/resource", ts.base);
+        let (status, body) = ts
+            .token(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("client_id", client_id),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", VERIFIER),
+                ("resource", &resource),
+            ])
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    fn jwt_part(token: &str, index: usize) -> serde_json::Value {
+        let part = token.split('.').nth(index).unwrap();
+        serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap()
+    }
+
+    async fn call_resource(ts: &TestServer, token: &str) -> (StatusCode, serde_json::Value) {
+        let response = ts.http.get(format!("{}/resource", ts.base)).bearer_auth(token).send().await.unwrap();
+        (response.status(), response.json().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn without_openid_connect_there_is_no_discovery_jwks_or_openid_scope() {
+        let ts = start(|_| {}).await;
+        assert_eq!(fetch(&ts, "/.well-known/openid-configuration").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(fetch(&ts, "/jwks").await.0, StatusCode::NOT_FOUND);
+        let (_, metadata) = fetch(&ts, "/.well-known/oauth-authorization-server").await;
+        assert!(metadata.get("jwks_uri").is_none());
+
+        let (_, registered) = register_public(&ts, None).await;
+        let response = ts
+            .http
+            .get(format!("{}/authorize", ts.base))
+            .query(&[
+                ("response_type", "code"),
+                ("client_id", registered["client_id"].as_str().unwrap()),
+                ("redirect_uri", REDIRECT),
+                ("state", "xyz"),
+                ("scope", "openid"),
+                ("code_challenge", challenge().as_str()),
+                ("code_challenge_method", "S256"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        let query = location(&response);
+        assert_eq!(query["error"], "invalid_scope");
+        assert_eq!(query["state"], "xyz");
+        assert!(query["error_description"].contains("Turn on OpenID Connect"));
+    }
+
+    #[tokio::test]
+    async fn an_openid_provider_publishes_discovery_and_its_keys() {
+        let ts = start(openid_server(true, true)).await;
+        let (status, discovery) = fetch(&ts, "/.well-known/openid-configuration").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(discovery["issuer"], ts.base);
+        assert_eq!(discovery["jwks_uri"], format!("{}/jwks", ts.base));
+        assert_eq!(discovery["subject_types_supported"], serde_json::json!(["public"]));
+        assert_eq!(discovery["id_token_signing_alg_values_supported"], serde_json::json!(["RS256", "ML-DSA-65"]));
+        let (_, metadata) = fetch(&ts, "/.well-known/oauth-authorization-server").await;
+        assert_eq!(metadata, discovery);
+
+        let (status, jwks) = fetch(&ts, "/jwks").await;
+        assert_eq!(status, StatusCode::OK);
+        let algs: Vec<_> = jwks["keys"].as_array().unwrap().iter().map(|key| key["alg"].clone()).collect();
+        assert_eq!(algs, ["RS256", "ML-DSA-65"]);
+    }
+
+    #[tokio::test]
+    async fn an_openid_login_signs_both_tokens_with_the_clients_algorithm() {
+        let ts = start(openid_server(true, true)).await;
+        let (_, jwks) = fetch(&ts, "/jwks").await;
+        for (requested, expected) in [(None, "RS256"), (Some("ML-DSA-65"), "ML-DSA-65"), (Some("RS256"), "RS256")] {
+            let (status, registered) = register_public(&ts, requested).await;
+            assert_eq!(status, StatusCode::CREATED, "{registered}");
+            let client_id = registered["client_id"].as_str().unwrap();
+            let body = openid_login(&ts, client_id, "openid offline_access", "n-1").await;
+
+            let id_token = body["id_token"].as_str().unwrap();
+            let header = jwt_part(id_token, 0);
+            assert_eq!((header["alg"].as_str(), header["typ"].as_str()), (Some(expected), Some("JWT")));
+            let published = jwks["keys"].as_array().unwrap().iter().find(|key| key["kid"] == header["kid"]).unwrap();
+            assert_eq!(published["alg"], expected);
+            let claims = jwt_part(id_token, 1);
+            assert_eq!(claims["iss"], ts.base);
+            assert_eq!((claims["aud"].as_str(), claims["sub"].as_str()), (Some(client_id), Some(client_id)));
+            assert_eq!(claims["nonce"], "n-1");
+            let auth_time = claims["auth_time"].as_i64().unwrap();
+
+            let access_token = body["access_token"].as_str().unwrap();
+            let header = jwt_part(access_token, 0);
+            assert_eq!((header["alg"].as_str(), header["typ"].as_str()), (Some(expected), Some("at+jwt")));
+            assert_eq!(call_resource(&ts, access_token).await.0, StatusCode::OK);
+            let (status, error) = call_resource(&ts, id_token).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(error["error_description"].as_str().unwrap().contains("not \"at+jwt\""), "{error}");
+
+            let (status, refreshed) = ts
+                .token(&[("grant_type", "refresh_token"), ("refresh_token", body["refresh_token"].as_str().unwrap()), ("client_id", client_id)])
+                .await;
+            assert_eq!(status, StatusCode::OK, "{refreshed}");
+            let claims = jwt_part(refreshed["id_token"].as_str().unwrap(), 1);
+            assert!(claims.get("nonce").is_none());
+            assert_eq!(claims["auth_time"], auth_time);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_openid_provider_issues_no_id_token_without_the_openid_scope() {
+        let ts = start(openid_server(false, true)).await;
+        let (_, registered) = register_public(&ts, None).await;
+        let body = openid_login(&ts, registered["client_id"].as_str().unwrap(), "read", "").await;
+        assert!(body.get("id_token").is_none());
+        assert_eq!(jwt_part(body["access_token"].as_str().unwrap(), 0)["alg"], "ML-DSA-65");
+    }
+
+    #[tokio::test]
+    async fn the_id_token_names_the_signed_in_user() {
+        let ts = start(|state| {
+            openid_server(false, true)(state);
+            state.user_based = true;
+        })
+        .await;
+        let (_, registered) = register_public(&ts, None).await;
+        let client_id = registered["client_id"].as_str().unwrap();
+        let response = ts
+            .http
+            .post(format!("{}/authorize", ts.base))
+            .form(&[
+                ("client_id", client_id),
+                ("redirect_uri", REDIRECT),
+                ("scope", "openid"),
+                ("code_challenge", challenge().as_str()),
+                ("code_challenge_method", "S256"),
+                ("action", "register"),
+                ("username", "alice"),
+                ("password", "pw"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        let code = location(&response)["code"].clone();
+        let (_, body) = ts
+            .token(&[("grant_type", "authorization_code"), ("code", &code), ("client_id", client_id), ("code_verifier", VERIFIER)])
+            .await;
+        let claims = jwt_part(body["id_token"].as_str().unwrap(), 1);
+        assert_eq!((claims["sub"].as_str(), claims["preferred_username"].as_str()), (Some("alice"), Some("alice")));
+        assert!(claims.get("nonce").is_none());
+    }
+
+    #[tokio::test]
+    async fn registration_refuses_an_algorithm_the_provider_does_not_sign_with() {
+        let ts = start(openid_server(false, true)).await;
+        let (status, body) = register_public(&ts, Some("RS256")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_client_metadata");
+        assert!(body["error_description"].as_str().unwrap().contains("supported: ML-DSA-65"));
+        let (status, body) = register_public(&ts, Some("ML-DSA-65")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["id_token_signed_response_alg"], "ML-DSA-65");
+    }
+
+    #[tokio::test]
+    async fn an_openid_provider_rejects_hmac_tokens_and_keys_it_does_not_hold() {
+        let ts = start(openid_server(true, true)).await;
+        let claims = serde_json::json!({
+            "iss": ts.base, "sub": "c", "aud": format!("{}/resource", ts.base), "exp": i64::MAX / 2, "iat": 0,
+            "scope": "", "jti": "j", "username": null,
+        });
+        let hs256 = encode(&Header::default(), &claims, &EncodingKey::from_secret(b"secret")).unwrap();
+        let (status, error) = call_resource(&ts, &hs256).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(error["error_description"].as_str().unwrap().contains("\"HS256\""), "{error}");
+
+        let other = KeyRing::generate(false, true).unwrap();
+        let foreign = other.sign(jws::Algorithm::MlDsa65, "at+jwt", &claims).unwrap();
+        let (status, error) = call_resource(&ts, &foreign).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(error["error_description"].as_str().unwrap().contains("not in this server's JWKS"), "{error}");
+    }
+
+    #[test]
+    fn expired_access_tokens_are_refused_after_the_leeway() {
+        let set = crate::jws::test_keys::both();
+        let token = set
+            .sign(jws::Algorithm::Rs256, "at+jwt", &serde_json::json!({ "iss": "i", "sub": "s", "exp": 1000, "iat": 0, "scope": "", "jti": "j", "username": null }))
+            .unwrap();
+        let keys = TokenKeys::Asymmetric(set);
+        assert!(verify_access_token(&keys, &token, 1000 + EXPIRY_LEEWAY_SECS).is_ok());
+        assert!(verify_access_token(&keys, &token, 1001 + EXPIRY_LEEWAY_SECS).is_err_and(|e| e.contains("Expired")));
+    }
+
+    #[tokio::test]
+    async fn rotated_keys_keep_verifying_tokens_they_signed_until_retired() {
+        let ring = Arc::new(KeyRing::generate(false, true).unwrap());
+        let shared = ring.clone();
+        let ts = start(move |state| state.keys = TokenKeys::Asymmetric(shared)).await;
+        let (_, registered) = register_public(&ts, None).await;
+        let client_id = registered["client_id"].as_str().unwrap();
+        let before = openid_login(&ts, client_id, "openid", "").await;
+        let old_token = before["access_token"].as_str().unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        ring.rotate(now, now + 3600).unwrap();
+        let (_, jwks) = fetch(&ts, "/jwks").await;
+        assert_eq!(jwks["keys"].as_array().unwrap().len(), 2);
+        assert_eq!(call_resource(&ts, old_token).await.0, StatusCode::OK);
+        let after = openid_login(&ts, client_id, "openid", "").await;
+        let new_token = after["access_token"].as_str().unwrap();
+        assert_ne!(jwt_part(new_token, 0)["kid"], jwt_part(old_token, 0)["kid"]);
+
+        for token in [old_token, new_token, after["id_token"].as_str().unwrap()] {
+            let checks = crate::jwks_verify::verify_token(&Net::default(), &ts.base, token).await.unwrap();
+            assert!(checks.iter().all(|check| check.passed), "{:?}", checks.iter().map(|c| &c.message).collect::<Vec<_>>());
+        }
+        assert!(ring.verify(old_token, now + 3601).is_err());
+        assert!(ring.verify(new_token, now + 3601).is_ok());
+    }
+
+    #[tokio::test]
+    async fn verifying_a_token_needs_a_published_jwks() {
+        let ts = start(|_| {}).await;
+        for issuer in [ts.base.as_str(), "", "http://127.0.0.1:1"] {
+            let error = crate::jwks_verify::verify_token(&Net::default(), issuer, "a.b.c").await.unwrap_err();
+            assert_eq!(error, crate::jwks_verify::JWKS_UNAVAILABLE);
+        }
+        assert_eq!(crate::jwks_verify::JWKS_UNAVAILABLE, "Unable to verify token - server JWKS not available");
+    }
+}

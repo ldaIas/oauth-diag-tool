@@ -1,6 +1,6 @@
 [default]
 description = "Default app permissions - allows all custom commands"
-permissions = ["allow-create-server-config", "allow-get-server-configs", "allow-delete-server-config", "allow-add-client-to-server", "allow-delete-client", "allow-get-client-configs", "allow-create-client-config", "allow-update-client-config", "allow-delete-client-config", "allow-update-server-settings", "allow-add-user-to-server", "allow-update-user", "allow-delete-user", "allow-start-server", "allow-stop-server", "allow-restart-server", "allow-get-callback-url", "allow-authorize-client", "allow-refresh-token", "allow-cancel-authorization", "allow-fetch-server-metadata", "allow-call-resource", "allow-probe-mcp", "allow-register-client", "allow-verify-client-document", "allow-get-control-mcp-status", "allow-set-control-mcp-enabled", "allow-set-control-mcp-port", "allow-replace-control-mcp-key", "allow-set-control-mcp-access-mode", "allow-get-waiting-approvals", "allow-approve-change", "allow-deny-change", "allow-get-control-mcp-activity", "allow-clear-control-mcp-activity", "allow-get-request-log", "allow-get-request-log-details", "allow-clear-request-log"]
+permissions = ["allow-create-server-config", "allow-get-server-configs", "allow-delete-server-config", "allow-add-client-to-server", "allow-delete-client", "allow-get-client-configs", "allow-create-client-config", "allow-update-client-config", "allow-delete-client-config", "allow-update-server-settings", "allow-add-user-to-server", "allow-update-user", "allow-delete-user", "allow-start-server", "allow-stop-server", "allow-restart-server", "allow-get-callback-url", "allow-authorize-client", "allow-refresh-token", "allow-cancel-authorization", "allow-fetch-server-metadata", "allow-call-resource", "allow-probe-mcp", "allow-register-client", "allow-verify-client-document", "allow-verify-token", "allow-set-server-client-signing-alg", "allow-rotate-server-keys", "allow-get-control-mcp-status", "allow-set-control-mcp-enabled", "allow-set-control-mcp-port", "allow-replace-control-mcp-key", "allow-set-control-mcp-access-mode", "allow-get-waiting-approvals", "allow-approve-change", "allow-deny-change", "allow-get-control-mcp-activity", "allow-clear-control-mcp-activity", "allow-get-request-log", "allow-get-request-log-details", "allow-clear-request-log"]
 
 [[permission]]
 identifier = "allow-create-server-config"
@@ -191,3 +191,18 @@ commands.allow = ["get_request_log_details"]
 identifier = "allow-clear-request-log"
 description = "Allow clearing the request log"
 commands.allow = ["clear_request_log"]
+
+[[permission]]
+identifier = "allow-verify-token"
+description = "Allow verifying a token against its issuer's JWKS"
+commands.allow = ["verify_token"]
+
+[[permission]]
+identifier = "allow-set-server-client-signing-alg"
+description = "Allow choosing the signing algorithm of a server's client"
+commands.allow = ["set_server_client_signing_alg"]
+
+[[permission]]
+identifier = "allow-rotate-server-keys"
+description = "Allow rotating a running server's signing keys"
+commands.allow = ["rotate_server_keys"]

@@ -34,7 +34,7 @@ base64 = "0.22"
 form_urlencoded = "1.2"
 regex = "1"
 reqwest = { version = "0.12", features = ["json"] }
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["oid"] }
 jsonwebtoken = "9"
 chrono = { version = "0.4", features = ["serde"] }
 tauri-plugin-updater = "2.10.1"
@@ -44,7 +44,17 @@ tauri-plugin-dialog = "2"
 specta = { version = "=2.0.0-rc.26", features = ["derive"] }
 specta-typescript = "=0.0.13"
 tauri-specta = { version = "=2.0.0-rc.26", features = ["derive", "typescript"] }
+rsa = "0.9"
+ml-dsa = "0.1.2"
+p256 = { version = "0.13", features = ["ecdsa"] }
 
 [dev-dependencies]
 tempfile = "3"
 futures-core = "0.3"
+
+# RSA key generation takes many seconds unoptimized, which slows debug runs and tests.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3

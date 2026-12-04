@@ -34,6 +34,7 @@ pub enum OperationKind {
     Resource,
     McpProbe,
     VerifyDocument,
+    VerifyToken,
     Discovery,
     Registration,
 }
@@ -381,6 +382,8 @@ mod tests {
                 token_endpoint_auth_methods_supported: String::new(),
                 scopes_supported: String::new(),
                 challenge_scope: String::new(),
+                jwks_uri: String::new(),
+                id_token_signing_alg_values_supported: String::new(),
                 trace: vec![step.clone()],
             })),
             recorder.discovery(&Err(DiscoveryFailure { error: "password=plantedJ".into(), trace: vec![step] })),

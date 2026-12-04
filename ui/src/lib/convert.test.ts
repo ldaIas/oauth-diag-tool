@@ -28,6 +28,8 @@ const sampleConfig: ParsedClientConfig = {
   registrationMode: "dcr",
   tokenAuthMethod: "client_secret_basic",
   serveClientMetadata: true,
+  signingAlg: "",
+  signingAlgsSupported: "",
 };
 
 /** The input payload omits id and refreshToken, so supply them to rebuild a full row. */
@@ -57,6 +59,8 @@ const emptyRow: ClientConfig = {
   registrationMode: "preregistered",
   tokenAuthMethod: "none",
   serveClientMetadata: false,
+  signingAlg: "",
+  signingAlgsSupported: "",
 };
 
 describe("parseClientConfig / toClientConfigInput", () => {

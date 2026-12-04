@@ -68,6 +68,8 @@ describe("toMetadataOutcome", () => {
       tokenEndpointAuthMethodsSupported: "",
       scopesSupported: "openid",
       challengeScope: "",
+      jwksUri: "",
+      idTokenSigningAlgValuesSupported: "",
       trace: [{ url: "http://localhost:9500/.well-known/oauth-authorization-server", status: 200, outcome: "found" }],
     };
     expect(toMetadataOutcome({ status: "ok", data: metadata })).toEqual({ kind: "success", metadata });

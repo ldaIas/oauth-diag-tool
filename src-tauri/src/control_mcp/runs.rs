@@ -26,6 +26,7 @@ pub enum RunKind {
     CallResource,
     ProbeMcp,
     VerifyDocument,
+    VerifyToken,
     Discover,
 }
 

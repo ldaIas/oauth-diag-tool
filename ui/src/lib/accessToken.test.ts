@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, test } from "vitest";
-import { decodeJwt, findAccessToken, splitAtAccessToken } from "./accessToken";
+import { decodeJwt, findAccessToken, findIdToken, splitAtAccessToken } from "./accessToken";
 
 const b64url = (value: unknown) => btoa(JSON.stringify(value)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const jwt = `${b64url({ alg: "HS256" })}.${b64url({ sub: "abc", n: 1 })}.sig`;
@@ -48,5 +48,15 @@ describe("decodeJwt", () => {
   test("returns null for opaque tokens", () => {
     expect(decodeJwt("opaque-token", "")).toBeNull();
     expect(decodeJwt("a.b.c", "")).toBeNull();
+  });
+});
+
+describe("findIdToken", () => {
+  test("finds the id_token of a token response", () => {
+    expect(findIdToken(JSON.stringify({ access_token: "a", id_token: "i" }))).toBe("i");
+    expect(findIdToken(JSON.stringify({ access_token: "a" }))).toBeNull();
+    expect(findIdToken(JSON.stringify({ id_token: "" }))).toBeNull();
+    expect(findIdToken("not json")).toBeNull();
+    expect(findIdToken("[]")).toBeNull();
   });
 });

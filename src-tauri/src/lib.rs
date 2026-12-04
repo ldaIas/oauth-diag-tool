@@ -16,6 +16,8 @@ mod control_mcp;
 mod db;
 mod dcr;
 mod discovery;
+mod jwks_verify;
+mod jws;
 mod mcp;
 mod mcp_probe;
 mod net;
@@ -79,6 +81,23 @@ fn add_client_to_server(
 ) -> Result<(), String> {
     let conn = ctx.db.lock().map_err(|e| e.to_string())?;
     auth_server::add_client(&conn, auth_server_id).map(|_| ())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn set_server_client_signing_alg(ctx: tauri::State<'_, Arc<AppContext>>, id: i64, alg: String) -> Result<(), String> {
+    let conn = ctx.db.lock().map_err(|e| e.to_string())?;
+    auth_server::set_client_signing_alg(&conn, id, &alg)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn rotate_server_keys(ctx: tauri::State<'_, Arc<AppContext>>, id: i64) -> Result<(), String> {
+    let ctx = Arc::clone(&ctx);
+    // Generating an RSA key takes a moment; it runs off the async runtime.
+    tauri::async_runtime::spawn_blocking(move || actions::rotate_server_keys(&ctx, id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -269,8 +288,9 @@ async fn register_client(
     client_name: String,
     scopes: String,
     token_auth_method: client_registration::TokenAuthMethod,
+    signing_alg: String,
 ) -> Result<auth_client::AuthResponse, String> {
-    actions::register_client(&ctx, &registration_endpoint, &client_name, &scopes, token_auth_method).await
+    actions::register_client(&ctx, &registration_endpoint, &client_name, &scopes, token_auth_method, &signing_alg).await
 }
 
 #[tauri::command]
@@ -280,6 +300,16 @@ async fn verify_client_document(
     id: i64,
 ) -> Result<Vec<client_registration::CheckResult>, String> {
     actions::verify_client_document(&ctx, id).await
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn verify_token(
+    ctx: tauri::State<'_, Arc<AppContext>>,
+    id: i64,
+    token: String,
+) -> Result<Vec<client_registration::CheckResult>, String> {
+    actions::verify_token(&ctx, id, &token).await
 }
 
 #[tauri::command]
@@ -407,6 +437,8 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             delete_server_config,
             add_client_to_server,
             delete_client,
+            set_server_client_signing_alg,
+            rotate_server_keys,
             get_client_configs,
             create_client_config,
             update_client_config,
@@ -427,6 +459,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             probe_mcp,
             register_client,
             verify_client_document,
+            verify_token,
             get_control_mcp_status,
             set_control_mcp_enabled,
             set_control_mcp_port,

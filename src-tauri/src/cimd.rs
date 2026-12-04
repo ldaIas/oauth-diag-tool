@@ -87,6 +87,8 @@ pub struct ClientMetadata {
     pub redirect_uris: Vec<String>,
     pub logo_uri: Option<String>,
     pub client_uri: Option<String>,
+    /// Checked by the server when it signs a token: an unavailable algorithm falls back to its default.
+    pub id_token_signed_response_alg: Option<String>,
 }
 
 impl ClientMetadata {
@@ -168,6 +170,7 @@ pub fn parse_metadata(client_id_url: &str, doc: &Value) -> Result<ClientMetadata
         redirect_uris,
         logo_uri: text("logo_uri"),
         client_uri: text("client_uri"),
+        id_token_signed_response_alg: text("id_token_signed_response_alg"),
     })
 }
 

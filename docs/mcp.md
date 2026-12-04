@@ -65,16 +65,16 @@ You choose the mode under **AI tools may** in the settings menu.
 
 **Only look (read-only)** is the default. AI tools can see:
 
-- Servers: names, URLs, settings, whether they run, the number of users, and their clients without secrets.
+- Servers: names, URLs, settings, whether they run, the number of users, their clients without secrets, and for an OpenID Provider the ids and algorithms of its published public keys.
 - Client configurations: names, URLs, client IDs, scopes, and which parameters are sent. Extra parameter values are shown only for common harmless names such as `prompt`.
-- The newest results of logins, refreshes, resource calls, MCP probes, document checks, discovery and registration. This includes what outside servers answered. Results are gone when the app closes.
+- The newest results of logins, refreshes, resource calls, MCP probes, document checks, token checks, discovery and registration. This includes what outside servers answered. Results are gone when the app closes.
 - The help texts of the app's fields.
 
 **Also change things (full control)** adds:
 
-- Create and change local servers, add clients to them, and start, stop and restart them.
+- Create and change local servers, add clients to them, start, stop and restart them, and rotate the signing keys of a running OpenID Provider. The old keys stay published until the tokens they signed expire.
 - Create and change client configurations.
-- Run logins, refreshes, resource calls, MCP probes, document checks and discovery, and cancel logins they started.
+- Run logins, refreshes, resource calls, MCP probes, document checks, token checks and discovery, and cancel logins they started. A token check (`verify_token`) checks a configuration's newest access token against the keys its issuer publishes. The token itself is never sent or shown.
 
 Switching back to read-only takes effect at once. It cancels what AI tools are running and everything that waits for you, and forgets what you approved.
 
@@ -89,14 +89,14 @@ Changes that wait:
 - Sending a saved secret or token to a new URL, or sending it where it was held back before. An AI tool can avoid the wait by clearing the saved values.
 - Changing the URLs or grant type of a configuration you sign in with, if you made or edited it.
 - Copying a local server's client secret into a configuration with URLs outside that server.
-- Setting a server's public URL or redirect URL override, changing anything on a server that has a public URL, and starting a server so that its public URL becomes reachable.
+- Setting a server's public URL or redirect URL override, changing anything on a server that has a public URL (rotating its keys included), and starting a server so that its public URL becomes reachable.
 - Creating a server on a port that your saved configurations already send requests to.
 
 Logins and tests that wait:
 
 - **Every** login that opens your browser. Sign in only if you expected it.
 - The first token request, refresh, resource call, MCP probe or document check of a configuration. You are asked once for each kind, and again if the configuration changes.
-- Discovery at a new address, including each new address it is pointed to on the way.
+- Discovery or a token check at a new address, including each new address it is pointed to on the way, such as where the issuer publishes its keys. Both carry nothing saved, so an address approved for one is approved for the other.
 
 Requests that go only to a running local server of this app usually do not wait. Browser logins always do. The dialog says when an address is on your own network or computer.
 
@@ -133,6 +133,7 @@ Full control:
 - "Create a local server with a client and a client credentials configuration for it, start the server, and log in."
 - "Refresh the token of 'Staging', call its resource, and explain the answer."
 - "Find the login metadata for https://example.com/mcp."
+- "Rotate the keys of my local OpenID server and check that the token of 'Staging' still verifies."
 
 ## Keep the key safe
 

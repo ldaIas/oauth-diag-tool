@@ -13,10 +13,13 @@
     "redirectUris": "The redirect URIs the client registered. Authorization requests must use one of them exactly.",
     "authMethod": "How the client authenticates at the token endpoint. none means a public client: it sends only its client ID and must use PKCE.",
     "dynamicClient": "Registered by the client itself with POST /register (RFC 7591).",
+    "signingAlg": "The id_token_signed_response_alg of this client: the algorithm this server signs its ID and access tokens with. Server default means RS256 when that key is on, else ML-DSA-65. A dynamic client sets it when it registers; you can change it here for any client.",
+    "openid": "This server is an OpenID Provider. Verifiers fetch its public keys from the JWKS URL, and clients find every endpoint at the discovery URL. Tokens are signed with the key the client chose (id_token_signed_response_alg), else RS256 when that key is on.",
     "metadataFetches": "Recent fetches of Client ID Metadata Documents, newest first. A client whose client_id is an https URL is identified by the JSON document served at that URL. Documents served from the cache are not listed.",
     "users": "Accounts that can sign in on the login page when user-based access is on.",
     "mcpEndpoint": "The MCP endpoint and a command that registers it with Claude Code. Tokens must be issued for the /mcp resource, which MCP clients request automatically.",
-    "resource": "A protected endpoint for testing tokens. Call it with an access token in an Authorization: Bearer header."
+    "resource": "A protected endpoint for testing tokens. Call it with an access token in an Authorization: Bearer header.",
+    "signingKeys": "The keys the JWKS publishes. Rotate Keys makes new keys that sign from then on; the old ones stay published until the tokens they signed have expired (the access token expiry plus a minute), so verifiers keep accepting those tokens. Keys live in memory only: a restart makes new ones and drops the old."
   },
   "serverSettings": {
     "publicUrl": "For exposing this server through a tunnel or reverse proxy, such as ngrok: the https origin remote clients reach it at. It replaces http://localhost:<port> as the issuer, so the metadata endpoints, protected resource metadata, WWW-Authenticate challenges, token iss, and the audiences the server accepts all use it. Origin only, with no path. The server still listens on 127.0.0.1 only. Changing it changes the issuer, so tokens issued before the change stop validating.",
@@ -27,7 +30,10 @@
     "cimdEnabled": "Accept a URL as client_id and fetch the client's metadata document from it (Client ID Metadata Documents). The server's metadata then advertises client_id_metadata_document_supported.",
     "dcrEnabled": "Serve POST /register so clients can register themselves (RFC 7591). The server's metadata then advertises a registration_endpoint.",
     "mcpEnabled": "Serve a minimal MCP server at /mcp (Streamable HTTP) protected by this server's tokens, so an MCP client can run the whole OAuth flow against it. Its protected resource metadata is served at /.well-known/oauth-protected-resource/mcp, and the root form then describes /mcp instead of /resource.",
-    "cimdAllowHttp": "Also accept http:// client ID URLs when the host is localhost, 127.0.0.1, or [::1], for testing a client on this machine. On by default for new servers, so documents this app serves locally work. The specification requires https."
+    "cimdAllowHttp": "Also accept http:// client ID URLs when the host is localhost, 127.0.0.1, or [::1], for testing a client on this machine. On by default for new servers, so documents this app serves locally work. The specification requires https.",
+    "oidcEnabled": "Make this server an OpenID Provider. It serves OpenID discovery at /.well-known/openid-configuration and its public keys at /jwks (also advertised as jwks_uri), accepts the openid scope, returns an ID token from the code flow and refreshes when the scope includes openid, and signs every token with the keys below. When off, tokens are HS256 JWTs signed with a secret only the server knows, and a request with the openid scope is refused with invalid_scope. Keys are created at each start, so a restart also tests how verifiers handle an unknown kid.",
+    "rsaSigning": "Publish an RS256 (RSA 2048) key in the JWKS and sign with it. It is the default for clients that name no id_token_signed_response_alg or name one this server does not have.",
+    "mlDsaSigning": "Publish an ML-DSA-65 key (FIPS 204, post-quantum; JWK key type AKP) in the JWKS and sign with it. A client gets it by registering id_token_signed_response_alg \"ML-DSA-65\" through /register or in its client metadata document. With both keys on, the JWKS holds both, so you can move clients to ML-DSA one at a time."
   },
   "serverUser": {
     "username": "The name the user signs in with on the login page. Leading and trailing spaces are removed.",
@@ -67,7 +73,9 @@
     "clientMetadataDocument": "The document to host at the client ID URL. The redirect URI is this app's callback URL and the client is public (token_endpoint_auth_method none), so authorization uses PKCE and no secret is sent.",
     "verifyDocument": "Fetches the client ID URL and applies the rules this app's server uses: no redirects, a size limit, a matching client_id, listed redirect URIs, and no shared secret. It also checks that this app's callback URL is listed. A locally served document is generated instead of fetched.",
     "registerClient": "Sends a registration request to the discovered registration endpoint with this configuration's name, this app's callback URL, the authorization code and refresh token grants, the chosen auth method, and the scopes. On success the client ID, and the secret if one was issued, are filled in here; save to keep them. Pull metadata first to discover the endpoint.",
-    "registrationResponse": "The status, headers, and body the registration endpoint returned. Errors carry an RFC 7591 error code and description."
+    "registrationResponse": "The status, headers, and body the registration endpoint returned. Errors carry an RFC 7591 error code and description.",
+    "signingAlg": "The id_token_signed_response_alg this client asks for, sent in its registration request or metadata document. The list holds the algorithms the server's metadata advertises (id_token_signing_alg_values_supported); pull metadata to fill it. Server default sends nothing.",
+    "verifyToken": "Finds the issuer's jwks_uri through its metadata, fetches the JWKS, and checks the newest access token (and the ID token, when the response has one): the signature against the key named by its kid, the iss claim, and expiry. HMAC-signed tokens cannot be checked this way."
   },
   "controlMcp": {
     "enabled": "Lets AI tools on this computer, such as Claude Code, read your servers, client configurations and recent results. Secrets are hidden. They can change or run things only if you allow it below. The server listens on 127.0.0.1 only and needs an access key. It is separate from the /mcp endpoint of your OAuth servers.",

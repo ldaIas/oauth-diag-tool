@@ -15,6 +15,9 @@ export interface SettingsEdit {
   cimdAllowHttp: boolean;
   mcpEnabled: boolean;
   publicUrl: string;
+  oidcEnabled: boolean;
+  rsaSigning: boolean;
+  mlDsaSigning: boolean;
 }
 
 export type ServerSettings = ServerSettingsInput;
@@ -29,6 +32,7 @@ export interface SettingsErrors {
   redirectUrlOverride?: string;
   accessTokenExpiry?: string;
   refreshTokenExpiry?: string;
+  signing?: string;
 }
 
 /** Whole integers only (optionally signed); anything else, including "", yields the fallback. */
@@ -82,6 +86,9 @@ export function validateSettings(edit: SettingsEdit): SettingsErrors {
   if (refresh !== undefined) {
     errors.refreshTokenExpiry = refresh;
   }
+  if (edit.oidcEnabled && !edit.rsaSigning && !edit.mlDsaSigning) {
+    errors.signing = "Turn on at least one signing algorithm";
+  }
   return errors;
 }
 
@@ -101,6 +108,9 @@ export function settingsChanged(edit: SettingsEdit, server: ServerConfig): boole
     edit.dcrEnabled !== saved.dcrEnabled ||
     edit.cimdAllowHttp !== saved.cimdAllowHttp ||
     edit.mcpEnabled !== saved.mcpEnabled ||
+    edit.oidcEnabled !== saved.oidcEnabled ||
+    edit.rsaSigning !== saved.rsaSigning ||
+    edit.mlDsaSigning !== saved.mlDsaSigning ||
     (normalizePublicUrl(edit.publicUrl) ?? edit.publicUrl.trim()) !== saved.publicUrl
   );
 }
@@ -116,6 +126,9 @@ export function settingsEditFor(server: ServerConfig): SettingsEdit {
     cimdAllowHttp: server.cimdAllowHttp,
     mcpEnabled: server.mcpEnabled,
     publicUrl: server.publicUrl,
+    oidcEnabled: server.oidcEnabled,
+    rsaSigning: server.rsaSigning,
+    mlDsaSigning: server.mlDsaSigning,
   };
 }
 
@@ -130,5 +143,8 @@ export function toServerSettings(edit: SettingsEdit): ServerSettings {
     cimdAllowHttp: edit.cimdAllowHttp,
     mcpEnabled: edit.mcpEnabled,
     publicUrl: normalizePublicUrl(edit.publicUrl) ?? edit.publicUrl.trim(),
+    oidcEnabled: edit.oidcEnabled,
+    rsaSigning: edit.rsaSigning,
+    mlDsaSigning: edit.mlDsaSigning,
   };
 }

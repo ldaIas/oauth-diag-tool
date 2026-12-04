@@ -12,7 +12,7 @@ import { matchesSearch } from "../lib/search";
 import { toolRunText } from "../lib/toolRuns";
 import type { ParsedClientConfig } from "../lib/types";
 import { useAppState } from "../state";
-import { AuthorizeButtons, AuthResponseView, MetadataStateView, ProbeStateView, VerifyStateView } from "./AuthResults";
+import { AuthorizeButtons, AuthResponseView, MetadataStateView, ProbeStateView, TokenVerifyStateView, VerifyStateView } from "./AuthResults";
 import { ClientMetadataDocumentView } from "./ClientMetadataDocumentView";
 import { HelpTip } from "./HelpTip";
 import { CardToggle, chevron, Detail, SearchBox } from "./shared";
@@ -94,6 +94,8 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
   const verifyExpanded = ui.isExpanded("verify", config.id);
   const documentExpanded = ui.isExpanded("document", config.id);
   const accessToken = ui.accessToken(config.id);
+  const tokenVerifyState = ui.tokenVerifyState(config.id);
+  const tokenVerifyExpanded = ui.isExpanded("verifyToken", config.id);
   const toolRun = ui.toolRun(config.id);
   const previousTokenResponse = ui.previousTokenResponse(config.id);
   const previousTokenExpanded = ui.isExpanded("lastToken", config.id);
@@ -180,6 +182,18 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
               <HelpTip text={helpText("clientConfig.probeMcp")} />
             </span>
           )}
+          {accessToken !== null && (
+            <span>
+              <button
+                className="btn-server-control btn-authorize"
+                disabled={tokenVerifyState.kind === "loading"}
+                onClick={() => void ui.verifyToken(config.id)}
+              >
+                {tokenVerifyState.kind === "loading" ? "Verifying..." : "Verify Token"}
+              </button>
+              <HelpTip text={helpText("clientConfig.verifyToken")} />
+            </span>
+          )}
           <button className="btn-import" onClick={onEdit}>
             Edit
           </button>
@@ -206,6 +220,7 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
         {config.registrationMode === "dcr" && (
           <Detail label="Auth Method" value={config.tokenAuthMethod} help="clientConfig.tokenAuthMethod" />
         )}
+        {config.signingAlg !== "" && <Detail label="Signing Alg" value={config.signingAlg} help="clientConfig.signingAlg" />}
         {isAuthCode && callbackUrl !== "" && (
           <Detail label="Callback URL" value={callbackUrl} help="clientConfig.callbackUrl" />
         )}
@@ -239,7 +254,13 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
             {documentExpanded && callbackUrl !== "" && (
               <div className="metadata-section-content">
                 <ClientMetadataDocumentView
-                  subject={{ clientId: config.clientId, name: config.name, redirectUri: callbackUrl, scopes: config.scopes }}
+                  subject={{
+                    clientId: config.clientId,
+                    name: config.name,
+                    redirectUri: callbackUrl,
+                    scopes: config.scopes,
+                    signingAlg: config.signingAlg,
+                  }}
                 />
               </div>
             )}
@@ -321,6 +342,17 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
             <HelpTip text={helpText("clientConfig.probeResult")} />
           </span>
           {probeExpanded && <ProbeStateView state={probeState} />}
+        </div>
+      )}
+      {tokenVerifyState.kind !== "idle" && (
+        <div className="results-section">
+          <span className="label-with-help">
+            <span className="expandable-toggle" onClick={() => ui.toggleSection("verifyToken", config.id)}>
+              {`${chevron(tokenVerifyExpanded)} Token Verification`}
+            </span>
+            <HelpTip text={helpText("clientConfig.verifyToken")} />
+          </span>
+          {tokenVerifyExpanded && <TokenVerifyStateView state={tokenVerifyState} />}
         </div>
       )}
     </div>

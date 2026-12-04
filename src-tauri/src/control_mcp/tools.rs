@@ -239,6 +239,17 @@ const WRITE_TOOLS: &[WriteTool] = &[
         idempotent: true,
     },
     WriteTool {
+        name: "rotate_server_keys",
+        title: "Rotate a local OpenID Provider's signing keys",
+        description: "Makes new signing keys for a running server with OpenID Connect on. New tokens are signed with them; the \
+                      old keys stay in the JWKS until the tokens they signed have expired, so those keep verifying. With a \
+                      public URL it waits for the user's approval.",
+        properties: server_id,
+        required: &["serverId"],
+        destructive: false,
+        idempotent: false,
+    },
+    WriteTool {
         name: "create_client_config",
         title: "Create a client configuration",
         description: "Creates an OAuth client configuration. It sends nothing until it is run. For a local \
@@ -327,6 +338,16 @@ const RUN_TOOLS: &[RunTool] = &[
         required: &["configId"],
         destructive: false,
     },
+    RunTool {
+        name: "verify_token",
+        title: "Verify a configuration's access token",
+        description: "Checks the newest access token against the keys its issuer publishes: finds jwks_uri in the issuer's \
+                      metadata, fetches the JWKS, and checks the signature, iss and exp. The token is not sent anywhere. Each \
+                      new address waits for the user's approval, as for discover.",
+        properties: config_id,
+        required: &["configId"],
+        destructive: false,
+    },
 ];
 
 fn as_map(given: Option<&Value>) -> Result<Map<String, Value>, ToolError> {
@@ -348,6 +369,7 @@ fn run_change(tool: &RunTool, given: Option<&Value>) -> Result<Change, ToolError
         "call_resource" => Operation::CallResource { config_id: config()? },
         "probe_mcp" => Operation::ProbeMcp { config_id: config()? },
         "verify_client_document" => Operation::VerifyDocument { config_id: config()? },
+        "verify_token" => Operation::VerifyToken { config_id: config()?, found: None },
         other => return Err(ToolError::Internal(format!("{other} has no implementation"))),
     }))
 }
@@ -401,6 +423,7 @@ fn write_change(tool: &WriteTool, given: Option<&Value>) -> Result<Change, ToolE
         "start_server" => Change::StartServer { id: args.required_id("serverId")? },
         "stop_server" => Change::StopServer { id: args.required_id("serverId")? },
         "restart_server" => Change::RestartServer { id: args.required_id("serverId")? },
+        "rotate_server_keys" => Change::RotateServerKeys { id: args.required_id("serverId")? },
         "create_client_config" => Change::CreateConfig { patch: Box::new(args.config()?) },
         "update_client_config" => Change::UpdateConfig { id: args.required_id("configId")?, patch: Box::new(args.config()?) },
         other => return Err(ToolError::Internal(format!("{other} has no implementation"))),

@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 
 use crate::cimd::{self, ClientIdKind};
 use crate::dcr::ClientRegistration;
+use crate::jws;
 use crate::oauth_server;
 use crate::request_log::RequestLog;
 
@@ -61,6 +62,8 @@ pub struct OAuthClient {
     pub redirect_uris: Vec<String>,
     pub token_endpoint_auth_method: String,
     pub registration: Registration,
+    /// The algorithm a dynamic client registered for its tokens; empty for the server's default.
+    pub id_token_signed_response_alg: String,
 }
 
 #[derive(Serialize, specta::Type)]
@@ -106,6 +109,14 @@ pub struct ServerConfig {
     pub mcp_enabled: bool,
     /// Origin clients reach the server through (a tunnel or proxy); empty when not set
     pub public_url: String,
+    /// Act as an OpenID Provider: discovery, JWKS, ID tokens, asymmetrically signed tokens
+    pub oidc_enabled: bool,
+    /// Publish an RS256 key and sign with it (OpenID Connect only)
+    pub rsa_signing: bool,
+    /// Publish an ML-DSA-65 key and sign with it (OpenID Connect only)
+    pub ml_dsa_signing: bool,
+    /// The keys a running OpenID Provider publishes; empty otherwise
+    pub signing_keys: Vec<jws::PublishedKey>,
 }
 
 impl ServerConfig {
@@ -120,6 +131,9 @@ impl ServerConfig {
             cimd_allow_http: self.cimd_allow_http,
             mcp_enabled: self.mcp_enabled,
             public_url: self.public_url.clone(),
+            oidc_enabled: self.oidc_enabled,
+            rsa_signing: self.rsa_signing,
+            ml_dsa_signing: self.ml_dsa_signing,
         }
     }
 }
@@ -139,6 +153,12 @@ pub struct ServerSettingsInput {
     pub mcp_enabled: bool,
     /// An http(s) origin that replaces `http://localhost:<port>` as the issuer; empty when not set
     pub public_url: String,
+    /// Act as an OpenID Provider. Off, access tokens are HS256 with a secret only the server knows.
+    pub oidc_enabled: bool,
+    /// With OpenID Connect, at least one of the two signing algorithms is on. A client's
+    /// `id_token_signed_response_alg` picks between them; RS256 is the default.
+    pub rsa_signing: bool,
+    pub ml_dsa_signing: bool,
 }
 
 struct RunningServer {
@@ -147,7 +167,12 @@ struct RunningServer {
     port: u16,
     /// The settings this instance started with; saved changes do not reach it.
     applied: ServerSettingsInput,
+    /// An OpenID Provider's keys, which can be rotated while it runs
+    keys: Option<Arc<jws::KeyRing>>,
 }
+
+/// Matches the expiry leeway of token verification.
+const KEY_RETIRE_LEEWAY_SECS: i64 = 60;
 
 pub struct RunningServers {
     servers: HashMap<i64, RunningServer>,
@@ -174,6 +199,18 @@ impl RunningServers {
     /// Whether a running server listens on the port.
     pub fn has_port(&self, port: u16) -> bool {
         self.servers.values().any(|server| server.port == port && !server.handle.is_finished())
+    }
+
+    /// A running OpenID Provider's keys, and how long a rotated key stays published: as long
+    /// as the tokens it signed are valid, with the leeway verifiers allow.
+    pub fn key_ring(&self, id: i64) -> Result<(Arc<jws::KeyRing>, i64), String> {
+        let server = self.servers.get(&id).ok_or_else(|| "Start the server to rotate its keys".to_string())?;
+        let keys = server
+            .keys
+            .clone()
+            .ok_or_else(|| "This server signs with HMAC, which has no keys to rotate: turn on OpenID Connect and restart it".to_string())?;
+        let retire_after = server.applied.access_token_expiry.clamp(0, MAX_TOKEN_EXPIRY_SECS) + KEY_RETIRE_LEEWAY_SECS;
+        Ok((keys, retire_after))
     }
 
     /// The public URL a running server started with.
@@ -224,7 +261,7 @@ pub fn create(conn: &Connection, config_name: &str, auth_server_url: &str, token
 pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<ServerConfig>, String> {
     log::info!("get_server_configs called");
     let mut stmt = conn
-        .prepare("SELECT id, config_name, auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url FROM server_configs")
+        .prepare("SELECT id, config_name, auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url, oidc_enabled, rsa_signing, ml_dsa_signing FROM server_configs")
         .map_err(|e| {
             log::error!("failed to prepare query: {}", e);
             e.to_string()
@@ -255,6 +292,10 @@ pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<Server
                 cimd_allow_http: row.get::<_, i64>(10)? != 0,
                 mcp_enabled: row.get::<_, i64>(11)? != 0,
                 public_url,
+                oidc_enabled: row.get::<_, i64>(13)? != 0,
+                rsa_signing: row.get::<_, i64>(14)? != 0,
+                ml_dsa_signing: row.get::<_, i64>(15)? != 0,
+                signing_keys: Vec::new(),
             })
         })
         .map_err(|e| e.to_string())?
@@ -262,7 +303,7 @@ pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<Server
         .map_err(|e| e.to_string())?;
 
     let mut client_stmt = conn
-        .prepare("SELECT id, client_id, client_secret, auth_server_id, client_name, redirect_uris, token_endpoint_auth_method, registration FROM auth_server_clients WHERE auth_server_id = ?1 ORDER BY id ASC")
+        .prepare("SELECT id, client_id, client_secret, auth_server_id, client_name, redirect_uris, token_endpoint_auth_method, registration, id_token_signed_response_alg FROM auth_server_clients WHERE auth_server_id = ?1 ORDER BY id ASC")
         .map_err(|e| {
             log::error!("failed to prepare client query: {}", e);
             e.to_string()
@@ -290,9 +331,12 @@ pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<Server
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         server.running = running.is_running(&server.id);
-        if let Some(applied) = running.servers.get(&server.id).map(|s| &s.applied) {
-            server.restart_required = *applied != server.settings();
-            server.mcp_active = applied.mcp_enabled;
+        if let Some(instance) = running.servers.get(&server.id) {
+            server.restart_required = instance.applied != server.settings();
+            server.mcp_active = instance.applied.mcp_enabled;
+            if let Some(keys) = &instance.keys {
+                server.signing_keys = keys.published(chrono::Utc::now().timestamp());
+            }
         }
         let clients = client_stmt
             .query_map(rusqlite::params![server.id], |row| {
@@ -307,6 +351,7 @@ pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<Server
                     redirect_uris: serde_json::from_str(&redirect_uris).unwrap_or_default(),
                     token_endpoint_auth_method: row.get(6)?,
                     registration: Registration::from_db(&registration),
+                    id_token_signed_response_alg: row.get(8)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -363,6 +408,22 @@ pub fn add_client(conn: &Connection, auth_server_id: i64) -> Result<i64, String>
     Ok(conn.last_insert_rowid())
 }
 
+/// Sets the algorithm the server signs this client's tokens with; empty for the server's
+/// default. An algorithm whose key is off when the server runs falls back to the default too.
+pub fn set_client_signing_alg(conn: &Connection, id: i64, alg: &str) -> Result<(), String> {
+    if !alg.is_empty() && jws::Algorithm::from_name(alg).is_none() {
+        return Err(format!("Unsupported signing algorithm \"{}\"; use RS256 or ML-DSA-65", alg));
+    }
+    log::info!("set_client_signing_alg: id={}, alg={}", id, alg);
+    let changed = conn
+        .execute("UPDATE auth_server_clients SET id_token_signed_response_alg = ?1 WHERE id = ?2", rusqlite::params![alg, id])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err(format!("There is no client with id {}", id));
+    }
+    Ok(())
+}
+
 /// Credentials issued by a dynamic registration.
 pub struct RegisteredClient {
     pub client_id: String,
@@ -382,8 +443,8 @@ pub fn add_dynamic_client(
     let redirect_uris = serde_json::to_string(&registration.redirect_uris).map_err(|e| e.to_string())?;
 
     conn.execute(
-        "INSERT INTO auth_server_clients (client_id, client_secret, auth_server_id, client_name, redirect_uris, token_endpoint_auth_method, registration)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO auth_server_clients (client_id, client_secret, auth_server_id, client_name, redirect_uris, token_endpoint_auth_method, registration, id_token_signed_response_alg)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         rusqlite::params![
             client_id,
             client_secret.as_deref().unwrap_or(""),
@@ -392,6 +453,7 @@ pub fn add_dynamic_client(
             redirect_uris,
             registration.token_endpoint_auth_method,
             Registration::Dynamic.as_db(),
+            registration.id_token_signed_response_alg.as_deref().unwrap_or(""),
         ],
     )
     .map_err(|e| {
@@ -591,8 +653,11 @@ pub fn update_settings(conn: &Connection, id: i64, settings: &ServerSettingsInpu
     let public_url = normalize_public_url(&settings.public_url)?;
     validate_expiry("Access token expiry", settings.access_token_expiry)?;
     validate_expiry("Refresh token expiry", settings.refresh_token_expiry)?;
+    if settings.oidc_enabled && !settings.rsa_signing && !settings.ml_dsa_signing {
+        return Err("An OpenID Connect server needs at least one signing algorithm: turn on RS256 or ML-DSA-65".to_string());
+    }
     log::info!(
-        "update_server_settings: id={}, redirect_override={}, access_expiry={}, refresh_expiry={}, user_based={}, cimd={}, dcr={}, cimd_allow_http={}, mcp={}, public_url={}",
+        "update_server_settings: id={}, redirect_override={}, access_expiry={}, refresh_expiry={}, user_based={}, cimd={}, dcr={}, cimd_allow_http={}, mcp={}, public_url={}, oidc={}, rsa={}, ml_dsa={}",
         id,
         redirect_url_override,
         settings.access_token_expiry,
@@ -602,11 +667,15 @@ pub fn update_settings(conn: &Connection, id: i64, settings: &ServerSettingsInpu
         settings.dcr_enabled,
         settings.cimd_allow_http,
         settings.mcp_enabled,
-        public_url
+        public_url,
+        settings.oidc_enabled,
+        settings.rsa_signing,
+        settings.ml_dsa_signing
     );
     conn.execute(
         "UPDATE server_configs SET redirect_url_override = ?1, access_token_expiry = ?2, refresh_token_expiry = ?3, user_based = ?4,
-         cimd_enabled = ?5, dcr_enabled = ?6, cimd_allow_http = ?7, mcp_enabled = ?8, public_url = ?9 WHERE id = ?10",
+         cimd_enabled = ?5, dcr_enabled = ?6, cimd_allow_http = ?7, mcp_enabled = ?8, public_url = ?9,
+         oidc_enabled = ?10, rsa_signing = ?11, ml_dsa_signing = ?12 WHERE id = ?13",
         rusqlite::params![
             redirect_url_override,
             settings.access_token_expiry,
@@ -617,6 +686,9 @@ pub fn update_settings(conn: &Connection, id: i64, settings: &ServerSettingsInpu
             settings.cimd_allow_http as i64,
             settings.mcp_enabled as i64,
             public_url,
+            settings.oidc_enabled as i64,
+            settings.rsa_signing as i64,
+            settings.ml_dsa_signing as i64,
             id
         ],
     )
@@ -643,44 +715,48 @@ pub fn start(
         return Err("Server is already running".to_string());
     }
 
-    let (auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url) = {
-        let mut stmt = conn
-            .prepare("SELECT auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url FROM server_configs WHERE id = ?1")
-            .map_err(|e| e.to_string())?;
-        stmt.query_row(rusqlite::params![id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)? != 0,
-                row.get::<_, i64>(6)? != 0,
-                row.get::<_, i64>(7)? != 0,
-                row.get::<_, i64>(8)? != 0,
-                row.get::<_, i64>(9)? != 0,
-                row.get::<_, String>(10)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?
-    };
+    let (auth_server_url, token_url, applied) = conn
+        .query_row(
+            "SELECT auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url, oidc_enabled, rsa_signing, ml_dsa_signing FROM server_configs WHERE id = ?1",
+            rusqlite::params![id],
+            |row| {
+                let flag = |index: usize| row.get::<_, i64>(index).map(|value| value != 0);
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    ServerSettingsInput {
+                        redirect_url_override: row.get(2)?,
+                        access_token_expiry: row.get(3)?,
+                        refresh_token_expiry: row.get(4)?,
+                        user_based: flag(5)?,
+                        cimd_enabled: flag(6)?,
+                        dcr_enabled: flag(7)?,
+                        cimd_allow_http: flag(8)?,
+                        mcp_enabled: flag(9)?,
+                        public_url: row.get(10)?,
+                        oidc_enabled: flag(11)?,
+                        rsa_signing: flag(12)?,
+                        ml_dsa_signing: flag(13)?,
+                    },
+                ))
+            },
+        )
+        .map_err(|e| e.to_string())?;
 
     let port = extract_port(&auth_server_url)?;
-    let applied = ServerSettingsInput {
-        redirect_url_override: redirect_url_override.clone(),
-        access_token_expiry,
-        refresh_token_expiry,
-        user_based,
-        cimd_enabled,
-        dcr_enabled,
-        cimd_allow_http,
-        mcp_enabled,
-        public_url: public_url.clone(),
+    let key_ring = if applied.oidc_enabled {
+        Some(Arc::new(jws::KeyRing::generate(applied.rsa_signing, applied.ml_dsa_signing)?))
+    } else {
+        None
     };
-
-    // Generate a random signing key for JWT tokens
-    let mut rng = rand::thread_rng();
-    let signing_key: Vec<u8> = (0..32).map(|_| rng.gen::<u8>()).collect();
+    let keys = if let Some(ring) = &key_ring {
+        oauth_server::TokenKeys::Asymmetric(Arc::clone(ring))
+    } else {
+        let mut rng = rand::thread_rng();
+        oauth_server::TokenKeys::Hmac((0..32).map(|_| rng.gen::<u8>()).collect())
+    };
+    let redirect_url_override = applied.redirect_url_override.clone();
+    let public_url = applied.public_url.clone();
 
     let server_state = oauth_server::ServerState {
         db: Arc::clone(db),
@@ -692,16 +768,16 @@ pub fn start(
         refresh_tokens: Arc::new(Mutex::new(HashMap::new())),
         redirect_url_override: if redirect_url_override.is_empty() { None } else { Some(redirect_url_override) },
         // Rows saved before expiries were validated can hold values outside the range.
-        access_token_expiry: access_token_expiry.clamp(0, MAX_TOKEN_EXPIRY_SECS) as u64,
-        refresh_token_expiry: refresh_token_expiry.clamp(0, MAX_TOKEN_EXPIRY_SECS) as u64,
-        user_based,
-        cimd_enabled,
-        dcr_enabled,
-        cimd_allow_http,
-        mcp_enabled,
+        access_token_expiry: applied.access_token_expiry.clamp(0, MAX_TOKEN_EXPIRY_SECS) as u64,
+        refresh_token_expiry: applied.refresh_token_expiry.clamp(0, MAX_TOKEN_EXPIRY_SECS) as u64,
+        user_based: applied.user_based,
+        cimd_enabled: applied.cimd_enabled,
+        dcr_enabled: applied.dcr_enabled,
+        cimd_allow_http: applied.cimd_allow_http,
+        mcp_enabled: applied.mcp_enabled,
         cimd_cache: Default::default(),
         http: crate::cimd::http_client(),
-        signing_key,
+        keys,
         app_handle,
         request_log: request_log.clone(),
     };
@@ -726,7 +802,7 @@ pub fn start(
         }
     });
 
-    running.servers.insert(id, RunningServer { handle, shutdown_tx, port, applied });
+    running.servers.insert(id, RunningServer { handle, shutdown_tx, port, applied, keys: key_ring });
     log::info!("server started on port {}", port);
     Ok(())
 }
@@ -865,13 +941,46 @@ mod tests {
             cimd_allow_http: false,
             mcp_enabled: false,
             public_url: String::new(),
+            oidc_enabled: false,
+            rsa_signing: true,
+            ml_dsa_signing: false,
         }
     }
 
     fn insert_running(running: &mut RunningServers, id: i64, port: u16, applied: ServerSettingsInput) {
         let handle = running.handle().spawn(async {});
         let (shutdown_tx, _) = oneshot::channel();
-        running.servers.insert(id, RunningServer { handle, shutdown_tx, port, applied });
+        running.servers.insert(id, RunningServer { handle, shutdown_tx, port, applied, keys: None });
+    }
+
+    #[test]
+    fn a_clients_signing_algorithm_can_be_set_and_cleared() {
+        let conn = db::open_test_connection();
+        let running = test_runtime();
+        let server = create(&conn, "s", "http://localhost:9500", "http://localhost:9500/token").unwrap();
+        let client = add_client(&conn, server).unwrap();
+        let alg = |conn: &Connection| get_all(conn, &running).unwrap()[0].clients[0].id_token_signed_response_alg.clone();
+        set_client_signing_alg(&conn, client, "ML-DSA-65").unwrap();
+        assert_eq!(alg(&conn), "ML-DSA-65");
+        set_client_signing_alg(&conn, client, "").unwrap();
+        assert_eq!(alg(&conn), "");
+        assert!(set_client_signing_alg(&conn, client, "HS256").is_err_and(|e| e.contains("Unsupported")));
+        assert!(set_client_signing_alg(&conn, client + 1, "RS256").is_err_and(|e| e.contains("no client")));
+    }
+
+    #[test]
+    fn keys_rotate_only_on_a_running_openid_provider() {
+        let mut running = test_runtime();
+        assert!(running.key_ring(1).is_err_and(|e| e.contains("Start the server")));
+        insert_running(&mut running, 1, 9501, settings("", 600, 0, false));
+        assert!(running.key_ring(1).is_err());
+        let handle = running.handle().spawn(async {});
+        let (shutdown_tx, _) = oneshot::channel();
+        let keys = crate::jws::test_keys::both();
+        running.servers.insert(2, RunningServer { handle, shutdown_tx, port: 9502, applied: settings("", 600, 0, false), keys: Some(keys.clone()) });
+        let (ring, retire_after) = running.key_ring(2).unwrap();
+        assert!(Arc::ptr_eq(&ring, &keys));
+        assert_eq!(retire_after, 600 + KEY_RETIRE_LEEWAY_SECS);
     }
 
     #[test]
@@ -1121,6 +1230,7 @@ mod tests {
             response_types: vec!["code".to_string()],
             token_endpoint_auth_method: method.to_string(),
             scope: None,
+            id_token_signed_response_alg: None,
         }
     }
 

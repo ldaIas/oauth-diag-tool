@@ -14,17 +14,17 @@ describe("clientMetadataDocument", () => {
   });
 
   test("omits scope when none are set", () => {
-    const doc = clientMetadataDocument({ clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "" });
+    const doc = clientMetadataDocument({ clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "", signingAlg: "" });
     expect("scope" in doc).toBe(false);
   });
 
   test("always declares a public client", () => {
-    const doc = clientMetadataDocument({ clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "a" });
+    const doc = clientMetadataDocument({ clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "a", signingAlg: "" });
     expect(doc["token_endpoint_auth_method"]).toBe("none");
   });
 
   test("formats as indented JSON that parses back to the document", () => {
-    const subject = { clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "a b" };
+    const subject = { clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "a b", signingAlg: "" };
     const text = formatClientMetadataDocument(subject);
     expect(text).toContain('\n  "client_id": "https://c.test/m"');
     expect(JSON.parse(text)).toEqual(clientMetadataDocument(subject));

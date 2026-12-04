@@ -23,6 +23,8 @@ pub struct ClientRegistration {
     pub response_types: Vec<String>,
     pub token_endpoint_auth_method: String,
     pub scope: Option<String>,
+    /// OpenID Connect Dynamic Client Registration; the server checks it against its keys.
+    pub id_token_signed_response_alg: Option<String>,
 }
 
 impl ClientRegistration {
@@ -124,6 +126,12 @@ pub fn validate_registration(body: &Value) -> Result<ClientRegistration, Registr
         Some(_) => return Err(invalid_metadata("scope must be a string")),
     };
 
+    let id_token_signed_response_alg = match object.get("id_token_signed_response_alg") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(alg)) => Some(alg.clone()),
+        Some(_) => return Err(invalid_metadata("id_token_signed_response_alg must be a string")),
+    };
+
     Ok(ClientRegistration {
         client_name,
         redirect_uris,
@@ -131,6 +139,7 @@ pub fn validate_registration(body: &Value) -> Result<ClientRegistration, Registr
         response_types,
         token_endpoint_auth_method,
         scope,
+        id_token_signed_response_alg,
     })
 }
 

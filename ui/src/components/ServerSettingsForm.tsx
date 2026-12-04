@@ -97,6 +97,35 @@ export function ServerSettingsForm({ edit, saved, changed, changedByTool, onRelo
         <span className="detail-label">MCP endpoint</span>
         <HelpTip text={helpText("serverSettings.mcpEnabled")} />
       </label>
+      <label className="settings-checkbox">
+        <input type="checkbox" checked={edit.oidcEnabled} onChange={(e) => onEdit({ oidcEnabled: e.target.checked })} />
+        <span className="detail-label">OpenID Connect</span>
+        <HelpTip text={helpText("serverSettings.oidcEnabled")} />
+      </label>
+      <div className="settings-hint">
+        When off, access tokens are HS256 JWTs that only this server can verify, and the openid scope is refused.
+      </div>
+      <label className="settings-checkbox settings-checkbox-nested">
+        <input
+          type="checkbox"
+          checked={edit.rsaSigning}
+          disabled={!edit.oidcEnabled}
+          onChange={(e) => onEdit({ rsaSigning: e.target.checked })}
+        />
+        <span className="detail-label">RS256 signing key</span>
+        <HelpTip text={helpText("serverSettings.rsaSigning")} />
+      </label>
+      <label className="settings-checkbox settings-checkbox-nested">
+        <input
+          type="checkbox"
+          checked={edit.mlDsaSigning}
+          disabled={!edit.oidcEnabled}
+          onChange={(e) => onEdit({ mlDsaSigning: e.target.checked })}
+        />
+        <span className="detail-label">ML-DSA-65 signing key (post-quantum)</span>
+        <HelpTip text={helpText("serverSettings.mlDsaSigning")} />
+      </label>
+      {errors.signing !== undefined && <span className="form-error">{errors.signing}</span>}
       <div className="settings-actions">
         {changed && <span className="settings-unsaved-label">Unsaved changes</span>}
         {saved && !changed && <span className="settings-saved-label">{"\u{2713} Saved"}</span>}

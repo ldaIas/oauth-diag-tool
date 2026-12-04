@@ -6,10 +6,12 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	createServerConfig: (configName: string, authServerUrl: string, tokenUrl: string) => typedError<null, string>(__TAURI_INVOKE("create_server_config", { configName, authServerUrl, tokenUrl })),
-	getServerConfigs: () => typedError<ServerConfig[], string>(__TAURI_INVOKE("get_server_configs")),
+	getServerConfigs: () => typedError<ServerConfig_Serialize[], string>(__TAURI_INVOKE("get_server_configs")),
 	deleteServerConfig: (id: number) => typedError<null, string>(__TAURI_INVOKE("delete_server_config", { id })),
 	addClientToServer: (authServerId: number) => typedError<null, string>(__TAURI_INVOKE("add_client_to_server", { authServerId })),
 	deleteClient: (id: number) => typedError<null, string>(__TAURI_INVOKE("delete_client", { id })),
+	setServerClientSigningAlg: (id: number, alg: string) => typedError<null, string>(__TAURI_INVOKE("set_server_client_signing_alg", { id, alg })),
+	rotateServerKeys: (id: number) => typedError<null, string>(__TAURI_INVOKE("rotate_server_keys", { id })),
 	getClientConfigs: () => typedError<ClientConfig[], string>(__TAURI_INVOKE("get_client_configs")),
 	createClientConfig: (config: ClientConfigInput) => typedError<null, string>(__TAURI_INVOKE("create_client_config", { config })),
 	updateClientConfig: (id: number, config: ClientConfigInput) => typedError<null, string>(__TAURI_INVOKE("update_client_config", { id, config })),
@@ -28,8 +30,9 @@ export const commands = {
 	fetchServerMetadata: (issuerUrl: string, resourceUrl: string, resourceKind: ResourceKind) => typedError<ServerMetadataResponse, DiscoveryFailure>(__TAURI_INVOKE("fetch_server_metadata", { issuerUrl, resourceUrl, resourceKind })),
 	callResource: (id: number, accessToken: string) => typedError<AuthResponse, string>(__TAURI_INVOKE("call_resource", { id, accessToken })),
 	probeMcp: (id: number, accessToken: string) => typedError<ProbeReport, string>(__TAURI_INVOKE("probe_mcp", { id, accessToken })),
-	registerClient: (registrationEndpoint: string, clientName: string, scopes: string, tokenAuthMethod: TokenAuthMethod) => typedError<AuthResponse, string>(__TAURI_INVOKE("register_client", { registrationEndpoint, clientName, scopes, tokenAuthMethod })),
+	registerClient: (registrationEndpoint: string, clientName: string, scopes: string, tokenAuthMethod: TokenAuthMethod, signingAlg: string) => typedError<AuthResponse, string>(__TAURI_INVOKE("register_client", { registrationEndpoint, clientName, scopes, tokenAuthMethod, signingAlg })),
 	verifyClientDocument: (id: number) => typedError<CheckResult[], string>(__TAURI_INVOKE("verify_client_document", { id })),
+	verifyToken: (id: number, token: string) => typedError<CheckResult[], string>(__TAURI_INVOKE("verify_token", { id, token })),
 	getControlMcpStatus: () => typedError<ControlMcpStatus, string>(__TAURI_INVOKE("get_control_mcp_status")),
 	setControlMcpEnabled: (enabled: boolean) => typedError<ControlMcpChange_Serialize, string>(__TAURI_INVOKE("set_control_mcp_enabled", { enabled })),
 	setControlMcpPort: (port: number) => typedError<ControlMcpStatus, string>(__TAURI_INVOKE("set_control_mcp_port", { port })),
@@ -166,6 +169,10 @@ export type ClientConfig = {
 	mcpUrl: string,
 	/**  With both URLs set, whether tokens are requested for the MCP URL. */
 	tokenForMcp: boolean,
+	/**  The `id_token_signed_response_alg` a DCR registration or CIMD document asks for; empty for none. */
+	signingAlg: string,
+	/**  Space-separated `id_token_signing_alg_values_supported` from discovery. */
+	signingAlgsSupported: string,
 };
 
 /**  Field payload shared by the create and update client-config commands. */
@@ -193,6 +200,10 @@ export type ClientConfigInput = {
 	mcpUrl: string,
 	/**  With both URLs set, whether tokens are requested for the MCP URL. */
 	tokenForMcp: boolean,
+	/**  The `id_token_signed_response_alg` a DCR registration or CIMD document asks for; empty for none. */
+	signingAlg: string,
+	/**  Space-separated `id_token_signing_alg_values_supported` from discovery. */
+	signingAlgsSupported: string,
 };
 
 /**  Emitted each time a client metadata document is fetched (cache hits do not emit). */
@@ -290,7 +301,7 @@ export type EntryKind = "clientRequest" |
 /**  An operation failed without a request that shows why. */
 "failure";
 
-export type FlowKind = "authorize" | "refresh" | "resource" | "mcpProbe" | "verifyDocument" | "discovery" | "registration" | 
+export type FlowKind = "authorize" | "refresh" | "resource" | "mcpProbe" | "verifyDocument" | "verifyToken" | "discovery" | "registration" | 
 /**  Requests to one of the app's servers that belong to no operation of the app. */
 "inbound";
 
@@ -397,6 +408,8 @@ export type OAuthClient = {
 	redirectUris: string[],
 	tokenEndpointAuthMethod: string,
 	registration: Registration,
+	/**  The algorithm a dynamic client registered for its tokens; empty for the server's default. */
+	idTokenSignedResponseAlg: string,
 };
 
 export type ProbeReport = {
@@ -444,8 +457,29 @@ export type PromptChange_Serialize = {
 	isChange: boolean,
 };
 
+/**  One published key, as the server card lists it. */
+export type PublishedKey = PublishedKey_Serialize | PublishedKey_Deserialize;
+
+/**  One published key, as the server card lists it. */
+export type PublishedKey_Deserialize = {
+	kid: string,
+	alg: string,
+	/**  Unix seconds when a retired key leaves the JWKS; None for a key that signs new tokens. */
+	retiredUntil?: number | null,
+};
+
+/**  One published key, as the server card lists it. */
+export type PublishedKey_Serialize = {
+	kid: string,
+	alg: string,
+	/**  Unix seconds when a retired key leaves the JWKS; None for a key that signs new tokens. */
+	retiredUntil: number | null,
+};
+
 /**  What a request is for, where its URL does not say. */
-export type Purpose = "challenge" | "resourceMetadata" | "serverMetadata" | "mcpInitialize" | "mcpInitialized" | "mcpToolsList";
+export type Purpose = "challenge" | "resourceMetadata" | "serverMetadata" | 
+/**  A JWK Set fetched to verify a token */
+"jwks" | "mcpInitialize" | "mcpInitialized" | "mcpToolsList";
 
 /**  How a client came to exist on a server. */
 export type Registration = 
@@ -513,14 +547,16 @@ export type ResourceAccessInfo_Serialize = {
 /**  What kind of endpoint discovery starts from, which decides how it is probed. */
 export type ResourceKind = "resource" | "mcp";
 
-export type RunKind = "login" | "refresh" | "callResource" | "probeMcp" | "verifyDocument" | "discover";
+export type RunKind = "login" | "refresh" | "callResource" | "probeMcp" | "verifyDocument" | "verifyToken" | "discover";
 
 /**  Emitted when a client registers through `/register` so the UI can reload its client list. */
 export type ServerClientsChanged = {
 	serverId: number,
 };
 
-export type ServerConfig = {
+export type ServerConfig = ServerConfig_Serialize | ServerConfig_Deserialize;
+
+export type ServerConfig_Deserialize = {
 	id: number,
 	configName: string,
 	authServerUrl: string,
@@ -551,6 +587,55 @@ export type ServerConfig = {
 	mcpEnabled: boolean,
 	/**  Origin clients reach the server through (a tunnel or proxy); empty when not set */
 	publicUrl: string,
+	/**  Act as an OpenID Provider: discovery, JWKS, ID tokens, asymmetrically signed tokens */
+	oidcEnabled: boolean,
+	/**  Publish an RS256 key and sign with it (OpenID Connect only) */
+	rsaSigning: boolean,
+	/**  Publish an ML-DSA-65 key and sign with it (OpenID Connect only) */
+	mlDsaSigning: boolean,
+	/**  The keys a running OpenID Provider publishes; empty otherwise */
+	signingKeys: PublishedKey_Deserialize[],
+};
+
+export type ServerConfig_Serialize = {
+	id: number,
+	configName: string,
+	authServerUrl: string,
+	tokenUrl: string,
+	/**  Port derived from auth_server_url; 0 when the URL cannot be parsed */
+	port: number,
+	/**  The issuer the saved settings advertise: `public_url` when set, else the loopback URL */
+	issuerUrl: string,
+	running: boolean,
+	/**  Running with settings that differ from the saved ones, which apply at the next start */
+	restartRequired: boolean,
+	/**  Running with the `/mcp` endpoint on; the saved `mcp_enabled` may not be applied yet */
+	mcpActive: boolean,
+	clients: OAuthClient[],
+	redirectUrlOverride: string,
+	accessTokenExpiry: number,
+	refreshTokenExpiry: number,
+	/**  When true, the authorize endpoint requires signing in as one of `users` */
+	userBased: boolean,
+	users: ServerUser[],
+	/**  Accept URL client IDs whose metadata document is fetched from the URL */
+	cimdEnabled: boolean,
+	/**  Serve `POST /register` */
+	dcrEnabled: boolean,
+	/**  Allow `http://` client ID URLs on loopback hosts */
+	cimdAllowHttp: boolean,
+	/**  Serve the `/mcp` endpoint and its protected resource metadata */
+	mcpEnabled: boolean,
+	/**  Origin clients reach the server through (a tunnel or proxy); empty when not set */
+	publicUrl: string,
+	/**  Act as an OpenID Provider: discovery, JWKS, ID tokens, asymmetrically signed tokens */
+	oidcEnabled: boolean,
+	/**  Publish an RS256 key and sign with it (OpenID Connect only) */
+	rsaSigning: boolean,
+	/**  Publish an ML-DSA-65 key and sign with it (OpenID Connect only) */
+	mlDsaSigning: boolean,
+	/**  The keys a running OpenID Provider publishes; empty otherwise */
+	signingKeys: PublishedKey_Serialize[],
 };
 
 export type ServerMetadataResponse = {
@@ -572,6 +657,10 @@ export type ServerMetadataResponse = {
 	scopesSupported: string,
 	/**  The `scope` parameter of the resource's challenge; empty when it sent none. */
 	challengeScope: string,
+	/**  Where the server publishes its public keys; empty when it advertises none. */
+	jwksUri: string,
+	/**  Space-separated algorithms an OpenID Provider signs ID tokens with. */
+	idTokenSigningAlgValuesSupported: string,
 	trace: DiscoveryStep[],
 };
 
@@ -588,6 +677,14 @@ export type ServerSettingsInput = {
 	mcpEnabled: boolean,
 	/**  An http(s) origin that replaces `http://localhost:<port>` as the issuer; empty when not set */
 	publicUrl: string,
+	/**  Act as an OpenID Provider. Off, access tokens are HS256 with a secret only the server knows. */
+	oidcEnabled: boolean,
+	/**
+	 *  With OpenID Connect, at least one of the two signing algorithms is on. A client's
+	 *  `id_token_signed_response_alg` picks between them; RS256 is the default.
+	 */
+	rsaSigning: boolean,
+	mlDsaSigning: boolean,
 };
 
 export type ServerUser = {

@@ -144,7 +144,7 @@ impl Shared {
                 ControlMcpNotice::ClientConfig { config_id: *id, tokens_cleared: *tokens_cleared }
             }
             (Some(Target::Run(_)), _) => return,
-            (None, Change::RestartServer { id }) => ControlMcpNotice::Server { server_id: *id },
+            (None, Change::RestartServer { id } | Change::RotateServerKeys { id }) => ControlMcpNotice::Server { server_id: *id },
             (None, _) => return,
         };
         self.listener.notify(notice);

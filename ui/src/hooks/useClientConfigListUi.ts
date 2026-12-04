@@ -13,7 +13,7 @@ import {
   type ServerMetadataResponse,
   type ToolRunOutcome,
 } from "../bindings";
-import { findAccessToken } from "../lib/accessToken";
+import { findAccessToken, findIdToken } from "../lib/accessToken";
 import { extractRefreshToken, toAuthOutcome, type AuthOutcome } from "../lib/authResult";
 import { mergeMetadata, type MetadataSource } from "../lib/clientConfigForm";
 import { toggleDisabled, toggleMember, withMember } from "../lib/collections";
@@ -51,6 +51,13 @@ export type VerifyState =
   | { kind: "done"; checks: CheckResult[] }
   | { kind: "error"; error: string };
 
+/** The checks of each token in the newest token response. */
+export type TokenVerifyState =
+  | { kind: "idle" }
+  | { kind: "loading" }
+  | { kind: "done"; tokens: { label: string; checks: CheckResult[] }[] }
+  | { kind: "error"; error: string };
+
 export type ExpandableSection =
   | "results"
   | "resource"
@@ -60,6 +67,7 @@ export type ExpandableSection =
   | "refreshParams"
   | "metadata"
   | "verify"
+  | "verifyToken"
   | "document"
   | "lastToken";
 
@@ -98,6 +106,7 @@ export interface ClientConfigListUi {
   resourceState(configId: number): ResourceState;
   probeState(configId: number): ProbeState;
   verifyState(configId: number): VerifyState;
+  tokenVerifyState(configId: number): TokenVerifyState;
   /** The newest login or test an AI tool ran with this config. */
   toolRun(configId: number): ToolRun | null;
   isExpanded(section: ExpandableSection, configId: number): boolean;
@@ -111,6 +120,8 @@ export interface ClientConfigListUi {
   callResource(configId: number, accessToken: string): Promise<void>;
   probeMcp(configId: number, accessToken: string): Promise<void>;
   verifyDocument(configId: number): Promise<void>;
+  /** Verifies the access token and, when the response has one, the ID token against the issuer's JWKS. */
+  verifyToken(configId: number): Promise<void>;
 }
 
 const NO_EXPANDED: Record<ExpandableSection, ReadonlySet<number>> = {
@@ -122,6 +133,7 @@ const NO_EXPANDED: Record<ExpandableSection, ReadonlySet<number>> = {
   refreshParams: new Set(),
   metadata: new Set(),
   verify: new Set(),
+  verifyToken: new Set(),
   document: new Set(),
   lastToken: new Set(),
 };
@@ -143,6 +155,7 @@ export function useClientConfigListUi(): ClientConfigListUi {
   const [resourceStates, setResourceStates] = useState<Readonly<Record<number, ResourceState>>>({});
   const [probeStates, setProbeStates] = useState<Readonly<Record<number, ProbeState>>>({});
   const [verifyStates, setVerifyStates] = useState<Readonly<Record<number, VerifyState>>>({});
+  const [tokenVerifyStates, setTokenVerifyStates] = useState<Readonly<Record<number, TokenVerifyState>>>({});
   const [expanded, setExpanded] = useState(NO_EXPANDED);
   const [toolRuns, setToolRuns] = useState<ToolRuns>({});
   const [search, setSearch] = useState("");
@@ -174,6 +187,10 @@ export function useClientConfigListUi(): ClientConfigListUi {
     setVerifyStates((prev) => ({ ...prev, [configId]: state }));
   }
 
+  function setTokenVerifyState(configId: number, state: TokenVerifyState) {
+    setTokenVerifyStates((prev) => ({ ...prev, [configId]: state }));
+  }
+
   function expand(section: ExpandableSection, configId: number) {
     setExpanded((prev) => ({ ...prev, [section]: withMember(prev[section], configId) }));
   }
@@ -197,6 +214,7 @@ export function useClientConfigListUi(): ClientConfigListUi {
       // These results describe the previous token.
       setResourceState(configId, IDLE);
       setProbeState(configId, IDLE);
+      setTokenVerifyState(configId, IDLE);
     }
     // The backend persists the token itself; this only keeps the Refresh Token button in sync without a reload.
     const refreshToken = extractRefreshToken(outcome.response.body);
@@ -230,6 +248,10 @@ export function useClientConfigListUi(): ClientConfigListUi {
         setVerifyState(configId, { kind: "loading" });
         expand("verify", configId);
         break;
+      case "verifyToken":
+        setTokenVerifyState(configId, { kind: "loading" });
+        expand("verifyToken", configId);
+        break;
       case "discover":
         break;
       default: {
@@ -261,6 +283,13 @@ export function useClientConfigListUi(): ClientConfigListUi {
         break;
       case "verifyDocument":
         setVerifyState(configId, outcome.kind === "checks" ? { kind: "done", checks: outcome.checks } : endedState(outcome));
+        break;
+      case "verifyToken":
+        // AI tools check only the access token.
+        setTokenVerifyState(
+          configId,
+          outcome.kind === "checks" ? { kind: "done", tokens: [{ label: "Access token", checks: outcome.checks }] } : endedState(outcome),
+        );
         break;
       case "discover":
         break;
@@ -309,6 +338,7 @@ export function useClientConfigListUi(): ClientConfigListUi {
     resourceState: (configId) => resourceStates[configId] ?? IDLE,
     probeState: (configId) => probeStates[configId] ?? IDLE,
     verifyState: (configId) => verifyStates[configId] ?? IDLE,
+    tokenVerifyState: (configId) => tokenVerifyStates[configId] ?? IDLE,
     toolRun: (configId) => toolRuns[configId] ?? null,
     isExpanded: (section, configId) => expanded[section].has(configId),
     toggleSection(section, configId) {
@@ -355,6 +385,30 @@ export function useClientConfigListUi(): ClientConfigListUi {
       expand("verify", configId);
       const outcome = await api.verifyClientDocument(configId);
       setVerifyState(configId, outcome.kind === "failure" ? { kind: "error", error: outcome.error } : { kind: "done", checks: outcome.checks });
+    },
+    async verifyToken(configId) {
+      const response = currentToken(configId);
+      const accessToken = response === undefined ? null : findAccessToken(response.body);
+      if (response === undefined || accessToken === null) {
+        return;
+      }
+      const idToken = findIdToken(response.body);
+      const tokens = [
+        { label: "Access token", token: accessToken },
+        ...(idToken === null ? [] : [{ label: "ID token", token: idToken }]),
+      ];
+      setTokenVerifyState(configId, { kind: "loading" });
+      expand("verifyToken", configId);
+      const results = [];
+      for (const { label, token } of tokens) {
+        const outcome = await api.verifyToken(configId, token);
+        if (outcome.kind === "failure") {
+          setTokenVerifyState(configId, { kind: "error", error: outcome.error });
+          return;
+        }
+        results.push({ label, checks: outcome.checks });
+      }
+      setTokenVerifyState(configId, { kind: "done", tokens: results });
     },
   };
 }
