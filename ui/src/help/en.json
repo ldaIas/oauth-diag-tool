@@ -70,7 +70,8 @@
     "registrationResponse": "The status, headers, and body the registration endpoint returned. Errors carry an RFC 7591 error code and description."
   },
   "controlMcp": {
-    "enabled": "Lets AI tools on this computer, such as Claude Code, read your servers, client configurations and recent results. They cannot change anything, and secrets are hidden. The server listens on 127.0.0.1 only and needs an access key. It is separate from the /mcp endpoint of your OAuth servers.",
+    "enabled": "Lets AI tools on this computer, such as Claude Code, read your servers, client configurations and recent results. Secrets are hidden. They can change things only if you allow it below. The server listens on 127.0.0.1 only and needs an access key. It is separate from the /mcp endpoint of your OAuth servers.",
+    "accessMode": "Read-only: AI tools can look but not change anything. Full control: they can also create and change client configurations, and create, change, start and stop local servers. They can never delete things, run logins or read secrets. A change that could send saved secrets somewhere new, or open a server to others, waits for your approval. Switching back to read-only takes effect at once and cancels anything waiting.",
     "port": "The local port AI tools connect to. After changing it, set up your AI tools again.",
     "setupCommand": "Run it in a terminal to connect Claude Code. The command contains the access key, which then stays in your shell history and in Claude Code's settings. If the server is already set up there, run \"claude mcp remove oauth-diag-tool\" first."
   },

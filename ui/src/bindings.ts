@@ -34,17 +34,57 @@ export const commands = {
 	setControlMcpEnabled: (enabled: boolean) => typedError<ControlMcpChange_Serialize, string>(__TAURI_INVOKE("set_control_mcp_enabled", { enabled })),
 	setControlMcpPort: (port: number) => typedError<ControlMcpStatus, string>(__TAURI_INVOKE("set_control_mcp_port", { port })),
 	replaceControlMcpKey: () => typedError<ControlMcpChange_Serialize, string>(__TAURI_INVOKE("replace_control_mcp_key")),
+	setControlMcpAccessMode: (accessMode: AccessMode) => typedError<ControlMcpStatus, string>(__TAURI_INVOKE("set_control_mcp_access_mode", { accessMode })),
+	getWaitingApprovals: () => typedError<WaitingApproval_Serialize[], string>(__TAURI_INVOKE("get_waiting_approvals")),
+	approveChange: (id: number) => typedError<null, string>(__TAURI_INVOKE("approve_change", { id })),
+	denyChange: (id: number) => typedError<null, string>(__TAURI_INVOKE("deny_change", { id })),
 };
 
 /** Events */
 export const events = {
 	clientMetadataFetched: makeEvent<ClientMetadataFetched_Serialize, ClientMetadataFetched_Deserialize>("client-metadata-fetched"),
+	controlMcpNotice: makeEvent<ControlMcpNotice, ControlMcpNotice>("control-mcp-notice"),
 	resourceAccess: makeEvent<ResourceAccessInfo_Serialize, ResourceAccessInfo_Deserialize>("resource-access"),
 	serverClientsChanged: makeEvent<ServerClientsChanged, ServerClientsChanged>("server-clients-changed"),
 	serverUsersChanged: makeEvent<ServerUsersChanged, ServerUsersChanged>("server-users-changed"),
 };
 
 /* Types */
+/**  What AI tools may do. */
+export type AccessMode = "readOnly" | "fullControl";
+
+/**
+ *  What the dialog shows. The app writes all of it, apart from values, which are made harmless
+ *  by [`display`].
+ */
+export type ApprovalPrompt = ApprovalPrompt_Serialize | ApprovalPrompt_Deserialize;
+
+/**
+ *  What the dialog shows. The app writes all of it, apart from values, which are made harmless
+ *  by [`display`].
+ */
+export type ApprovalPrompt_Deserialize = {
+	title: string,
+	/**  Why the user is asked. */
+	reasons: string[],
+	changes: PromptChange_Deserialize[],
+	/**  What else to know before deciding. */
+	notes: string[],
+};
+
+/**
+ *  What the dialog shows. The app writes all of it, apart from values, which are made harmless
+ *  by [`display`].
+ */
+export type ApprovalPrompt_Serialize = {
+	title: string,
+	/**  Why the user is asked. */
+	reasons: string[],
+	changes: PromptChange_Serialize[],
+	/**  What else to know before deciding. */
+	notes: string[],
+};
+
 export type AuthResponse = {
 	statusCode: number,
 	headers: ([string, string])[],
@@ -160,6 +200,9 @@ export type ControlMcpChange_Serialize = {
 	newKey: string | null,
 };
 
+/**  What changed through the control MCP server, for the UI. */
+export type ControlMcpNotice = { kind: "server"; serverId: number } | { kind: "clientConfig"; configId: number; tokensCleared: boolean } | { kind: "approvals" };
+
 export type ControlMcpRun = { state: "stopped" } | { state: "running" } | 
 /**  Turned on, but not listening. */
 { state: "failed"; error: string };
@@ -168,6 +211,7 @@ export type ControlMcpStatus = {
 	enabled: boolean,
 	port: number,
 	hasKey: boolean,
+	accessMode: AccessMode,
 	run: ControlMcpRun,
 };
 
@@ -218,6 +262,24 @@ export type ProbeStep = {
 	ok: boolean,
 	/**  Why the step failed, or empty */
 	problem: string,
+};
+
+export type PromptChange = PromptChange_Serialize | PromptChange_Deserialize;
+
+export type PromptChange_Deserialize = {
+	label: string,
+	before: string,
+	after: string,
+	/**  Scheme, host and port of a new URL, as the app will understand it. */
+	destination?: string | null,
+};
+
+export type PromptChange_Serialize = {
+	label: string,
+	before: string,
+	after: string,
+	/**  Scheme, host and port of a new URL, as the app will understand it. */
+	destination: string | null,
 };
 
 /**  How a client came to exist on a server. */
@@ -349,6 +411,23 @@ export type ServerUsersChanged = {
 
 /**  The `token_endpoint_auth_method` a DCR client registers with. */
 export type TokenAuthMethod = "none" | "client_secret_basic" | "client_secret_post";
+
+/**  A waiting change, for the app's dialog. */
+export type WaitingApproval = WaitingApproval_Serialize | WaitingApproval_Deserialize;
+
+/**  A waiting change, for the app's dialog. */
+export type WaitingApproval_Deserialize = {
+	id: number,
+	prompt: ApprovalPrompt_Deserialize,
+	expiresInSeconds: number,
+};
+
+/**  A waiting change, for the app's dialog. */
+export type WaitingApproval_Serialize = {
+	id: number,
+	prompt: ApprovalPrompt_Serialize,
+	expiresInSeconds: number,
+};
 
 /* Tauri Specta runtime */
 async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {

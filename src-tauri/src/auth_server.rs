@@ -19,7 +19,7 @@ use crate::dcr::ClientRegistration;
 use crate::oauth_server;
 
 /// Ten years; keeps `now + expiry` far from overflow and the value exact in JavaScript.
-const MAX_TOKEN_EXPIRY_SECS: i64 = 315_360_000;
+pub(crate) const MAX_TOKEN_EXPIRY_SECS: i64 = 315_360_000;
 
 /// How a client came to exist on a server.
 #[derive(Serialize, specta::Type, Clone, Copy, PartialEq, Debug)]
@@ -105,7 +105,7 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    fn settings(&self) -> ServerSettingsInput {
+    pub fn settings(&self) -> ServerSettingsInput {
         ServerSettingsInput {
             redirect_url_override: self.redirect_url_override.clone(),
             access_token_expiry: self.access_token_expiry,
@@ -165,6 +165,11 @@ impl RunningServers {
 
     pub fn is_running(&self, id: &i64) -> bool {
         self.servers.contains_key(id)
+    }
+
+    /// The public URL a running server started with.
+    pub fn applied_public_url(&self, id: i64) -> Option<&str> {
+        self.servers.get(&id).map(|server| server.applied.public_url.as_str())
     }
 }
 
@@ -535,7 +540,7 @@ fn validate_redirect_override(value: &str) -> Result<(), String> {
 /// The public URL as stored: empty, or an http(s) origin with no trailing slash. A path
 /// is rejected because RFC 8414 and RFC 9728 insert the well-known segment between the host
 /// and the path, which a proxy forwarding a path prefix to this server cannot serve.
-fn normalize_public_url(value: &str) -> Result<String, String> {
+pub(crate) fn normalize_public_url(value: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {
         return Ok(String::new());
@@ -805,7 +810,7 @@ pub fn local_cimd_problem(conn: &Connection, running: &RunningServers, port: u16
     Ok(cimd_problem(&name, applied, CimdAccess { enabled, allow_http }, client_id))
 }
 
-fn extract_port(url: &str) -> Result<u16, String> {
+pub(crate) fn extract_port(url: &str) -> Result<u16, String> {
     let rest = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))

@@ -40,6 +40,7 @@ describe("stateLabel", () => {
     enabled: true,
     port: 5767,
     hasKey: true,
+    accessMode: "readOnly",
     run: { state: "running" },
     ...patch,
   });

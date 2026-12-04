@@ -154,6 +154,11 @@ impl Viewer {
         cut(self.redactor.text(raw), MAX_TEXT)
     }
 
+    /// A message the app wrote, which may quote its data. Not cut, so that lists stay whole.
+    pub fn message(&self, raw: &str) -> String {
+        self.redactor.text(raw)
+    }
+
     /// Keeps scheme, host, port and path. Credentials, the fragment and unknown query values
     /// are hidden, because a secret can have any name there.
     pub fn url(&self, raw: &str) -> String {

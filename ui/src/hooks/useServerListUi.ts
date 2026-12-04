@@ -13,6 +13,7 @@ import {
   type AddUserDraft,
   type UserEdit,
 } from "../lib/serverUsers";
+import { countOf } from "../lib/toolChanges";
 import { useAppState } from "../state";
 
 const SAVED_FLASH_MS = 2000;
@@ -31,6 +32,10 @@ export interface ServerListUi {
   toggleSettings(serverId: number): void;
   editSettings(serverId: number, patch: Partial<SettingsEdit>): void;
   saveSettings(serverId: number): Promise<void>;
+  /** Whether an AI tool changed the server since its draft was made. */
+  settingsChangedByTool(serverId: number): boolean;
+  /** Replaces the draft with the stored values. */
+  reloadSettings(serverId: number): void;
   addClient(serverId: number): void;
   expandedUsers: ReadonlySet<number>;
   /** Open add-user forms by server id; a present entry means the form is shown. */
@@ -94,18 +99,24 @@ function useFlashSet(): [ReadonlySet<number>, (id: number) => void] {
  * expansion survive while the create form replaces the list.
  */
 export function useServerListUi(): ServerListUi {
-  const { servers, api } = useAppState();
+  const { servers, api, toolChanges } = useAppState();
   const [search, setSearch] = useState("");
   const [expandedCards, setExpandedCards] = useState<ReadonlySet<number>>(new Set());
   const [expandedClients, setExpandedClients] = useState<ReadonlySet<number>>(new Set());
   const [expandedSettings, setExpandedSettings] = useState<ReadonlySet<number>>(new Set());
   const [settingsEdits, setSettingsEdits] = useState<Readonly<Record<number, SettingsEdit>>>({});
+  // How often AI tools had changed each server when its draft was made.
+  const [toolChangesSeen, setToolChangesSeen] = useState<Readonly<Record<number, number>>>({});
   const [savedSettings, flashSettingsSaved] = useFlashSet();
   const [savedUsers, flashUserSaved] = useFlashSet();
   const [expandedUsers, setExpandedUsers] = useState<ReadonlySet<number>>(new Set());
   const [addUserDrafts, setAddUserDrafts] = useState<Readonly<Record<number, AddUserDraft>>>({});
   const [addUserErrors, setAddUserErrors] = useState<Readonly<Record<number, string>>>({});
   const [userEdits, setUserEdits] = useState<Readonly<Record<number, UserEdit>>>({});
+
+  function markToolChangesSeen(serverId: number) {
+    setToolChangesSeen((prev) => ({ ...prev, [serverId]: countOf(toolChanges.servers, serverId) }));
+  }
 
   return {
     search,
@@ -124,6 +135,7 @@ export function useServerListUi(): ServerListUi {
     toggleSettings(serverId) {
       const expanding = !expandedSettings.has(serverId);
       const server = servers.find((s) => s.id === serverId);
+      markToolChangesSeen(serverId);
       // Each expand starts from the server's stored values; collapsing discards the draft.
       setSettingsEdits((prev) => {
         if (!expanding) {
@@ -146,6 +158,15 @@ export function useServerListUi(): ServerListUi {
       }
       if (await api.updateServerSettings(serverId, toServerSettings(edit))) {
         flashSettingsSaved(serverId);
+        markToolChangesSeen(serverId);
+      }
+    },
+    settingsChangedByTool: (serverId) => countOf(toolChanges.servers, serverId) !== countOf(toolChangesSeen, serverId),
+    reloadSettings(serverId) {
+      const server = servers.find((s) => s.id === serverId);
+      if (server !== undefined) {
+        setSettingsEdits((prev) => ({ ...prev, [serverId]: settingsEditFor(server) }));
+        markToolChangesSeen(serverId);
       }
     },
     addClient(serverId) {

@@ -17,6 +17,10 @@ export function confirmDelete(message: string): Promise<boolean> {
   return ask(message, "Confirm delete", "Delete");
 }
 
+export function confirmFullControl(message: string): Promise<boolean> {
+  return ask(message, "Allow full control", "Allow");
+}
+
 export function confirmReplaceKey(message: string): Promise<boolean> {
   return ask(message, "Replace access key", "Replace");
 }

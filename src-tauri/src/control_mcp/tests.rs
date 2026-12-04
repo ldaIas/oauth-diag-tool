@@ -1,7 +1,10 @@
 // Copyright 2026 Sam Sovereign
 // SPDX-License-Identifier: Apache-2.0
 
-//! End-to-end tests over real loopback HTTP.
+//! End-to-end tests over real loopback HTTP. Those of the tools that change something are in
+//! `tests/write.rs`.
+
+mod write;
 
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -11,7 +14,7 @@ use std::time::Duration;
 
 use super::settings::{self, Settings};
 use super::tools::MAX_OUTPUT_BYTES;
-use super::{ControlMcp, ControlMcpRun};
+use super::{AccessMode, ControlMcp, ControlMcpRun, Listener, ControlMcpNotice};
 use crate::actions::AppContext;
 use crate::auth_client::AuthResponse;
 use crate::auth_server::{self, RunningServers};
@@ -75,9 +78,24 @@ fn context() -> Arc<AppContext> {
     ))
 }
 
+/// Records the notices instead of showing them.
+#[derive(Default)]
+struct Notices(Mutex<Vec<ControlMcpNotice>>);
+
+impl Listener for Notices {
+    fn notify(&self, notice: ControlMcpNotice) {
+        self.0.lock().unwrap().push(notice);
+    }
+
+    fn app_handle(&self) -> Option<tauri::AppHandle> {
+        None
+    }
+}
+
 struct App {
     ctx: Arc<AppContext>,
     control: ControlMcp,
+    notices: Arc<Notices>,
     port: u16,
     key: String,
 }
@@ -85,10 +103,11 @@ struct App {
 impl App {
     fn stopped() -> Self {
         let ctx = context();
-        let control = ControlMcp::new(ctx.clone()).unwrap();
+        let notices = Arc::new(Notices::default());
+        let control = ControlMcp::new(ctx.clone(), notices.clone()).unwrap();
         let port = free_port();
         control.set_port(port).unwrap();
-        Self { ctx, control, port, key: String::new() }
+        Self { ctx, control, notices, port, key: String::new() }
     }
 
     fn started() -> Self {
@@ -726,7 +745,7 @@ fn it_starts_at_launch_only_when_enabled() {
     let ctx = context();
     let port = free_port();
     let launch = || {
-        let control = ControlMcp::new(ctx.clone()).unwrap();
+        let control = ControlMcp::new(ctx.clone(), Arc::new(Notices::default())).unwrap();
         control.start_if_enabled();
         control
     };
@@ -734,14 +753,14 @@ fn it_starts_at_launch_only_when_enabled() {
     assert!(!launch().status().unwrap().enabled, "off by default");
 
     let key_hash = Some(settings::hash_key("k"));
-    ctx.with_db(|conn| settings::save(conn, &Settings { enabled: true, port, key_hash })).unwrap();
+    ctx.with_db(|conn| settings::save(conn, &Settings { enabled: true, port, key_hash, ..Settings::default() })).unwrap();
     let control = launch();
     assert_eq!(control.status().unwrap().run, ControlMcpRun::Running);
-    let app = App { ctx: ctx.clone(), control, port, key: "k".to_string() };
+    let app = App { ctx: ctx.clone(), control, notices: Arc::default(), port, key: "k".to_string() };
     assert_eq!(app.status_with_key("k"), 200);
     app.control.stop();
 
-    ctx.with_db(|conn| settings::save(conn, &Settings { enabled: true, port, key_hash: None })).unwrap();
+    ctx.with_db(|conn| settings::save(conn, &Settings { enabled: true, port, ..Settings::default() })).unwrap();
     let control = launch();
     assert!(matches!(control.status().unwrap().run, ControlMcpRun::Failed { error } if error.contains("no access key")));
     assert!(is_free(port));

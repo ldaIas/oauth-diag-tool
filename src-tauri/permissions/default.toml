@@ -1,6 +1,6 @@
 [default]
 description = "Default app permissions - allows all custom commands"
-permissions = ["allow-create-server-config", "allow-get-server-configs", "allow-delete-server-config", "allow-add-client-to-server", "allow-delete-client", "allow-get-client-configs", "allow-create-client-config", "allow-update-client-config", "allow-delete-client-config", "allow-update-server-settings", "allow-add-user-to-server", "allow-update-user", "allow-delete-user", "allow-start-server", "allow-stop-server", "allow-restart-server", "allow-get-callback-url", "allow-authorize-client", "allow-refresh-token", "allow-cancel-authorization", "allow-fetch-server-metadata", "allow-call-resource", "allow-probe-mcp", "allow-register-client", "allow-verify-client-document", "allow-get-control-mcp-status", "allow-set-control-mcp-enabled", "allow-set-control-mcp-port", "allow-replace-control-mcp-key"]
+permissions = ["allow-create-server-config", "allow-get-server-configs", "allow-delete-server-config", "allow-add-client-to-server", "allow-delete-client", "allow-get-client-configs", "allow-create-client-config", "allow-update-client-config", "allow-delete-client-config", "allow-update-server-settings", "allow-add-user-to-server", "allow-update-user", "allow-delete-user", "allow-start-server", "allow-stop-server", "allow-restart-server", "allow-get-callback-url", "allow-authorize-client", "allow-refresh-token", "allow-cancel-authorization", "allow-fetch-server-metadata", "allow-call-resource", "allow-probe-mcp", "allow-register-client", "allow-verify-client-document", "allow-get-control-mcp-status", "allow-set-control-mcp-enabled", "allow-set-control-mcp-port", "allow-replace-control-mcp-key", "allow-set-control-mcp-access-mode", "allow-get-waiting-approvals", "allow-approve-change", "allow-deny-change"]
 
 [[permission]]
 identifier = "allow-create-server-config"
@@ -146,3 +146,23 @@ commands.allow = ["set_control_mcp_port"]
 identifier = "allow-replace-control-mcp-key"
 description = "Allow replacing the control MCP server's access key"
 commands.allow = ["replace_control_mcp_key"]
+
+[[permission]]
+identifier = "allow-set-control-mcp-access-mode"
+description = "Allow switching the control MCP server between read-only and full control"
+commands.allow = ["set_control_mcp_access_mode"]
+
+[[permission]]
+identifier = "allow-get-waiting-approvals"
+description = "Allow listing the changes from AI tools that wait for approval"
+commands.allow = ["get_waiting_approvals"]
+
+[[permission]]
+identifier = "allow-approve-change"
+description = "Allow approving a change from an AI tool"
+commands.allow = ["approve_change"]
+
+[[permission]]
+identifier = "allow-deny-change"
+description = "Allow denying a change from an AI tool"
+commands.allow = ["deny_change"]

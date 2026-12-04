@@ -1,13 +1,14 @@
 // Copyright 2026 Sam Sovereign
 // SPDX-License-Identifier: Apache-2.0
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AuthResponse, CheckResult, DiscoveryStep, ProbeReport, ServerMetadataResponse } from "../bindings";
 import { findAccessToken } from "../lib/accessToken";
 import { extractRefreshToken, type AuthOutcome } from "../lib/authResult";
 import { mergeMetadata, type MetadataSource } from "../lib/clientConfigForm";
 import { toggleDisabled, toggleMember, withMember } from "../lib/collections";
 import type { ParsedClientConfig } from "../lib/types";
+import { countOf } from "../lib/toolChanges";
 import { useAppState } from "../state";
 
 export type AuthState =
@@ -60,6 +61,12 @@ function outcomeToState(outcome: AuthOutcome): AuthState {
   return outcome.kind === "failure" ? { kind: "error", error: outcome.error } : { kind: "done", response: outcome.response };
 }
 
+interface IssuedToken {
+  response: AuthResponse;
+  /** How often AI tools had cleared the config's tokens when it arrived. */
+  clearings: number;
+}
+
 export interface ClientConfigListUi {
   search: string;
   setSearch(search: string): void;
@@ -106,9 +113,14 @@ const NO_EXPANDED: Record<ExpandableSection, ReadonlySet<number>> = {
  * in-flight auth and metadata results still land while the form replaces the list.
  */
 export function useClientConfigListUi(): ClientConfigListUi {
-  const { api, clientConfigs, patchClientConfig } = useAppState();
+  const { api, clientConfigs, toolChanges, patchClientConfig } = useAppState();
+  // Async results need the newest counts.
+  const latestToolChanges = useRef(toolChanges);
+  useEffect(() => {
+    latestToolChanges.current = toolChanges;
+  });
   const [authStates, setAuthStates] = useState<Readonly<Record<number, AuthState>>>({});
-  const [tokenResponses, setTokenResponses] = useState<Readonly<Record<number, AuthResponse>>>({});
+  const [tokenResponses, setTokenResponses] = useState<Readonly<Record<number, IssuedToken>>>({});
   const [metadataStates, setMetadataStates] = useState<Readonly<Record<number, MetadataState>>>({});
   const [resourceStates, setResourceStates] = useState<Readonly<Record<number, ResourceState>>>({});
   const [probeStates, setProbeStates] = useState<Readonly<Record<number, ProbeState>>>({});
@@ -116,6 +128,12 @@ export function useClientConfigListUi(): ClientConfigListUi {
   const [expanded, setExpanded] = useState(NO_EXPANDED);
   const [search, setSearch] = useState("");
   const [expandedCards, setExpandedCards] = useState<ReadonlySet<number>>(new Set());
+
+  /** The response with the newest token, unless an AI tool cleared the config's tokens since. */
+  function currentToken(configId: number): AuthResponse | undefined {
+    const issued = tokenResponses[configId];
+    return issued?.clearings === countOf(toolChanges.clearedTokens, configId) ? issued.response : undefined;
+  }
 
   function setAuthState(configId: number, state: AuthState) {
     setAuthStates((prev) => ({ ...prev, [configId]: state }));
@@ -155,7 +173,8 @@ export function useClientConfigListUi(): ClientConfigListUi {
       return;
     }
     if (findAccessToken(outcome.response.body) !== null) {
-      setTokenResponses((prev) => ({ ...prev, [configId]: outcome.response }));
+      const clearings = countOf(latestToolChanges.current.clearedTokens, configId);
+      setTokenResponses((prev) => ({ ...prev, [configId]: { response: outcome.response, clearings } }));
       // These results describe the previous token.
       setResourceState(configId, IDLE);
       setProbeState(configId, IDLE);
@@ -182,11 +201,11 @@ export function useClientConfigListUi(): ClientConfigListUi {
     },
     authState: (configId) => authStates[configId] ?? IDLE,
     accessToken(configId) {
-      const response = tokenResponses[configId];
+      const response = currentToken(configId);
       return response === undefined ? null : findAccessToken(response.body);
     },
     previousTokenResponse(configId) {
-      const response = tokenResponses[configId];
+      const response = currentToken(configId);
       const state = authStates[configId] ?? IDLE;
       const isCurrent = state.kind === "loading" || (state.kind === "done" && state.response === response);
       return response === undefined || isCurrent ? null : response;

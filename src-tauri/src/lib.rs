@@ -28,7 +28,8 @@ use tauri::Manager;
 
 use actions::AppContext;
 use auth_server::RunningServers;
-use control_mcp::{ControlMcp, ControlMcpChange, ControlMcpStatus};
+use control_mcp::{AccessMode, ControlMcp, ControlMcpChange, ControlMcpStatus, Listener, ControlMcpNotice, WaitingApproval};
+use tauri_specta::Event;
 
 #[tauri::command]
 #[specta::specta]
@@ -39,6 +40,9 @@ fn create_server_config(
     token_url: String,
 ) -> Result<(), String> {
     let conn = ctx.db.lock().map_err(|e| e.to_string())?;
+    if let Ok(port) = auth_server::extract_port(&auth_server_url) {
+        control_mcp::check_not_control_port(&conn, port)?;
+    }
     auth_server::create(&conn, &config_name, &auth_server_url, &token_url).map(|_| ())
 }
 
@@ -111,8 +115,7 @@ fn update_client_config(
     id: i64,
     config: auth_client::ClientConfigInput,
 ) -> Result<(), String> {
-    let conn = ctx.db.lock().map_err(|e| e.to_string())?;
-    auth_client::update(&conn, id, &config)
+    actions::update_client_config(&ctx, id, &config)
 }
 
 #[tauri::command]
@@ -299,6 +302,52 @@ fn replace_control_mcp_key(control: tauri::State<'_, ControlMcp>) -> Result<Cont
     control.replace_key()
 }
 
+#[tauri::command]
+#[specta::specta]
+fn set_control_mcp_access_mode(control: tauri::State<'_, ControlMcp>, access_mode: AccessMode) -> Result<ControlMcpStatus, String> {
+    control.set_access_mode(access_mode)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn get_waiting_approvals(control: tauri::State<'_, ControlMcp>) -> Result<Vec<WaitingApproval>, String> {
+    Ok(control.waiting_approvals())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn approve_change(control: tauri::State<'_, ControlMcp>, id: i64) -> Result<(), String> {
+    control.approve(id)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn deny_change(control: tauri::State<'_, ControlMcp>, id: i64) -> Result<(), String> {
+    control.deny(id)
+}
+
+/// Passes the control MCP server's notices to the windows.
+struct AppListener(tauri::AppHandle);
+
+impl Listener for AppListener {
+    fn notify(&self, notice: ControlMcpNotice) {
+        if notice == ControlMcpNotice::Approvals {
+            if let Some(window) = self.0.get_webview_window("main") {
+                let waiting = self.0.try_state::<ControlMcp>().is_some_and(|control| !control.waiting_approvals().is_empty());
+                let attention = waiting.then_some(tauri::UserAttentionType::Informational);
+                let _ = window.request_user_attention(attention);
+            }
+        }
+        if let Err(e) = notice.emit(&self.0) {
+            log::warn!("could not notify the UI: {}", e);
+        }
+    }
+
+    fn app_handle(&self) -> Option<tauri::AppHandle> {
+        Some(self.0.clone())
+    }
+}
+
 /// Single source for the command list and event types, shared by the invoke
 /// handler and the TypeScript bindings export.
 fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
@@ -333,12 +382,17 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             set_control_mcp_enabled,
             set_control_mcp_port,
             replace_control_mcp_key,
+            set_control_mcp_access_mode,
+            get_waiting_approvals,
+            approve_change,
+            deny_change,
         ])
         .events(tauri_specta::collect_events![
             oauth_server::ResourceAccessInfo,
             oauth_server::ServerUsersChanged,
             oauth_server::ServerClientsChanged,
-            oauth_server::ClientMetadataFetched
+            oauth_server::ClientMetadataFetched,
+            ControlMcpNotice
         ])
         // The only i64s crossing the bridge are SQLite row IDs and token expiries
         // in seconds, far below 2^53.
@@ -385,7 +439,7 @@ pub fn run() {
       let runtime = tokio::runtime::Runtime::new()
           .expect("failed to create tokio runtime");
       let ctx = Arc::new(AppContext::new(conn, RunningServers::new(runtime)));
-      let control = ControlMcp::new(ctx.clone())?;
+      let control = ControlMcp::new(ctx.clone(), Arc::new(AppListener(app.handle().clone())))?;
       control.start_if_enabled();
       app.manage(ctx);
       app.manage(control);
