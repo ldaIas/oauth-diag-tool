@@ -69,51 +69,9 @@ Client Configurations let you store and test OAuth client details against any OA
 
 ### Connecting AI Tools
 
-The app has a built-in MCP server that lets AI tools on your computer, such as Claude Code, look at your setup and help explain problems, for example why a login failed. It is off by default. Once on, AI tools can only look, unless you choose **full control**.
+The app has a built-in MCP server that lets AI tools on your computer, such as Claude Code, look at your setup and help explain problems. It is off by default and read-only unless you choose **full control**. Secrets stay hidden, and risky changes and browser logins wait for your approval in the app.
 
-**Turning it on:**
-1. Open the settings menu (top right) and turn on **MCP server for AI tools**.
-2. Choose **Copy setup command** and run it in a terminal. It looks like this:
-
-   ```bash
-   claude mcp add --transport http oauth-diag-tool http://127.0.0.1:5767/mcp --header "Authorization: Bearer <access key>"
-   ```
-
-The access key is shown only once; the app stores just a hash of it. If you lose it, use **Replace key**, which also stops the old key from working, then run `claude mcp remove oauth-diag-tool` and the new command. The key stays in your shell history and in the AI tool's settings, so treat both as private.
-
-Other MCP clients can connect to the same URL with the same `Authorization` header. The port can be changed in the settings menu. If another program is using it, the menu says so.
-
-**What AI tools can see:**
-- Servers: names, URLs, settings, whether they are running, the number of users, and their clients without secrets.
-- Client configurations: names, URLs, client IDs, scopes, and which parameters are sent. Extra parameter values are shown only for common harmless names such as `prompt`.
-- The newest results of logins, refreshes, resource calls, MCP probes, document checks, discovery, and registration, kept in memory until the app closes. This includes what outside servers sent back.
-
-**Full control:** in the settings menu you can let AI tools also change and run things. They can then create and change client configurations and local servers, add clients to local servers, start, stop and restart those servers, and run logins, token refreshes, resource calls, MCP probes, document checks and discovery. You can switch back to read-only at any time. It takes effect at once, cancels any login or test an AI tool started, and forgets what you approved. After switching, reconnect the AI tool if it does not notice its new tools.
-
-Some things wait until you approve them in the app:
-- Changes that could send a saved secret or token to a new URL, or send it where it was not sent before. An AI tool can avoid the wait by clearing the saved values instead.
-- Changes to the URLs of a configuration you sign in with, or to the grant type, if you made or edited that configuration.
-- Copying a local server's client secret into a configuration with URLs outside that server.
-- Setting a server's public URL or redirect URL override, changing any setting of a server that has a public URL, and starting a server in a way that newly exposes its public URL.
-- Creating a server on a local port that your saved configurations already send requests to.
-
-- Every login that opens your browser. Sign in only if you expected it.
-- Sending anything to a place for the first time: a token request, refresh, resource call, MCP probe or document check. The app asks once for each configuration and kind of request, and says which saved values are sent. It asks again when the configuration changes, the key is replaced, full control is switched off, the MCP server is turned off, or the app restarts.
-- Discovery at a new address, including every address it is pointed to on the way. Nothing is sent there before you approve.
-
-Requests that go only to a running local server of this app do not wait. Addresses on your own network or computer are pointed out. Link-local and cloud metadata addresses, such as 169.254.169.254, and the app's own ports for logins and AI tools can never be used.
-
-The app shows what would happen, with the address in large type. At most three requests wait at once, each for five minutes. An approval covers exactly what is shown. If the settings changed in the meantime, it is refused. Approving and denying is possible only in the app.
-
-**What they cannot see or do:**
-- Client secrets, tokens, authorization codes, passwords, user data, the app's server users, and signing keys. Credentials and unknown query values in URLs are hidden too.
-- They cannot delete anything or register clients, and they cannot cancel a login you started. In read-only mode they cannot change or run anything at all.
-
-A login or test that an AI tool runs shows up on the configuration's card. Its result appears there too, and you can cancel a running login with **Cancel**. Only one browser login runs at a time, whoever started it.
-
-Hiding works on known secrets, names, and typical shapes. Something secret that looks like ordinary text, such as a short password repeated in an error message or a token inside a URL path, can still be visible. Text from outside servers could also try to mislead an AI tool, so it is labelled as untrusted.
-
-The server listens on 127.0.0.1 only, requires the key for every request, and refuses requests from web pages.
+Turn it on in the settings menu (top right) and run the setup command shown there. The [guide to connecting AI tools](docs/mcp.md) explains the rest, including other clients, approvals, keeping the key safe, and troubleshooting.
 
 ## Development Setup
 

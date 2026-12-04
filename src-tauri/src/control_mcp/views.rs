@@ -391,22 +391,7 @@ impl Viewer {
 
     pub fn result_summary(&self, stored: &StoredResult) -> ResultSummary {
         let result = self.result(stored);
-        let (succeeded, http_status, error) = match &result.outcome {
-            StoredOutcome::Response { status_code, body, .. } => {
-                let error = body_error(&body.text);
-                ((200..300).contains(status_code) && error.is_none(), Some(*status_code), error)
-            }
-            StoredOutcome::Probe { steps, success, .. } => {
-                let failed = steps.iter().find(|step| !step.ok);
-                (*success, failed.map(|step| step.status), failed.map(|step| format!("{}: {}", step.method.text, step.problem.text)))
-            }
-            StoredOutcome::Checks { checks } => {
-                let failed = checks.iter().find(|check| !check.passed);
-                (failed.is_none(), None, failed.map(|check| check.message.text.clone()))
-            }
-            StoredOutcome::Discovery { .. } => (true, None, None),
-            StoredOutcome::Failed { error, .. } => (false, None, Some(error.text.clone())),
-        };
+        let (succeeded, http_status, error) = verdict(&result.outcome);
         ResultSummary {
             id: result.id,
             kind: result.kind,
@@ -417,6 +402,26 @@ impl Viewer {
             http_status,
             untrusted_error_summary: error.map(|error| cut(error, MAX_SUMMARY)),
         }
+    }
+}
+
+/// Whether it succeeded, the HTTP status and the error. The error can be text from outside.
+pub fn verdict(outcome: &StoredOutcome) -> (bool, Option<u16>, Option<String>) {
+    match outcome {
+        StoredOutcome::Response { status_code, body, .. } => {
+            let error = body_error(&body.text);
+            ((200..300).contains(status_code) && error.is_none(), Some(*status_code), error)
+        }
+        StoredOutcome::Probe { steps, success, .. } => {
+            let failed = steps.iter().find(|step| !step.ok);
+            (*success, failed.map(|step| step.status), failed.map(|step| format!("{}: {}", step.method.text, step.problem.text)))
+        }
+        StoredOutcome::Checks { checks } => {
+            let failed = checks.iter().find(|check| !check.passed);
+            (failed.is_none(), None, failed.map(|check| check.message.text.clone()))
+        }
+        StoredOutcome::Discovery { .. } => (true, None, None),
+        StoredOutcome::Failed { error, .. } => (false, None, Some(error.text.clone())),
     }
 }
 

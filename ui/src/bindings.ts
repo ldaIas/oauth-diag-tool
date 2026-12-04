@@ -38,6 +38,8 @@ export const commands = {
 	getWaitingApprovals: () => typedError<WaitingApproval_Serialize[], string>(__TAURI_INVOKE("get_waiting_approvals")),
 	approveChange: (id: number) => typedError<null, string>(__TAURI_INVOKE("approve_change", { id })),
 	denyChange: (id: number) => typedError<null, string>(__TAURI_INVOKE("deny_change", { id })),
+	getControlMcpActivity: () => typedError<ActivityEntry_Serialize[], string>(__TAURI_INVOKE("get_control_mcp_activity")),
+	clearControlMcpActivity: () => typedError<null, string>(__TAURI_INVOKE("clear_control_mcp_activity")),
 };
 
 /** Events */
@@ -52,6 +54,43 @@ export const events = {
 /* Types */
 /**  What AI tools may do. */
 export type AccessMode = "readOnly" | "fullControl";
+
+export type ActivityEntry = ActivityEntry_Serialize | ActivityEntry_Deserialize;
+
+export type ActivityEntry_Deserialize = {
+	id: number,
+	/**  Milliseconds since 1970. For repeated status questions, the newest one. */
+	at: number,
+	tool: string,
+	outcome: ActivityOutcome,
+	/**  The user approved it in the app. */
+	approved: boolean,
+	subject?: ActivitySubject | null,
+	/**  More than 1 only for repeated status questions. */
+	count: number,
+};
+
+export type ActivityEntry_Serialize = {
+	id: number,
+	/**  Milliseconds since 1970. For repeated status questions, the newest one. */
+	at: number,
+	tool: string,
+	outcome: ActivityOutcome,
+	/**  The user approved it in the app. */
+	approved: boolean,
+	subject: ActivitySubject | null,
+	/**  More than 1 only for repeated status questions. */
+	count: number,
+};
+
+export type ActivityOutcome = "ok" | 
+/**  Refused by the app, or it did not work. */
+"failed" | "running" | "waitingForApproval" | "denied" | "expired" | "cancelled";
+
+export type ActivitySubject = {
+	kind: SubjectKind,
+	name: string,
+};
 
 /**
  *  What the dialog shows. The app writes all of it, apart from values, which are made harmless
@@ -202,6 +241,8 @@ export type ControlMcpChange_Serialize = {
 
 /**  What changed through the control MCP server, for the UI. */
 export type ControlMcpNotice = { kind: "server"; serverId: number } | { kind: "clientConfig"; configId: number; tokensCleared: boolean } | { kind: "approvals" } | 
+/**  AI tools called something, or something they started has ended. Sent at most twice a second. */
+{ kind: "activity" } | 
 /**  Only for runs of a configuration. */
 { kind: "runStarted"; runId: number; configId: number; runKind: RunKind; opensBrowser: boolean } | { kind: "runFinished"; runId: number; configId: number; runKind: RunKind; outcome: ToolRunOutcome };
 
@@ -416,6 +457,8 @@ export type ServerUser = {
 export type ServerUsersChanged = {
 	serverId: number,
 };
+
+export type SubjectKind = "server" | "clientConfig";
 
 /**  The `token_endpoint_auth_method` a DCR client registers with. */
 export type TokenAuthMethod = "none" | "client_secret_basic" | "client_secret_post";

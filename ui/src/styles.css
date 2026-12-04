@@ -1263,6 +1263,16 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   color: var(--text);
 }
 
+.settings-menu-activity {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 8px;
+  height: 8px;
+  background: var(--accent);
+  border-radius: 50%;
+}
+
 .settings-menu-panel {
   position: absolute;
   top: calc(100% + 6px);
@@ -1398,6 +1408,43 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 
 .control-mcp .btn-import:focus-visible { outline: 1px solid var(--accent); }
 .control-mcp .btn-import:disabled { opacity: 0.6; cursor: default; }
+
+.control-mcp-activity { display: flex; flex-direction: column; gap: 6px; }
+
+.control-mcp-activity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 20px;
+}
+
+.control-mcp-activity-list {
+  max-height: 180px;
+  padding: 6px 8px;
+  overflow-y: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.control-mcp-activity-list:focus-visible { outline: 1px solid var(--accent); }
+.control-mcp-activity-list ol { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+
+.control-mcp-activity-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1px 8px;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.control-mcp-activity-list time { color: var(--text); opacity: 0.75; }
+.control-mcp-activity-list code { font-family: var(--font); overflow-wrap: anywhere; }
+.control-mcp-activity-outcome { margin-left: auto; }
+.control-mcp-activity-outcome.ok { color: var(--accent); }
+.control-mcp-activity-outcome.failed { color: var(--danger); }
+.control-mcp-activity-outcome.waiting { color: var(--warning); }
+.control-mcp-activity-subject { flex-basis: 100%; overflow-wrap: anywhere; opacity: 0.75; }
 
 /* Approval of a change from an AI tool */
 .approval-dialog {

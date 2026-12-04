@@ -29,7 +29,7 @@ use tauri::Manager;
 
 use actions::AppContext;
 use auth_server::RunningServers;
-use control_mcp::{AccessMode, ControlMcp, ControlMcpChange, ControlMcpStatus, Listener, ControlMcpNotice, WaitingApproval};
+use control_mcp::{AccessMode, ActivityEntry, ControlMcp, ControlMcpChange, ControlMcpStatus, Listener, ControlMcpNotice, WaitingApproval};
 use tauri_specta::Event;
 
 #[tauri::command]
@@ -328,6 +328,19 @@ fn deny_change(control: tauri::State<'_, ControlMcp>, id: i64) -> Result<(), Str
     control.deny(id)
 }
 
+#[tauri::command]
+#[specta::specta]
+fn get_control_mcp_activity(control: tauri::State<'_, ControlMcp>) -> Result<Vec<ActivityEntry>, String> {
+    control.activity()
+}
+
+#[tauri::command]
+#[specta::specta]
+fn clear_control_mcp_activity(control: tauri::State<'_, ControlMcp>) -> Result<(), String> {
+    control.clear_activity();
+    Ok(())
+}
+
 /// Passes the control MCP server's notices to the windows.
 struct AppListener(tauri::AppHandle);
 
@@ -388,6 +401,8 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             get_waiting_approvals,
             approve_change,
             deny_change,
+            get_control_mcp_activity,
+            clear_control_mcp_activity,
         ])
         .events(tauri_specta::collect_events![
             oauth_server::ResourceAccessInfo,
@@ -396,8 +411,8 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             oauth_server::ClientMetadataFetched,
             ControlMcpNotice
         ])
-        // The only i64s crossing the bridge are SQLite row IDs and token expiries
-        // in seconds, far below 2^53.
+        // The only i64s crossing the bridge are SQLite row IDs, token expiries
+        // in seconds and times in milliseconds, far below 2^53.
         .dangerously_cast_bigints_to_number()
 }
 

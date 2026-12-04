@@ -21,7 +21,7 @@ const WRITE_TOOLS: [&str; 8] = [
 const SECRET: &str = "PLANTEDclientsecret";
 
 impl App {
-    fn full() -> Self {
+    pub(super) fn full() -> Self {
         let app = Self::started();
         app.control.set_access_mode(AccessMode::FullControl).unwrap();
         app

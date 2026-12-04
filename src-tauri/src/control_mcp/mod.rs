@@ -6,9 +6,10 @@
 //! by default, and has nothing to do with the `/mcp` test endpoint of the OAuth servers. This
 //! module owns its lifecycle and the user's decisions about waiting changes.
 //!
-//! Lock order: `inner` before the database, and the approvals, runs and grants last. Nothing here needs an async
+//! Lock order: `inner` before the database, and the approvals, runs, grants and activity last. Nothing here needs an async
 //! context. Listeners are notified without locks held.
 
+mod activity;
 mod approvals;
 mod arguments;
 mod changes;
@@ -28,9 +29,11 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 
 use crate::actions::AppContext;
-use crate::auth_client::AuthResponse;
+use crate::auth_client::{self, AuthResponse};
+use crate::auth_server;
 use crate::client_registration::CheckResult;
 use crate::mcp_probe::ProbeReport;
+use activity::{Activity, SubjectKind};
 use approvals::{Approvals, Status};
 use changes::{Change, Target};
 use http::Access;
@@ -38,7 +41,9 @@ use operations::{Grants, Operation};
 use runs::{RunKind, Runs};
 use settings::{KeyHash, Settings};
 use tools::ToolError;
+use views::Viewer;
 
+pub use activity::ActivityEntry;
 pub use approvals::WaitingApproval;
 pub use settings::{check_not_control_port, AccessMode};
 
@@ -91,6 +96,8 @@ pub enum ControlMcpNotice {
     Server { server_id: i64 },
     ClientConfig { config_id: i64, tokens_cleared: bool },
     Approvals,
+    /// AI tools called something, or something they started has ended. Sent at most twice a second.
+    Activity,
     /// Only for runs of a configuration.
     RunStarted { run_id: i64, config_id: i64, run_kind: RunKind, opens_browser: bool },
     RunFinished { run_id: i64, config_id: i64, run_kind: RunKind, outcome: ToolRunOutcome },
@@ -109,6 +116,7 @@ pub struct Shared {
     approvals: Approvals,
     runs: Arc<Runs>,
     grants: Grants,
+    activity: Activity,
     listener: Arc<dyn Listener>,
 }
 
@@ -200,6 +208,7 @@ impl ControlMcp {
             approvals,
             runs: Arc::new(Runs::starting_after(chrono::Utc::now().timestamp())),
             grants: Grants::default(),
+            activity: Activity::default(),
             listener,
         });
         Ok(Self { ctx, runtime, shared, inner: Mutex::default() })
@@ -317,6 +326,24 @@ impl ControlMcp {
 
     pub fn waiting_approvals(&self) -> Vec<WaitingApproval> {
         self.shared.approvals.waiting()
+    }
+
+    /// What AI tools called, newest first.
+    pub fn activity(&self) -> Result<Vec<ActivityEntry>, String> {
+        self.shared.activity.follow(&self.shared, &self.ctx);
+        let (secrets, servers, configs) = self.ctx.with_db(|conn| {
+            let running = self.ctx.running.lock().map_err(|e| e.to_string())?;
+            Ok((self.ctx.known_secrets(conn)?, auth_server::get_all(conn, &running)?, auth_client::get_all(conn)?))
+        })?;
+        Ok(self.shared.activity.list(&Viewer::new(&secrets), |(kind, id)| match kind {
+            SubjectKind::Server => servers.iter().find(|server| server.id == id).map(|server| server.config_name.clone()),
+            SubjectKind::ClientConfig => configs.iter().find(|config| config.id == id).map(|config| config.name.clone()),
+        }))
+    }
+
+    /// Forgets the list and nothing else: approvals and runs stay as they are.
+    pub fn clear_activity(&self) {
+        self.shared.activity.clear();
     }
 
     pub fn deny(&self, id: i64) -> Result<(), String> {

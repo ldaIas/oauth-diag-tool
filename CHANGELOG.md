@@ -7,6 +7,7 @@
 - Add a read-only MCP server, turned on in the settings menu, so AI tools can look at servers, configs and recent results with secrets hidden [PR](https://github.com/ldaIas/oauth-diag-tool/pull/43)
 - Add a full control mode to the MCP server, so AI tools can change configs and servers, with risky changes approved in the app [PR](https://github.com/ldaIas/oauth-diag-tool/pull/44)
 - Let AI tools in full control run logins and tests, with browser logins and new addresses approved in the app [PR](https://github.com/ldaIas/oauth-diag-tool/pull/45)
+- Show recent AI activity in the settings menu and add a setup guide for AI tools [PR](https://github.com/ldaIas/oauth-diag-tool/pull/46)
 
 ## [0.1.2] - 2026-11-18
 - Add a per-server Public URL that replaces the loopback issuer in metadata, challenges and tokens, so a server can be used through a tunnel [PR](https://github.com/ldaIas/oauth-diag-tool/pull/31)

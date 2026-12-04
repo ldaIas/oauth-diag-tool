@@ -4,8 +4,10 @@
 import { useId, useState } from "react";
 import type { AccessMode } from "../bindings";
 import type { ControlMcpUi } from "../hooks/useControlMcp";
+import type { ControlMcpActivityUi } from "../hooks/useControlMcpActivity";
 import { portChanged, setupCommand, stateLabel } from "../lib/controlMcp";
 import { helpText } from "../lib/help";
+import { ControlMcpActivity } from "./ControlMcpActivity";
 import { HelpTip } from "./HelpTip";
 
 const ACCESS_MODES: readonly { mode: AccessMode; label: string }[] = [
@@ -14,7 +16,15 @@ const ACCESS_MODES: readonly { mode: AccessMode; label: string }[] = [
 ];
 
 /** The MCP server part of the settings menu. */
-export function ControlMcpSettings({ ui, keyWarning }: { ui: ControlMcpUi; keyWarning: boolean }) {
+export function ControlMcpSettings({
+  ui,
+  activity,
+  keyWarning,
+}: {
+  ui: ControlMcpUi;
+  activity: ControlMcpActivityUi;
+  keyWarning: boolean;
+}) {
   const { status } = ui;
   const portId = useId();
   if (status === null) {
@@ -108,6 +118,7 @@ export function ControlMcpSettings({ ui, keyWarning }: { ui: ControlMcpUi; keyWa
             {ui.error}
           </span>
         )}
+        {(status.enabled || activity.entries.length > 0) && <ControlMcpActivity ui={activity} />}
       </div>
     </div>
   );
