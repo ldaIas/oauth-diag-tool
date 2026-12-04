@@ -38,6 +38,7 @@ export interface ClientConfigFormModel {
   serveClientMetadata: boolean;
   signingAlg: string;
   signingAlgsSupported: string;
+  introspectionUrl: string;
   /** What the last metadata fetch said about registration; null until metadata has been pulled in this form. */
   registration: RegistrationSupport | null;
   useServerMetadata: boolean;
@@ -66,6 +67,7 @@ interface MetadataTarget {
   scopes: string;
   scopesSupported: string;
   signingAlgsSupported: string;
+  introspectionUrl: string;
 }
 
 export interface ImportedClientFields {
@@ -75,6 +77,8 @@ export interface ImportedClientFields {
   tokenUrl: string;
   clientId: string;
   clientSecret: string;
+  /** Empty when the server does not serve introspection. */
+  introspectionUrl: string;
 }
 
 export function initClientConfigForm(): ClientConfigFormModel {
@@ -102,6 +106,7 @@ export function initClientConfigForm(): ClientConfigFormModel {
     serveClientMetadata: false,
     signingAlg: "",
     signingAlgsSupported: "",
+    introspectionUrl: "",
     registration: null,
     useServerMetadata: false,
     pulledFrom: null,
@@ -117,6 +122,7 @@ export function initFromImport(data: ImportedClientFields): ClientConfigFormMode
     tokenUrl: data.tokenUrl,
     clientId: data.clientId,
     clientSecret: data.clientSecret,
+    introspectionUrl: data.introspectionUrl,
   };
 }
 
@@ -145,6 +151,7 @@ export function initFromEdit(config: ParsedClientConfig): ClientConfigFormModel 
     serveClientMetadata: config.serveClientMetadata,
     signingAlg: config.signingAlg,
     signingAlgsSupported: config.signingAlgsSupported,
+    introspectionUrl: config.introspectionUrl,
     registration: null,
     useServerMetadata: false,
     pulledFrom: null,
@@ -205,7 +212,8 @@ export function needsMetadataFetch(form: ClientConfigFormModel): boolean {
 
 /**
  * Fills the issuer and endpoints from fetched metadata. Scopes the user already typed are kept;
- * an empty scopes field takes the scope the resource's challenge asked for, if any.
+ * an empty scopes field takes the scope the resource's challenge asked for, if any. An introspection
+ * URL entered by hand is kept when the metadata advertises none.
  */
 export function mergeMetadata<T extends MetadataTarget>(target: T, metadata: ServerMetadataResponse): T {
   return {
@@ -215,6 +223,7 @@ export function mergeMetadata<T extends MetadataTarget>(target: T, metadata: Ser
     tokenUrl: metadata.tokenEndpoint,
     scopesSupported: metadata.scopesSupported,
     signingAlgsSupported: metadata.idTokenSigningAlgValuesSupported,
+    introspectionUrl: metadata.introspectionEndpoint || target.introspectionUrl,
     scopes: target.scopes === "" ? metadata.challengeScope : target.scopes,
   };
 }
@@ -229,7 +238,7 @@ export function applyMetadata(form: ClientConfigFormModel, metadata: ServerMetad
 }
 
 export type ClientConfigFormErrors = Partial<
-  Record<"name" | "resourceUrl" | "mcpUrl" | "issuerUrl" | "authorizationUrl" | "tokenUrl" | "clientId", string>
+  Record<"name" | "resourceUrl" | "mcpUrl" | "issuerUrl" | "authorizationUrl" | "tokenUrl" | "clientId" | "introspectionUrl", string>
 >;
 
 const HTTP_URL_ERROR = "Enter an absolute http(s) URL";
@@ -271,6 +280,7 @@ export function validateClientConfigForm(form: ClientConfigFormModel): ClientCon
         ? "Enter an issuer URL, or a resource or MCP URL to discover it from"
         : optionalUrlError(form.issuerUrl),
     clientId: clientIdError(form),
+    introspectionUrl: optionalUrlError(form.introspectionUrl),
   };
   if (!form.useServerMetadata) {
     candidates.tokenUrl = requiredUrlError(form.tokenUrl);
@@ -364,6 +374,7 @@ export function toConfigInput(form: ClientConfigFormModel): ClientConfigFields {
     serveClientMetadata: form.serveClientMetadata,
     signingAlg: form.signingAlg.trim(),
     signingAlgsSupported: form.signingAlgsSupported,
+    introspectionUrl: form.introspectionUrl.trim(),
   };
 }
 

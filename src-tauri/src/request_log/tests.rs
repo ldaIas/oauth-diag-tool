@@ -75,6 +75,7 @@ fn config_for(ctx: &AppContext, base: &str, client: i64, grant: &str) -> i64 {
         token_for_mcp: false,
         signing_alg: String::new(),
         signing_algs_supported: String::new(),
+        introspection_url: format!("{base}/introspect"),
     };
     ctx.with_db(|conn| auth_client::create(conn, &config)).unwrap()
 }
@@ -237,6 +238,20 @@ fn a_login_at_the_apps_own_server_is_one_flow_with_both_sides() {
             actions::refresh(&ctx, id).await.unwrap();
             let view = settled(&ctx.request_log, |view| count(view, EntryKind::ServerRequest) == 5).await;
             assert_eq!(in_flow(&view, flows(&view, FlowKind::Refresh)[0].id).len(), 2);
+
+            // Introspection sends the token and the client secret in the body.
+            let access_token = body["access_token"].as_str().unwrap();
+            let answer = actions::introspect_token(&ctx, id, access_token).await.unwrap();
+            assert!(answer.body.contains(r#""active":true"#), "{}", answer.body);
+            let view = settled(&ctx.request_log, |view| count(view, EntryKind::ServerRequest) == 6).await;
+            assert_eq!(in_flow(&view, flows(&view, FlowKind::Introspect)[0].id).len(), 2);
+            let secret = ctx.with_db(|conn| auth_client::lookup_config(conn, id)).unwrap().client_secret;
+            let hidden = redacted(&ctx);
+            for value in [access_token, secret.as_str()] {
+                assert!(revealed(&ctx.request_log).contains(value));
+                assert!(!hidden.contains(value), "{value} in {hidden}");
+            }
+            assert!(hidden.contains("token_type_hint=access_token"), "{hidden}");
             assert!(flows(&view, FlowKind::Inbound).is_empty());
         },
         approving,

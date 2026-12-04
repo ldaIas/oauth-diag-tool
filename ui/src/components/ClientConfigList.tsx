@@ -83,6 +83,8 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
   const extraKeys = sortedEntries(config.extraParams).map(([key]) => key);
   const resourceState = ui.resourceState(config.id);
   const resourceExpanded = ui.isExpanded("resource", config.id);
+  const introspectState = ui.introspectState(config.id);
+  const introspectExpanded = ui.isExpanded("introspect", config.id);
   const probeState = ui.probeState(config.id);
   const probeExpanded = ui.isExpanded("probe", config.id);
   const hasResource = config.resourceUrl !== "";
@@ -168,6 +170,18 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
                 {resourceState.kind === "loading" ? "Calling..." : "Call Resource"}
               </button>
               <HelpTip text={helpText("clientConfig.callResource")} />
+            </span>
+          )}
+          {config.introspectionUrl !== "" && accessToken !== null && (
+            <span>
+              <button
+                className="btn-server-control btn-authorize"
+                disabled={introspectState.kind === "loading"}
+                onClick={() => void ui.introspect(config.id, accessToken)}
+              >
+                {introspectState.kind === "loading" ? "Introspecting..." : "Introspect"}
+              </button>
+              <HelpTip text={helpText("clientConfig.introspect")} />
             </span>
           )}
           {hasMcp && accessToken !== null && (
@@ -331,6 +345,17 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
             <HelpTip text={helpText("clientConfig.resourceResponse")} />
           </span>
           {resourceExpanded && <AuthResponseView state={resourceState} loadingLabel="Calling resource..." />}
+        </div>
+      )}
+      {introspectState.kind !== "idle" && (
+        <div className="results-section">
+          <span className="label-with-help">
+            <span className="expandable-toggle" onClick={() => ui.toggleSection("introspect", config.id)}>
+              {`${chevron(introspectExpanded)} Introspection Response`}
+            </span>
+            <HelpTip text={helpText("clientConfig.introspectionResponse")} />
+          </span>
+          {introspectExpanded && <AuthResponseView state={introspectState} loadingLabel="Introspecting token..." />}
         </div>
       )}
       {probeState.kind !== "idle" && (

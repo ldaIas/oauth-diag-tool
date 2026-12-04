@@ -33,6 +33,8 @@ export interface ClientConfigFields {
   signingAlg: string;
   /** Space-separated algorithms the server's metadata listed for ID tokens. */
   signingAlgsSupported: string;
+  /** Where "Introspect" sends the access token; empty means the config cannot introspect. */
+  introspectionUrl: string;
 }
 
 export interface ParsedClientConfig extends ClientConfigFields {

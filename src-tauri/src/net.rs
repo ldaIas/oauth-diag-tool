@@ -355,7 +355,7 @@ impl OwnPorts {
 fn own_server(url: &Url) -> Result<Host, String> {
     let path = url.path();
     // Nothing is served at the root, but it is the issuer URL.
-    let open = matches!(path, "/" | "/token" | "/resource" | "/mcp" | "/jwks") || path.starts_with("/.well-known/");
+    let open = matches!(path, "/" | "/token" | "/introspect" | "/resource" | "/mcp" | "/jwks") || path.starts_with("/.well-known/");
     if open && url.query().is_none() {
         Ok(Host::OwnServer)
     } else {
@@ -553,6 +553,7 @@ mod tests {
             ("https://idp.test/token", Host::Name),
             ("http://localhost:9500/token", Host::OwnServer),
             ("http://LOCALHOST:9500/mcp", Host::OwnServer),
+            ("http://localhost:9500/introspect", Host::OwnServer),
             ("http://127.0.0.1:9500/.well-known/oauth-authorization-server", Host::OwnServer),
             ("http://127.1:9500/resource", Host::OwnServer),
             ("http://0x7f000001:9500/resource", Host::OwnServer),

@@ -6,8 +6,8 @@
 //!
 //! What needs the user's approval
 //! - A browser login asks every time, because it shows the user a sign-in page.
-//! - A client credentials login, a refresh, a resource call, an MCP probe and a document check
-//!   ask once for each configuration, kind and set of URLs. That the user made the configuration
+//! - A client credentials login, a refresh, a resource call, an MCP probe, a token introspection
+//!   and a document check ask once for each configuration, kind and set of URLs. That the user made the configuration
 //!   is no approval: a click on a button is one request the user wanted, and an AI tool may have
 //!   been talked into it.
 //! - Discovery asks once for each origin, those it is pointed to on the way included. A token
@@ -56,6 +56,7 @@ pub enum Operation {
     VerifyDocument { config_id: i64 },
     /// `found` is an origin the issuer's metadata pointed to for its keys.
     VerifyToken { config_id: i64, found: Option<String> },
+    Introspect { config_id: i64 },
     /// `found` is an origin that the discovery was pointed to.
     Discover { resource_url: String, kind: ResourceKind, issuer_url: String, found: Option<String> },
 }
@@ -69,6 +70,7 @@ impl Operation {
             Operation::ProbeMcp { .. } => RunKind::ProbeMcp,
             Operation::VerifyDocument { .. } => RunKind::VerifyDocument,
             Operation::VerifyToken { .. } => RunKind::VerifyToken,
+            Operation::Introspect { .. } => RunKind::Introspect,
             Operation::Discover { .. } => RunKind::Discover,
         }
     }
@@ -80,7 +82,8 @@ impl Operation {
             | Operation::CallResource { config_id }
             | Operation::ProbeMcp { config_id }
             | Operation::VerifyDocument { config_id }
-            | Operation::VerifyToken { config_id, .. } => Some(*config_id),
+            | Operation::VerifyToken { config_id, .. }
+            | Operation::Introspect { config_id } => Some(*config_id),
             Operation::Discover { .. } => None,
         }
     }
@@ -170,6 +173,7 @@ enum Input {
     ProbeMcp { url: String, token: String },
     VerifyDocument(Box<ResolvedClientConfig>),
     VerifyToken { issuer_url: String, token: String },
+    Introspect { config: Box<ResolvedClientConfig>, token: String },
     Discover { resource_url: String, kind: ResourceKind, issuer_url: String },
 }
 
@@ -312,12 +316,17 @@ impl Planner<'_> {
                 contacted.extend(self.client_document(&config, &[])?.map(|place| self.place("client ID", place.url)).transpose()?);
                 Input::VerifyDocument(resolved()?)
             }
+            Operation::Introspect { .. } => {
+                contacted.push(self.place("introspection URL", self.parse("introspection URL", &config.introspection_url)?)?);
+                Input::Introspect { config: resolved()?, token: token()? }
+            }
             Operation::Discover { .. } | Operation::VerifyToken { .. } => {
                 return Err(ToolError::Internal("planned with discovery's rules".to_string()))
             }
         };
 
-        let sends_client = matches!(operation, Operation::Login { .. } | Operation::Refresh { .. });
+        // The server authenticates the client of these, which may mean fetching its document.
+        let sends_client = matches!(operation, Operation::Login { .. } | Operation::Refresh { .. } | Operation::Introspect { .. });
         let document = if sends_client { self.client_document(&config, &contacted)? } else { None };
         let authorization = opens_browser.then(|| self.authorization_url(&config)).transpose()?;
 
@@ -388,6 +397,10 @@ impl Planner<'_> {
             Operation::ProbeMcp { .. } => {
                 (format!("Probe the MCP endpoint of client configuration {name}"), "An AI tool wants to call the MCP endpoint with the access token.")
             }
+            Operation::Introspect { .. } => (
+                format!("Introspect the token of client configuration {name}"),
+                "An AI tool wants to send the access token to the introspection endpoint, which says whether it is active and what it carries.",
+            ),
             Operation::VerifyDocument { .. } | Operation::VerifyToken { .. } | Operation::Discover { .. } => {
                 (format!("Check the client document of client configuration {name}"), "An AI tool wants to fetch the client metadata document.")
             }
@@ -445,15 +458,18 @@ impl Planner<'_> {
         };
         let login = matches!(operation, Operation::Login { .. });
         let sends_client = login || matches!(operation, Operation::Refresh { .. });
+        // Introspection sends the credentials whatever the user unchecked for token requests.
+        let introspects = matches!(operation, Operation::Introspect { .. });
         let values = changes::saved_values(config, true).into_iter().filter(|value| {
             let on = !token_request.contains(&value.param);
             if value.label.starts_with("extra parameter ") {
                 return login && (on || (code && !first.contains(&value.param)));
             }
             match value.param.as_str() {
-                "client_secret" => sends_client && style != CredentialStyle::Public && on,
+                "client_secret" => style != CredentialStyle::Public && ((sends_client && on) || introspects),
                 "refresh_token" => matches!(operation, Operation::Refresh { .. }) && on,
-                "access_token" => matches!(operation, Operation::CallResource { .. } | Operation::ProbeMcp { .. }),
+                "access_token" => matches!(operation, Operation::CallResource { .. } | Operation::ProbeMcp { .. } | Operation::Introspect { .. }),
+                "client_id" => sends_client || introspects,
                 _ => sends_client,
             }
         });
@@ -551,6 +567,7 @@ fn sent_to_label(label: &'static str, operation: &Operation) -> &'static str {
         ("token URL", _) => "Token request goes to",
         ("resource URL", _) => "Resource request goes to",
         ("MCP URL", _) => "MCP requests go to",
+        ("introspection URL", _) => "Introspection request goes to",
         ("client ID", _) => "Fetches",
         (other, _) => other,
     }
@@ -752,6 +769,13 @@ async fn execute(ctx: &AppContext, config_id: Option<i64>, input: Input, urls: &
             let finished = actions::verify_client_document_as(ctx, id, reachable.map(|()| *config), &caller).await;
             match finished.result {
                 Ok(checks) => done(finished.result_id, ToolRunOutcome::Checks { checks }),
+                Err(error) => failed(finished.result_id, error),
+            }
+        }
+        Input::Introspect { config, token } => {
+            let finished = actions::introspect_token_as(ctx, id, reachable.map(|()| *config), &token, &caller).await;
+            match finished.result {
+                Ok(response) => done(finished.result_id, ToolRunOutcome::Response { response }),
                 Err(error) => failed(finished.result_id, error),
             }
         }

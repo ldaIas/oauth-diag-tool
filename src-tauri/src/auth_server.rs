@@ -115,6 +115,8 @@ pub struct ServerConfig {
     pub rsa_signing: bool,
     /// Publish an ML-DSA-65 key and sign with it (OpenID Connect only)
     pub ml_dsa_signing: bool,
+    /// Serve `POST /introspect` (RFC 7662)
+    pub introspection_enabled: bool,
     /// The keys a running OpenID Provider publishes; empty otherwise
     pub signing_keys: Vec<jws::PublishedKey>,
 }
@@ -134,6 +136,7 @@ impl ServerConfig {
             oidc_enabled: self.oidc_enabled,
             rsa_signing: self.rsa_signing,
             ml_dsa_signing: self.ml_dsa_signing,
+            introspection_enabled: self.introspection_enabled,
         }
     }
 }
@@ -159,6 +162,8 @@ pub struct ServerSettingsInput {
     /// `id_token_signed_response_alg` picks between them; RS256 is the default.
     pub rsa_signing: bool,
     pub ml_dsa_signing: bool,
+    /// Serve `POST /introspect` (RFC 7662)
+    pub introspection_enabled: bool,
 }
 
 struct RunningServer {
@@ -261,7 +266,7 @@ pub fn create(conn: &Connection, config_name: &str, auth_server_url: &str, token
 pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<ServerConfig>, String> {
     log::info!("get_server_configs called");
     let mut stmt = conn
-        .prepare("SELECT id, config_name, auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url, oidc_enabled, rsa_signing, ml_dsa_signing FROM server_configs")
+        .prepare("SELECT id, config_name, auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url, oidc_enabled, rsa_signing, ml_dsa_signing, introspection_enabled FROM server_configs")
         .map_err(|e| {
             log::error!("failed to prepare query: {}", e);
             e.to_string()
@@ -295,6 +300,7 @@ pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<Server
                 oidc_enabled: row.get::<_, i64>(13)? != 0,
                 rsa_signing: row.get::<_, i64>(14)? != 0,
                 ml_dsa_signing: row.get::<_, i64>(15)? != 0,
+                introspection_enabled: row.get::<_, i64>(16)? != 0,
                 signing_keys: Vec::new(),
             })
         })
@@ -657,7 +663,7 @@ pub fn update_settings(conn: &Connection, id: i64, settings: &ServerSettingsInpu
         return Err("An OpenID Connect server needs at least one signing algorithm: turn on RS256 or ML-DSA-65".to_string());
     }
     log::info!(
-        "update_server_settings: id={}, redirect_override={}, access_expiry={}, refresh_expiry={}, user_based={}, cimd={}, dcr={}, cimd_allow_http={}, mcp={}, public_url={}, oidc={}, rsa={}, ml_dsa={}",
+        "update_server_settings: id={}, redirect_override={}, access_expiry={}, refresh_expiry={}, user_based={}, cimd={}, dcr={}, cimd_allow_http={}, mcp={}, public_url={}, oidc={}, rsa={}, ml_dsa={}, introspection={}",
         id,
         redirect_url_override,
         settings.access_token_expiry,
@@ -670,12 +676,13 @@ pub fn update_settings(conn: &Connection, id: i64, settings: &ServerSettingsInpu
         public_url,
         settings.oidc_enabled,
         settings.rsa_signing,
-        settings.ml_dsa_signing
+        settings.ml_dsa_signing,
+        settings.introspection_enabled
     );
     conn.execute(
         "UPDATE server_configs SET redirect_url_override = ?1, access_token_expiry = ?2, refresh_token_expiry = ?3, user_based = ?4,
          cimd_enabled = ?5, dcr_enabled = ?6, cimd_allow_http = ?7, mcp_enabled = ?8, public_url = ?9,
-         oidc_enabled = ?10, rsa_signing = ?11, ml_dsa_signing = ?12 WHERE id = ?13",
+         oidc_enabled = ?10, rsa_signing = ?11, ml_dsa_signing = ?12, introspection_enabled = ?13 WHERE id = ?14",
         rusqlite::params![
             redirect_url_override,
             settings.access_token_expiry,
@@ -689,6 +696,7 @@ pub fn update_settings(conn: &Connection, id: i64, settings: &ServerSettingsInpu
             settings.oidc_enabled as i64,
             settings.rsa_signing as i64,
             settings.ml_dsa_signing as i64,
+            settings.introspection_enabled as i64,
             id
         ],
     )
@@ -717,7 +725,7 @@ pub fn start(
 
     let (auth_server_url, token_url, applied) = conn
         .query_row(
-            "SELECT auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url, oidc_enabled, rsa_signing, ml_dsa_signing FROM server_configs WHERE id = ?1",
+            "SELECT auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url, oidc_enabled, rsa_signing, ml_dsa_signing, introspection_enabled FROM server_configs WHERE id = ?1",
             rusqlite::params![id],
             |row| {
                 let flag = |index: usize| row.get::<_, i64>(index).map(|value| value != 0);
@@ -737,6 +745,7 @@ pub fn start(
                         oidc_enabled: flag(11)?,
                         rsa_signing: flag(12)?,
                         ml_dsa_signing: flag(13)?,
+                        introspection_enabled: flag(14)?,
                     },
                 ))
             },
@@ -775,6 +784,7 @@ pub fn start(
         dcr_enabled: applied.dcr_enabled,
         cimd_allow_http: applied.cimd_allow_http,
         mcp_enabled: applied.mcp_enabled,
+        introspection_enabled: applied.introspection_enabled,
         cimd_cache: Default::default(),
         http: crate::cimd::http_client(),
         keys,
@@ -944,6 +954,7 @@ mod tests {
             oidc_enabled: false,
             rsa_signing: true,
             ml_dsa_signing: false,
+            introspection_enabled: true,
         }
     }
 
@@ -1200,6 +1211,7 @@ mod tests {
         assert!(config.cimd_allow_http);
         assert!(!config.mcp_enabled);
         assert_eq!(config.public_url, "");
+        assert!(config.introspection_enabled);
     }
 
     #[test]
@@ -1213,6 +1225,7 @@ mod tests {
         input.dcr_enabled = false;
         input.cimd_allow_http = true;
         input.mcp_enabled = true;
+        input.introspection_enabled = false;
         update_settings(&conn, id, &input).unwrap();
 
         let config = &get_all(&conn, &running).unwrap()[0];
@@ -1220,6 +1233,7 @@ mod tests {
         assert!(!config.dcr_enabled);
         assert!(config.cimd_allow_http);
         assert!(config.mcp_enabled);
+        assert!(!config.introspection_enabled);
     }
 
     fn registration(method: &str) -> ClientRegistration {

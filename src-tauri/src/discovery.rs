@@ -41,6 +41,8 @@ pub struct ServerMetadataResponse {
     pub token_endpoint: String,
     /// The RFC 7591 dynamic client registration endpoint; empty when the server advertises none.
     pub registration_endpoint: String,
+    /// The RFC 7662 token introspection endpoint; empty when the server advertises none.
+    pub introspection_endpoint: String,
     /// Whether the server advertises support for Client ID Metadata Documents.
     pub client_id_metadata_document_supported: bool,
     /// Space-separated client authentication methods the token endpoint accepts.
@@ -529,6 +531,7 @@ async fn run(d: &mut Discovery, resource_url: &str, kind: ResourceKind, issuer_u
         authorization_endpoint: text_field(&as_metadata, "authorization_endpoint"),
         token_endpoint: text_field(&as_metadata, "token_endpoint"),
         registration_endpoint: text_field(&as_metadata, "registration_endpoint"),
+        introspection_endpoint: text_field(&as_metadata, "introspection_endpoint"),
         client_id_metadata_document_supported: as_metadata
             .get("client_id_metadata_document_supported")
             .and_then(|v| v.as_bool())
@@ -765,6 +768,7 @@ mod tests {
                 "token_endpoint": format!("{base}/token"),
                 "scopes_supported": ["as_scope"],
                 "registration_endpoint": format!("{base}/register"),
+                "introspection_endpoint": format!("{base}/introspect"),
                 "client_id_metadata_document_supported": true,
                 "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
             })
@@ -814,6 +818,7 @@ mod tests {
             assert_eq!(result.issuer_url, base);
             assert_eq!(result.token_endpoint, format!("{base}/token"));
             assert_eq!(result.registration_endpoint, format!("{base}/register"));
+            assert_eq!(result.introspection_endpoint, format!("{base}/introspect"));
             assert!(result.client_id_metadata_document_supported);
             assert_eq!(result.token_endpoint_auth_methods_supported, "none client_secret_post");
             assert_eq!(result.challenge_scope, "mcp:read");

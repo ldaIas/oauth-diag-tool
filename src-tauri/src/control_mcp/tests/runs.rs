@@ -13,7 +13,7 @@ use crate::auth_client::{self, BrowserOpener, LoginSettings};
 use crate::control_mcp::runs::RunKind;
 use crate::control_mcp::ToolRunOutcome;
 
-const RUN_TOOLS: [&str; 9] = [
+const RUN_TOOLS: [&str; 10] = [
     "discover",
     "start_login",
     "get_login_status",
@@ -23,6 +23,7 @@ const RUN_TOOLS: [&str; 9] = [
     "probe_mcp",
     "verify_client_document",
     "verify_token",
+    "introspect_token",
 ];
 
 type Answer = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -296,7 +297,7 @@ fn bad_arguments_are_refused() {
         app.error("discover", arguments);
     }
     for arguments in [json!({}), json!({ "configId": "1" }), json!({ "configId": -1 }), json!({ "configId": 99 })] {
-        for tool in ["start_login", "refresh_token", "call_resource", "probe_mcp", "verify_client_document", "verify_token"] {
+        for tool in ["start_login", "refresh_token", "call_resource", "probe_mcp", "verify_client_document", "verify_token", "introspect_token"] {
             app.error(tool, arguments.clone());
         }
     }
@@ -1085,3 +1086,66 @@ fn verifying_a_token_asks_for_the_issuer_and_then_for_where_its_keys_are() {
     assert!(failed.to_string().contains(crate::jwks_verify::JWKS_UNAVAILABLE), "{failed}");
 }
 
+
+#[test]
+fn a_token_is_introspected_at_an_own_server_without_asking() {
+    let app = app(idle_browser());
+    let server = app.ok("create_server", json!({ "name": "as", "port": free_port() }))["serverId"].clone();
+    let client = app.ok("add_server_client", json!({ "serverId": server }))["serverClientId"].clone();
+    app.ok("start_server", json!({ "serverId": server }));
+    let fields = json!({ "name": "c", "useServerClientId": client, "grantType": "client_credentials", "scopes": "read" });
+    let created = app.ok("create_client_config", fields);
+    let id = created["configId"].as_i64().unwrap();
+    assert!(created["clientConfig"]["introspectionUrl"].as_str().unwrap().ends_with("/introspect"), "{created}");
+    assert!(app.error("introspect_token", json!({ "configId": id })).contains("no access token"));
+    app.run("start_login", id);
+    let token = app.ctx.access_tokens.get(id).unwrap();
+
+    let answer = app.run("introspect_token", id);
+    assert_eq!((answer["status"].as_str(), &answer["result"]["succeeded"]), (Some("done"), &json!(true)), "{answer}");
+    let shown: Value = serde_json::from_str(answer["untrustedContent"]["body"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&shown["active"], &shown["scope"], &shown["token_type"]), (&json!(true), &json!("read"), &json!("Bearer")));
+    assert_eq!(shown["sub"]["sameAs"], "the configuration's client ID");
+    let inspected = app.ok("inspect_token", json!({ "configId": id }));
+    assert_eq!(inspected["untrustedClaims"]["client_id"], shown["client_id"]);
+    let output = [answer, inspected].map(|answer| answer.to_string()).concat() + &every_output(&app);
+    assert!(!output.contains(&token));
+    let finished = app.notices.0.lock().unwrap().iter().any(|notice| {
+        matches!(notice, ControlMcpNotice::RunFinished { run_kind: RunKind::Introspect, outcome: ToolRunOutcome::Response { .. }, .. })
+    });
+    assert!(finished);
+    app.ok("stop_server", json!({ "serverId": server }));
+}
+
+#[test]
+fn introspection_elsewhere_asks_once_and_shows_no_identifying_claim() {
+    let app = app(idle_browser());
+    let site = Site::new(|_| {
+        ok_json(r#"{"active":true,"client_id":"client","sub":"PLANTEDperson01","email":"PLANTEDperson01@mail.test","acme_role":"PLANTEDcustom01"}"#)
+    });
+    let id = app.site_config(&site, "client_credentials");
+    assert!(app.error("introspect_token", json!({ "configId": id })).contains("no introspection URL"));
+    app.sql(&format!("UPDATE oauth_client_configs SET introspection_url = '{}' WHERE id = {id}", site.url("/introspect")));
+
+    let answer = app.run("introspect_token", id);
+    assert_eq!(answer["status"], "waiting_for_approval", "{answer}");
+    let reasons = answer["reasons"].to_string();
+    assert!(reasons.contains("access token") && reasons.contains("client secret"), "{reasons}");
+    assert!(app.last_prompt().contains("Introspection request goes to"), "{}", app.last_prompt());
+    assert_eq!(site.hits(), 0, "nothing is sent before the approval");
+    let done = app.until(&app.approve(&answer), "done");
+    let sent = site.requests.lock().unwrap()[0].clone();
+    assert!(sent.contains("token=PLANTEDaccesstoken") && sent.contains("client_secret=PLANTEDclientsecret"), "{sent}");
+    let shown: Value = serde_json::from_str(done["untrustedContent"]["body"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(shown["client_id"], "client");
+    assert_ne!(shown["sub"]["placeholder"], shown["email"]["placeholder"], "different values get different labels");
+    assert_eq!(shown["acme_role"]["type"], "string");
+
+    let again = app.run("introspect_token", id);
+    assert_eq!(again["status"], "done", "{again}");
+    let output = [done, again].map(|answer| answer.to_string()).concat() + &every_output(&app);
+    assert!(!output.contains("PLANTED"), "{output}");
+
+    app.sql(&format!("UPDATE oauth_client_configs SET introspection_url = '{}' WHERE id = {id}", site.url("/other")));
+    assert_eq!(app.run("introspect_token", id)["status"], "waiting_for_approval", "a new URL asks again");
+}

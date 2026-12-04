@@ -91,6 +91,7 @@ function ServerCard({ server, ui, onImportClient }: ServerCardProps) {
       tokenUrl: urls.token,
       clientId: client.clientId,
       clientSecret: client.clientSecret,
+      introspectionUrl: urls.introspection ?? "",
     });
   }
 
@@ -169,6 +170,7 @@ function ServerCard({ server, ui, onImportClient }: ServerCardProps) {
         {urls.local !== null && <Detail label="Local URL" value={urls.local} help="server.localUrl" />}
         <Detail label="Authorization" value={urls.authorization} help="server.authorizationUrl" />
         <Detail label="Token" value={urls.token} help="server.tokenUrl" />
+        {urls.introspection !== null && <Detail label="Introspection" value={urls.introspection} help="server.introspectionUrl" />}
       </div>
       <div className="settings-section">
         <div className="settings-section-header">

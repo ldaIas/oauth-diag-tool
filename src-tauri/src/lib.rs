@@ -314,6 +314,16 @@ async fn verify_token(
 
 #[tauri::command]
 #[specta::specta]
+async fn introspect_token(
+    ctx: tauri::State<'_, Arc<AppContext>>,
+    id: i64,
+    access_token: String,
+) -> Result<auth_client::AuthResponse, String> {
+    actions::introspect_token(&ctx, id, &access_token).await
+}
+
+#[tauri::command]
+#[specta::specta]
 fn get_control_mcp_status(control: tauri::State<'_, ControlMcp>) -> Result<ControlMcpStatus, String> {
     control.status()
 }
@@ -460,6 +470,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             register_client,
             verify_client_document,
             verify_token,
+            introspect_token,
             get_control_mcp_status,
             set_control_mcp_enabled,
             set_control_mcp_port,

@@ -26,7 +26,8 @@ const SCHEMA: &str = "
         public_url TEXT NOT NULL DEFAULT '',
         oidc_enabled INTEGER NOT NULL DEFAULT 0,
         rsa_signing INTEGER NOT NULL DEFAULT 1,
-        ml_dsa_signing INTEGER NOT NULL DEFAULT 0
+        ml_dsa_signing INTEGER NOT NULL DEFAULT 0,
+        introspection_enabled INTEGER NOT NULL DEFAULT 1
     );
 
     CREATE TABLE IF NOT EXISTS auth_server_clients (
@@ -76,7 +77,8 @@ const SCHEMA: &str = "
         mcp_url TEXT NOT NULL DEFAULT '',
         token_for_mcp INTEGER NOT NULL DEFAULT 0,
         signing_alg TEXT NOT NULL DEFAULT '',
-        signing_algs_supported TEXT NOT NULL DEFAULT ''
+        signing_algs_supported TEXT NOT NULL DEFAULT '',
+        introspection_url TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS control_mcp_settings (
@@ -142,6 +144,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
           ALTER TABLE auth_server_clients ADD COLUMN id_token_signed_response_alg TEXT NOT NULL DEFAULT '';
           ALTER TABLE oauth_client_configs ADD COLUMN signing_alg TEXT NOT NULL DEFAULT '';
           ALTER TABLE oauth_client_configs ADD COLUMN signing_algs_supported TEXT NOT NULL DEFAULT '';"),
+    (22, "ALTER TABLE server_configs ADD COLUMN introspection_enabled INTEGER NOT NULL DEFAULT 1;
+          ALTER TABLE oauth_client_configs ADD COLUMN introspection_url TEXT NOT NULL DEFAULT '';"),
 ];
 
 const LATEST_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -308,7 +312,7 @@ mod tests {
     #[test]
     fn latest_version_reflects_last_migration() {
         // Pins the intentional version-2 gap: last entry decides, not array length.
-        assert_eq!(LATEST_VERSION, 21);
+        assert_eq!(LATEST_VERSION, 22);
     }
 
     #[test]
@@ -605,7 +609,9 @@ mod tests {
     fn upgrade_from_version_twenty_adds_the_openid_settings() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN oidc_enabled;
+            "ALTER TABLE server_configs DROP COLUMN introspection_enabled;
+             ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;
+             ALTER TABLE server_configs DROP COLUMN oidc_enabled;
              ALTER TABLE server_configs DROP COLUMN rsa_signing;
              ALTER TABLE server_configs DROP COLUMN ml_dsa_signing;
              ALTER TABLE auth_server_clients DROP COLUMN id_token_signed_response_alg;
@@ -634,10 +640,35 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_from_version_twenty_one_turns_introspection_on() {
+        let conn = open_test_connection();
+        conn.execute_batch(
+            "ALTER TABLE server_configs DROP COLUMN introspection_enabled;
+             ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;
+             UPDATE schema_version SET version = 21 WHERE id = 1;
+             INSERT INTO server_configs (config_name, auth_server_url, token_url)
+             VALUES ('old', 'http://localhost:9500', 'http://localhost:9500/token');
+             INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret)
+             VALUES ('kept', '', '', '', 'c', 's');",
+        )
+        .unwrap();
+
+        init_connection(&conn).unwrap();
+
+        assert_eq!(schema_version(&conn), LATEST_VERSION);
+        let enabled: i64 = conn.query_row("SELECT introspection_enabled FROM server_configs", [], |row| row.get(0)).unwrap();
+        assert_eq!(enabled, 1);
+        let url: String = conn.query_row("SELECT introspection_url FROM oauth_client_configs", [], |row| row.get(0)).unwrap();
+        assert_eq!(url, "");
+    }
+
+    #[test]
     fn upgrade_from_version_eighteen_adds_the_control_mcp_settings() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN oidc_enabled;
+            "ALTER TABLE server_configs DROP COLUMN introspection_enabled;
+             ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;
+             ALTER TABLE server_configs DROP COLUMN oidc_enabled;
              ALTER TABLE server_configs DROP COLUMN rsa_signing;
              ALTER TABLE server_configs DROP COLUMN ml_dsa_signing;
              ALTER TABLE auth_server_clients DROP COLUMN id_token_signed_response_alg;
@@ -673,7 +704,9 @@ mod tests {
     fn upgrade_from_version_nineteen_keeps_the_control_mcp_server_read_only() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN oidc_enabled;
+            "ALTER TABLE server_configs DROP COLUMN introspection_enabled;
+             ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;
+             ALTER TABLE server_configs DROP COLUMN oidc_enabled;
              ALTER TABLE server_configs DROP COLUMN rsa_signing;
              ALTER TABLE server_configs DROP COLUMN ml_dsa_signing;
              ALTER TABLE auth_server_clients DROP COLUMN id_token_signed_response_alg;

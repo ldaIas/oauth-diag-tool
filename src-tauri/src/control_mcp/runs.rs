@@ -27,6 +27,7 @@ pub enum RunKind {
     ProbeMcp,
     VerifyDocument,
     VerifyToken,
+    Introspect,
     Discover,
 }
 

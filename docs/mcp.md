@@ -67,14 +67,15 @@ You choose the mode under **AI tools may** in the settings menu.
 
 - Servers: names, URLs, settings, whether they run, the number of users, their clients without secrets, and for an OpenID Provider the ids and algorithms of its published public keys.
 - Client configurations: names, URLs, client IDs, scopes, and which parameters are sent. Extra parameter values are shown only for common harmless names such as `prompt`.
-- The newest results of logins, refreshes, resource calls, MCP probes, document checks, token checks, discovery and registration. This includes what outside servers answered. Results are gone when the app closes.
+- The newest results of logins, refreshes, resource calls, introspections, MCP probes, document checks, token checks, discovery and registration. This includes what outside servers answered. Results are gone when the app closes.
+- What a configuration's newest access token says about how it is used (`inspect_token`). The app decodes it locally and sends nothing; see [Token claims](#token-claims).
 - The help texts of the app's fields.
 
 **Also change things (full control)** adds:
 
 - Create and change local servers, add clients to them, start, stop and restart them, and rotate the signing keys of a running OpenID Provider. The old keys stay published until the tokens they signed expire.
 - Create and change client configurations.
-- Run logins, refreshes, resource calls, MCP probes, document checks, token checks and discovery, and cancel logins they started. A token check (`verify_token`) checks a configuration's newest access token against the keys its issuer publishes. The token itself is never sent or shown.
+- Run logins, refreshes, resource calls, introspections, MCP probes, document checks, token checks and discovery, and cancel logins they started. A token check (`verify_token`) checks a configuration's newest access token against the keys its issuer publishes. The token itself is never sent or shown. Introspection (`introspect_token`) sends that token to the configuration's introspection URL and shows the answer under the same claim rule as `inspect_token`.
 
 Switching back to read-only takes effect at once. It cancels what AI tools are running and everything that waits for you, and forgets what you approved.
 
@@ -95,7 +96,7 @@ Changes that wait:
 Logins and tests that wait:
 
 - **Every** login that opens your browser. Sign in only if you expected it.
-- The first token request, refresh, resource call, MCP probe or document check of a configuration. You are asked once for each kind, and again if the configuration changes.
+- The first token request, refresh, resource call, introspection, MCP probe or document check of a configuration. You are asked once for each kind, and again if the configuration changes.
 - Discovery or a token check at a new address, including each new address it is pointed to on the way, such as where the issuer publishes its keys. Both carry nothing saved, so an address approved for one is approved for the other.
 
 Requests that go only to a running local server of this app usually do not wait. Browser logins always do. The dialog says when an address is on your own network or computer.
@@ -108,9 +109,17 @@ At most three requests wait at once, for five minutes each. An approval covers e
 - Delete servers, clients, users, configurations or results. In full control they can clear a configuration's saved secrets and tokens.
 - Approve their own requests, or cancel a login you started.
 - Register a client at an OAuth server.
+- Set a configuration's introspection URL. It comes from you, from pulled metadata, or from copying a local server's client.
+- See who a token is about. See [Token claims](#token-claims).
 - Change the access mode, the key or the port of this MCP server.
 - Reach link-local and cloud metadata addresses such as `169.254.169.254`, or the app's own ports for logins and AI tools.
 - See or clear the list of recent AI activity.
+
+## Token claims
+
+Tokens from real identity providers carry details about real people, so `inspect_token` and `introspect_token` show values only for claims that say how a token is used: `iss`, `aud`, `exp`, `iat`, `nbf`, `scope`, `client_id`, `azp`, `jti`, `token_type` and `active`, and `alg`, `kid` and `typ` in the header. Every other claim, such as `sub`, `username` or `email`, keeps its name, its JSON type and its length, and its value becomes a placeholder such as `value-1`. Equal values share a placeholder within one answer, but the numbering starts again in every answer. When a hidden value equals something the AI tool can already see, such as the configuration's client ID, the placeholder says so with `sameAs`. The signature is never shown, and shown values still pass through the secret filter.
+
+`inspect_token` does not check the signature, so the claims may be forged; `verify_token` checks it. An encrypted or opaque token cannot be decoded, and the answer points to introspection instead. An introspection answer that is not a JSON object is hidden whole; error answers are shown as they are.
 
 ## See what AI tools did
 

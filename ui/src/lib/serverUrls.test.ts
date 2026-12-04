@@ -10,6 +10,7 @@ const local = {
   publicUrl: "",
   authServerUrl: "http://localhost:9500/authorize",
   tokenUrl: "http://localhost:9500/token",
+  introspectionEnabled: true,
 };
 
 describe("serverUrls", () => {
@@ -18,6 +19,7 @@ describe("serverUrls", () => {
       issuer: "http://localhost:9500",
       authorization: "http://localhost:9500/authorize",
       token: "http://localhost:9500/token",
+      introspection: "http://localhost:9500/introspect",
       local: null,
     });
   });
@@ -28,7 +30,12 @@ describe("serverUrls", () => {
       issuer: "https://tunnel.example",
       authorization: "https://tunnel.example/authorize",
       token: "https://tunnel.example/token",
+      introspection: "https://tunnel.example/introspect",
       local: "http://localhost:9500",
     });
+  });
+
+  test("has no introspection URL when introspection is off", () => {
+    expect(serverUrls({ ...local, introspectionEnabled: false }).introspection).toBeNull();
   });
 });

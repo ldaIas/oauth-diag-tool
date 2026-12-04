@@ -37,6 +37,7 @@ const NAMES: Record<RunKind, string> = {
   probeMcp: "an MCP probe",
   verifyDocument: "a document check",
   verifyToken: "a token check",
+  introspect: "a token introspection",
   discover: "discovery",
 };
 

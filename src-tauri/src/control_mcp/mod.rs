@@ -13,6 +13,7 @@ mod activity;
 mod approvals;
 mod arguments;
 mod changes;
+mod claims;
 mod http;
 mod operations;
 mod runs;

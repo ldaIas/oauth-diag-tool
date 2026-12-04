@@ -3,7 +3,7 @@
 
 //! The local OAuth authorization server (Axum, bound to 127.0.0.1): consent
 //! page, token endpoint (client_credentials / authorization_code / refresh_token,
-//! PKCE), a sample protected `/resource`, RFC 8414 authorization server metadata,
+//! PKCE), RFC 7662 token introspection, a sample protected `/resource`, RFC 8414 authorization server metadata,
 //! and RFC 9728 protected resource metadata for `/resource`. Clients are manually
 //! added, registered through RFC 7591 `/register`, or identified by a Client ID
 //! Metadata Document URL. Access tokens are JWTs signed with a per-server HMAC
@@ -71,6 +71,8 @@ pub struct ServerState {
     pub cimd_allow_http: bool,
     /// Serve `/mcp` and its protected resource metadata
     pub mcp_enabled: bool,
+    /// Serve `POST /introspect`
+    pub introspection_enabled: bool,
     /// Fetched client metadata documents, keyed by client ID URL
     pub cimd_cache: DocumentCache,
     /// Client used to fetch metadata documents; does not follow redirects
@@ -189,8 +191,39 @@ struct JwtClaims {
     iat: i64,
     scope: String,
     jti: String,
+    /// RFC 9068 §2.2. `sub` would name the user if it named anyone but the client, so
+    /// introspection decides whose token it is by this claim.
+    client_id: String,
     /// Always serialized (null for client_credentials tokens) so consumers see a stable shape.
     username: Option<String>,
+}
+
+/// RFC 7662 §2.2. An inactive token is `{"active": false}` and nothing else.
+#[derive(Serialize, Default, Debug, PartialEq)]
+struct IntrospectionResponse {
+    active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    username: Option<String>,
+    /// `Bearer` for access tokens; RFC 7662 registers no value for refresh tokens, so they
+    /// are `refresh_token`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iat: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aud: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iss: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jti: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -240,6 +273,10 @@ struct AuthorizationServerMetadata {
     registration_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_id_metadata_document_supported: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    introspection_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    introspection_endpoint_auth_methods_supported: Option<Vec<String>>,
     /// The fields below are present only on OpenID Providers.
     #[serde(skip_serializing_if = "Option::is_none")]
     jwks_uri: Option<String>,
@@ -286,6 +323,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/authorize", post(authorize_submit))
         .route("/token", post(token_endpoint))
         .route("/register", post(register_endpoint))
+        .route("/introspect", post(introspect_endpoint))
         .route("/resource", get(resource_endpoint))
         .route("/mcp", post(mcp_post).get(mcp_method_not_allowed).delete(mcp_method_not_allowed))
         .with_state(state);
@@ -299,7 +337,14 @@ async fn authorization_server_metadata(
 }
 
 fn server_metadata(state: &ServerState) -> AuthorizationServerMetadata {
-    build_metadata(&state.issuer_url, &state.token_url, state.cimd_enabled, state.dcr_enabled, state.keys.openid())
+    build_metadata(
+        &state.issuer_url,
+        &state.token_url,
+        state.cimd_enabled,
+        state.dcr_enabled,
+        state.introspection_enabled,
+        state.keys.openid(),
+    )
 }
 
 /// OpenID Connect Discovery: the same document as the RFC 8414 metadata.
@@ -389,6 +434,7 @@ fn build_metadata(
     token_url: &str,
     cimd_enabled: bool,
     dcr_enabled: bool,
+    introspection_enabled: bool,
     openid: Option<&KeyRing>,
 ) -> AuthorizationServerMetadata {
     AuthorizationServerMetadata {
@@ -412,6 +458,10 @@ fn build_metadata(
         ],
         registration_endpoint: dcr_enabled.then(|| format!("{}/register", issuer_url)),
         client_id_metadata_document_supported: cimd_enabled.then_some(true),
+        introspection_endpoint: introspection_enabled.then(|| format!("{}/introspect", issuer_url)),
+        introspection_endpoint_auth_methods_supported: introspection_enabled.then(|| {
+            vec!["client_secret_basic".to_string(), "client_secret_post".to_string(), "none".to_string()]
+        }),
         jwks_uri: openid.map(|_| format!("{}/jwks", issuer_url)),
         subject_types_supported: openid.map(|_| vec!["public".to_string()]),
         id_token_signing_alg_values_supported: openid
@@ -1112,6 +1162,7 @@ fn create_jwt_access_token(
         iat: now,
         scope: scope.to_string(),
         jti: uuid::Uuid::new_v4().to_string(),
+        client_id: client.client_id.clone(),
         username: username.map(str::to_string),
     };
 
@@ -1399,6 +1450,75 @@ async fn token_refresh(
         refresh_token: None,
         id_token,
     }))
+}
+
+/// RFC 7662 token introspection. Confidential clients may introspect any token this server
+/// issued; public and metadata-document clients, which prove nothing but their client ID, only
+/// their own. Every other token is inactive, so the answer never tells whether another
+/// client's token is valid.
+async fn introspect_endpoint(State(state): State<ServerState>, headers: HeaderMap, body: String) -> Response {
+    if !state.introspection_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let params: Vec<(String, String)> = form_urlencoded::parse(body.as_bytes()).into_owned().collect();
+    let caller = match authenticate_client(&state, &headers, &params).await {
+        Ok(caller) => caller,
+        Err(error) => return no_store(error.into_response()),
+    };
+    let Some(token) = param(&params, "token").filter(|token| !token.is_empty()) else {
+        return no_store(json_error(StatusCode::BAD_REQUEST, "invalid_request", "Missing 'token' parameter"));
+    };
+    let mut answer = introspect(&state, token, param(&params, "token_type_hint"), Utc::now().timestamp());
+    if caller.kind.is_public() && answer.client_id.as_deref() != Some(caller.client_id.as_str()) {
+        answer = IntrospectionResponse::default();
+    }
+    no_store(Json(answer).into_response())
+}
+
+fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// What this server knows about `token`. The hint only decides which kind is looked up first
+/// (RFC 7662 §2.1).
+fn introspect(state: &ServerState, token: &str, hint: Option<&str>, now: i64) -> IntrospectionResponse {
+    let access = || introspect_access_token(state, token, now);
+    let refresh = || introspect_refresh_token(state, token, now);
+    let found = if hint == Some("refresh_token") { refresh().or_else(access) } else { access().or_else(refresh) };
+    found.unwrap_or_default()
+}
+
+/// Introspection allows no expiry leeway: a token past `exp` is no longer active.
+fn introspect_access_token(state: &ServerState, token: &str, now: i64) -> Option<IntrospectionResponse> {
+    let claims = verify_access_token(&state.keys, token, now).ok().filter(|claims| claims.exp > now)?;
+    Some(IntrospectionResponse {
+        active: true,
+        scope: Some(claims.scope),
+        client_id: Some(claims.client_id),
+        username: claims.username,
+        token_type: Some("Bearer".to_string()),
+        exp: Some(claims.exp),
+        iat: Some(claims.iat),
+        sub: Some(claims.sub),
+        aud: claims.aud,
+        iss: Some(claims.iss),
+        jti: Some(claims.jti),
+    })
+}
+
+fn introspect_refresh_token(state: &ServerState, token: &str, now: i64) -> Option<IntrospectionResponse> {
+    let entry = state.refresh_tokens.lock().ok()?.get(token).cloned().filter(|entry| entry.expires_at > now)?;
+    Some(IntrospectionResponse {
+        active: true,
+        scope: Some(entry.scope),
+        client_id: Some(entry.client_id),
+        username: entry.username,
+        token_type: Some("refresh_token".to_string()),
+        exp: Some(entry.expires_at),
+        iss: Some(state.issuer_url.clone()),
+        ..Default::default()
+    })
 }
 
 fn html_escape(s: &str) -> String {
@@ -1714,12 +1834,18 @@ pub(crate) mod tests {
             "http://localhost:9500/token",
             true,
             true,
+            true,
             None,
         ))
         .unwrap();
         assert_eq!(json["issuer"], "http://localhost:9500");
         assert_eq!(json["authorization_endpoint"], "http://localhost:9500/authorize");
         assert_eq!(json["token_endpoint"], "http://localhost:9500/token");
+        assert_eq!(json["introspection_endpoint"], "http://localhost:9500/introspect");
+        assert_eq!(
+            json["introspection_endpoint_auth_methods_supported"],
+            serde_json::json!(["client_secret_basic", "client_secret_post", "none"])
+        );
     }
 
     fn s256_challenge(verifier: &str) -> String {
@@ -1737,6 +1863,7 @@ pub(crate) mod tests {
             iat: 1,
             scope: "openid".to_string(),
             jti: "jti-1".to_string(),
+            client_id: "client-1".to_string(),
             username: username.map(str::to_string),
         }
     }
@@ -1994,24 +2121,26 @@ pub(crate) mod tests {
 
     #[test]
     fn metadata_advertises_public_auth_and_enabled_registration_methods() {
-        let on = serde_json::to_value(build_metadata("http://localhost:9500", "http://localhost:9500/token", true, true, None)).unwrap();
+        let on = serde_json::to_value(build_metadata("http://localhost:9500", "http://localhost:9500/token", true, true, true, None)).unwrap();
         assert_eq!(on["client_id_metadata_document_supported"], true);
         assert_eq!(on["registration_endpoint"], "http://localhost:9500/register");
         assert!(on["token_endpoint_auth_methods_supported"].as_array().unwrap().contains(&serde_json::json!("none")));
 
-        let off = serde_json::to_value(build_metadata("http://localhost:9500", "http://localhost:9500/token", false, false, None)).unwrap();
+        let off = serde_json::to_value(build_metadata("http://localhost:9500", "http://localhost:9500/token", false, false, false, None)).unwrap();
         assert!(off.get("client_id_metadata_document_supported").is_none());
         assert!(off.get("registration_endpoint").is_none());
+        assert!(off.get("introspection_endpoint").is_none());
+        assert!(off.get("introspection_endpoint_auth_methods_supported").is_none());
         assert!(off["token_endpoint_auth_methods_supported"].as_array().unwrap().contains(&serde_json::json!("none")));
     }
 
     #[test]
     fn metadata_supports_each_method_independently() {
-        let cimd_only = serde_json::to_value(build_metadata("http://x:1", "http://x:1/token", true, false, None)).unwrap();
+        let cimd_only = serde_json::to_value(build_metadata("http://x:1", "http://x:1/token", true, false, false, None)).unwrap();
         assert_eq!(cimd_only["client_id_metadata_document_supported"], true);
         assert!(cimd_only.get("registration_endpoint").is_none());
 
-        let dcr_only = serde_json::to_value(build_metadata("http://x:1", "http://x:1/token", false, true, None)).unwrap();
+        let dcr_only = serde_json::to_value(build_metadata("http://x:1", "http://x:1/token", false, true, false, None)).unwrap();
         assert!(dcr_only.get("client_id_metadata_document_supported").is_none());
         assert_eq!(dcr_only["registration_endpoint"], "http://x:1/register");
     }
@@ -2216,6 +2345,7 @@ pub(crate) mod tests {
                 dcr_enabled: true,
                 cimd_allow_http: true,
                 mcp_enabled: false,
+                introspection_enabled: true,
                 cimd_cache: DocumentCache::default(),
                 http: cimd::http_client(),
                 app_handle: None,
@@ -2599,6 +2729,7 @@ pub(crate) mod tests {
             mcp_url: String::new(),
             token_for_mcp: false,
             signing_alg: String::new(),
+            introspection_url: format!("{}/introspect", ts.base),
         }
     }
 
@@ -2675,6 +2806,31 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(refused.status_code, 401, "{}", refused.body);
+    }
+
+    #[tokio::test]
+    async fn client_code_introspects_with_each_credential_style() {
+        let ts = start(|_| {}).await;
+        for method in [TokenAuthMethod::ClientSecretBasic, TokenAuthMethod::ClientSecretPost, TokenAuthMethod::None] {
+            let request = client_registration::registration_request("E2E", &callback_url(), method, "", "");
+            let response = client_registration::register_client(&Net::default(), &format!("{}/register", ts.base), &request).await.unwrap();
+            let registered: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+            let client_id = registered["client_id"].as_str().unwrap();
+            let secret = registered["client_secret"].as_str().unwrap_or("");
+            let config = e2e_client(&ts, client_id, secret, RegistrationMode::Dcr, method);
+            let (tokens, _) = run_client_flow(&ts, &config).await;
+            let body: serde_json::Value = serde_json::from_str(&tokens.body).unwrap();
+
+            let answer = crate::auth_client::introspect_token(&Net::default(), &config, body["access_token"].as_str().unwrap()).await.unwrap();
+            assert_eq!(answer.status_code, 200, "{method:?}: {}", answer.body);
+            let answer: serde_json::Value = serde_json::from_str(&answer.body).unwrap();
+            assert_eq!((&answer["active"], &answer["client_id"]), (&serde_json::json!(true), &serde_json::json!(client_id)), "{method:?}");
+        }
+
+        let mut config = e2e_client(&ts, "c", "s", RegistrationMode::Preregistered, TokenAuthMethod::None);
+        config.introspection_url = " ".to_string();
+        let error = crate::auth_client::introspect_token(&Net::default(), &config, "t").await.unwrap_err();
+        assert!(error.contains("no introspection URL"), "{error}");
     }
 
     #[tokio::test]
@@ -3461,7 +3617,7 @@ pub(crate) mod tests {
     fn expired_access_tokens_are_refused_after_the_leeway() {
         let set = crate::jws::test_keys::both();
         let token = set
-            .sign(jws::Algorithm::Rs256, "at+jwt", &serde_json::json!({ "iss": "i", "sub": "s", "exp": 1000, "iat": 0, "scope": "", "jti": "j", "username": null }))
+            .sign(jws::Algorithm::Rs256, "at+jwt", &serde_json::json!({ "iss": "i", "sub": "s", "exp": 1000, "iat": 0, "scope": "", "jti": "j", "client_id": "s", "username": null }))
             .unwrap();
         let keys = TokenKeys::Asymmetric(set);
         assert!(verify_access_token(&keys, &token, 1000 + EXPIRY_LEEWAY_SECS).is_ok());
@@ -3503,5 +3659,152 @@ pub(crate) mod tests {
             assert_eq!(error, crate::jwks_verify::JWKS_UNAVAILABLE);
         }
         assert_eq!(crate::jwks_verify::JWKS_UNAVAILABLE, "Unable to verify token - server JWKS not available");
+    }
+
+    impl TestServer {
+        /// Introspects `token`, authenticating with `form` (and Basic credentials when given).
+        async fn introspect(&self, form: &[(&str, &str)], basic: Option<(&str, &str)>) -> (StatusCode, HeaderMap, serde_json::Value) {
+            let mut request = self.http.post(format!("{}/introspect", self.base)).form(form);
+            if let Some((id, secret)) = basic {
+                request = request.basic_auth(id, Some(secret));
+            }
+            let response = request.send().await.unwrap();
+            (response.status(), response.headers().clone(), response.json().await.unwrap_or_default())
+        }
+    }
+
+    /// A confidential client's access and refresh tokens from the client_credentials grant.
+    async fn confidential_tokens(ts: &TestServer, client_id: &str) -> (String, String) {
+        insert_client(&ts.state, client_id, "secret", "client_secret_basic");
+        let (status, body) = ts
+            .token(&[("grant_type", "client_credentials"), ("client_id", client_id), ("client_secret", "secret"), ("scope", "read offline_access")])
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        (body["access_token"].as_str().unwrap().to_string(), body["refresh_token"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn confidential_clients_introspect_any_token_the_server_issued() {
+        let ts = start(|_| {}).await;
+        let (access, refresh) = confidential_tokens(&ts, "issuer-client").await;
+        insert_client(&ts.state, "gateway", "gw-secret", "client_secret_basic");
+
+        let (status, headers, body) = ts.introspect(&[("token", &access)], Some(("gateway", "gw-secret"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(body["active"], true);
+        assert_eq!(body["client_id"], "issuer-client");
+        assert_eq!(body["sub"], "issuer-client");
+        assert_eq!(body["scope"], "read offline_access");
+        assert_eq!(body["token_type"], "Bearer");
+        assert_eq!(body["iss"], ts.base);
+        assert!(body["exp"].as_i64().unwrap() > body["iat"].as_i64().unwrap());
+        assert!(body["jti"].is_string());
+        assert!(body.get("username").is_none() && body.get("aud").is_none());
+
+        let form = [("token", refresh.as_str()), ("client_id", "gateway"), ("client_secret", "gw-secret")];
+        let (_, _, body) = ts.introspect(&form, None).await;
+        assert_eq!((&body["active"], &body["token_type"], &body["client_id"]), (&serde_json::json!(true), &serde_json::json!("refresh_token"), &serde_json::json!("issuer-client")));
+
+        for hint in ["access_token", "refresh_token", "something_else"] {
+            for token in [&access, &refresh] {
+                let (_, _, body) = ts.introspect(&[("token", token), ("token_type_hint", hint)], Some(("gateway", "gw-secret"))).await;
+                assert_eq!(body["active"], true, "the hint only orders the lookups");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn public_clients_introspect_only_their_own_tokens() {
+        let ts = start(|_| {}).await;
+        let (_, registered) = register_public(&ts, None).await;
+        let client_id = registered["client_id"].as_str().unwrap();
+        let own = openid_login(&ts, client_id, "read offline_access", "").await;
+        let (other_access, other_refresh) = confidential_tokens(&ts, "someone-else").await;
+
+        for token in [own["access_token"].as_str().unwrap(), own["refresh_token"].as_str().unwrap()] {
+            let (status, _, body) = ts.introspect(&[("token", token), ("client_id", client_id)], None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!((&body["active"], &body["client_id"]), (&serde_json::json!(true), &serde_json::json!(client_id)));
+        }
+        for token in [&other_access, &other_refresh] {
+            let (status, _, body) = ts.introspect(&[("token", token), ("client_id", client_id)], None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, serde_json::json!({ "active": false }), "as if the token were unknown");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_foreign_and_non_access_tokens_are_inactive() {
+        let ts = start(|_| {}).await;
+        let other = start(|state| state.keys = TokenKeys::Hmac(vec![9; 32])).await;
+        let (foreign, _) = confidential_tokens(&other, "c").await;
+        insert_client(&ts.state, "gateway", "gw-secret", "client_secret_basic");
+        for token in ["not-a-token", "a.b.c", foreign.as_str()] {
+            let (status, _, body) = ts.introspect(&[("token", token)], Some(("gateway", "gw-secret"))).await;
+            assert_eq!((status, body), (StatusCode::OK, serde_json::json!({ "active": false })), "{token}");
+        }
+
+        let oidc = start(|state| state.keys = TokenKeys::Asymmetric(crate::jws::test_keys::both())).await;
+        let (_, registered) = register_public(&oidc, None).await;
+        let client_id = registered["client_id"].as_str().unwrap();
+        let tokens = openid_login(&oidc, client_id, "openid", "").await;
+        let (_, _, body) = oidc.introspect(&[("token", tokens["access_token"].as_str().unwrap()), ("client_id", client_id)], None).await;
+        assert_eq!(body["active"], true);
+        let (_, _, body) = oidc.introspect(&[("token", tokens["id_token"].as_str().unwrap()), ("client_id", client_id)], None).await;
+        assert_eq!(body, serde_json::json!({ "active": false }), "an ID token is not an access token");
+    }
+
+    #[tokio::test]
+    async fn expired_tokens_are_inactive_without_leeway() {
+        let ts = start(|_| {}).await;
+        let (access, refresh) = confidential_tokens(&ts, "c").await;
+        let claims = verify_access_token(&ts.state.keys, &access, Utc::now().timestamp()).unwrap();
+        assert!(introspect(&ts.state, &access, None, claims.exp - 1).active);
+        assert_eq!(introspect(&ts.state, &access, None, claims.exp), IntrospectionResponse::default());
+        let expires_at = ts.state.refresh_tokens.lock().unwrap()[&refresh].expires_at;
+        assert!(introspect(&ts.state, &refresh, None, expires_at - 1).active);
+        assert!(!introspect(&ts.state, &refresh, None, expires_at).active);
+    }
+
+    #[tokio::test]
+    async fn introspection_needs_client_authentication_and_a_token() {
+        let ts = start(|_| {}).await;
+        let (access, _) = confidential_tokens(&ts, "c").await;
+        for (form, basic) in [
+            (vec![("token", access.as_str())], None),
+            (vec![("token", access.as_str())], Some(("c", "wrong"))),
+            (vec![("token", access.as_str()), ("client_id", "c")], None),
+            (vec![("token", access.as_str()), ("client_id", "unknown")], None),
+        ] {
+            let (status, headers, body) = ts.introspect(&form, basic).await;
+            assert_eq!((status, &body["error"]), (StatusCode::UNAUTHORIZED, &serde_json::json!("invalid_client")), "{form:?}");
+            assert_eq!(headers["cache-control"], "no-store");
+        }
+        for form in [vec![], vec![("token", "")]] {
+            let (status, _, body) = ts.introspect(&form, Some(("c", "secret"))).await;
+            assert_eq!((status, &body["error"]), (StatusCode::BAD_REQUEST, &serde_json::json!("invalid_request")));
+        }
+    }
+
+    #[tokio::test]
+    async fn introspection_can_be_turned_off() {
+        let ts = start(|state| state.introspection_enabled = false).await;
+        let (access, _) = confidential_tokens(&ts, "c").await;
+        let (status, _, _) = ts.introspect(&[("token", &access)], Some(("c", "secret"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, metadata) = fetch(&ts, "/.well-known/oauth-authorization-server").await;
+        assert!(metadata.get("introspection_endpoint").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_introspection_endpoint_follows_the_public_url() {
+        let ts = start(|state| state.issuer_url = "https://tunnel.example".to_string()).await;
+        let (_, metadata) = fetch(&ts, "/.well-known/oauth-authorization-server").await;
+        assert_eq!(metadata["introspection_endpoint"], "https://tunnel.example/introspect");
+        let (access, _) = confidential_tokens(&ts, "c").await;
+        let (_, _, body) = ts.introspect(&[("token", &access)], Some(("c", "secret"))).await;
+        assert_eq!(body["iss"], "https://tunnel.example");
     }
 }

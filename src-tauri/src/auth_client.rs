@@ -92,6 +92,8 @@ pub struct ClientConfig {
     pub signing_alg: String,
     /// Space-separated `id_token_signing_alg_values_supported` from discovery.
     pub signing_algs_supported: String,
+    /// The RFC 7662 endpoint the Introspect button sends tokens to; empty for none.
+    pub introspection_url: String,
 }
 
 /// Field payload shared by the create and update client-config commands.
@@ -125,6 +127,8 @@ pub struct ClientConfigInput {
     pub signing_alg: String,
     /// Space-separated `id_token_signing_alg_values_supported` from discovery.
     pub signing_algs_supported: String,
+    /// The RFC 7662 endpoint the Introspect button sends tokens to; empty for none.
+    pub introspection_url: String,
 }
 
 /// A client config resolved from the database with its JSON blobs parsed.
@@ -151,6 +155,8 @@ pub struct ResolvedClientConfig {
     pub token_for_mcp: bool,
     /// Asked for in the generated client metadata document; empty for none
     pub signing_alg: String,
+    /// Empty when the config has no introspection endpoint.
+    pub introspection_url: String,
 }
 
 impl ResolvedClientConfig {
@@ -365,7 +371,7 @@ struct CallbackState {
 pub fn get_all(conn: &Connection) -> Result<Vec<ClientConfig>, String> {
     log::info!("get_client_configs called");
     let mut stmt = conn
-        .prepare("SELECT id, name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, refresh_token, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, signing_algs_supported FROM oauth_client_configs")
+        .prepare("SELECT id, name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, refresh_token, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, signing_algs_supported, introspection_url FROM oauth_client_configs")
         .map_err(|e| {
             log::error!("failed to prepare query: {}", e);
             e.to_string()
@@ -396,6 +402,7 @@ pub fn get_all(conn: &Connection) -> Result<Vec<ClientConfig>, String> {
                 token_for_mcp: row.get(20)?,
                 signing_alg: row.get(21)?,
                 signing_algs_supported: row.get(22)?,
+                introspection_url: row.get(23)?,
             })
         })
         .map_err(|e| e.to_string())?
@@ -426,8 +433,8 @@ pub fn create(conn: &Connection, config: &ClientConfigInput) -> Result<i64, Stri
     log::info!("create_client_config: name={}", name);
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, signing_algs_supported) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
-        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, config.client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp, config.signing_alg.trim(), config.signing_algs_supported],
+        "INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, signing_algs_supported, introspection_url) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, config.client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp, config.signing_alg.trim(), config.signing_algs_supported, config.introspection_url.trim()],
     )
     .map_err(|e| {
         log::error!("failed to insert client config: {}", e);
@@ -453,8 +460,8 @@ pub fn update(conn: &Connection, id: i64, config: &ClientConfigInput) -> Result<
     let local_id = local_client_id(id, config);
     let client_id = local_id.as_deref().unwrap_or(&config.client_id);
     conn.execute(
-        "UPDATE oauth_client_configs SET name = ?1, issuer_url = ?2, authorization_url = ?3, token_url = ?4, client_id = ?5, client_secret = ?6, scopes = ?7, grant_type = ?8, extra_params = ?9, disabled_params = ?10, disabled_token_params = ?11, scopes_supported = ?12, disabled_refresh_params = ?13, resource_url = ?14, registration_mode = ?15, token_auth_method = ?16, serve_client_metadata = ?17, mcp_url = ?18, token_for_mcp = ?19, signing_alg = ?20, signing_algs_supported = ?21 WHERE id = ?22",
-        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp, config.signing_alg.trim(), config.signing_algs_supported, id],
+        "UPDATE oauth_client_configs SET name = ?1, issuer_url = ?2, authorization_url = ?3, token_url = ?4, client_id = ?5, client_secret = ?6, scopes = ?7, grant_type = ?8, extra_params = ?9, disabled_params = ?10, disabled_token_params = ?11, scopes_supported = ?12, disabled_refresh_params = ?13, resource_url = ?14, registration_mode = ?15, token_auth_method = ?16, serve_client_metadata = ?17, mcp_url = ?18, token_for_mcp = ?19, signing_alg = ?20, signing_algs_supported = ?21, introspection_url = ?22 WHERE id = ?23",
+        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp, config.signing_alg.trim(), config.signing_algs_supported, config.introspection_url.trim(), id],
     )
     .map_err(|e| {
         log::error!("failed to update client config: {}", e);
@@ -506,9 +513,9 @@ pub fn issuer_url(conn: &Connection, id: i64) -> Result<String, String> {
 }
 
 pub fn lookup_config(conn: &Connection, id: i64) -> Result<ResolvedClientConfig, String> {
-    let (name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params_str, disabled_params_str, disabled_token_params_str, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg) = conn
+    let (name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params_str, disabled_params_str, disabled_token_params_str, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, introspection_url) = conn
         .query_row(
-            "SELECT name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params, disabled_params, disabled_token_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg FROM oauth_client_configs WHERE id = ?1",
+            "SELECT name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params, disabled_params, disabled_token_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, introspection_url FROM oauth_client_configs WHERE id = ?1",
             rusqlite::params![id],
             |row| {
                 Ok((
@@ -529,6 +536,7 @@ pub fn lookup_config(conn: &Connection, id: i64) -> Result<ResolvedClientConfig,
                     row.get::<_, String>(14)?,
                     row.get::<_, bool>(15)?,
                     row.get::<_, String>(16)?,
+                    row.get::<_, String>(17)?,
                 ))
             },
         )
@@ -559,6 +567,7 @@ pub fn lookup_config(conn: &Connection, id: i64) -> Result<ResolvedClientConfig,
         mcp_url,
         token_for_mcp,
         signing_alg,
+        introspection_url,
     })
 }
 
@@ -1072,7 +1081,16 @@ pub async fn refresh_token_flow(
 /// is up. The server authenticates a metadata-document client by fetching its document, so a
 /// locally served one has to be reachable for the length of the request.
 async fn post_with_local_document(net: &Net, config: &ResolvedClientConfig, request: &TokenRequest) -> Result<AuthResponse, String> {
-    let post = post_token_request(net, &config.token_url, request);
+    post_to_with_local_document(net, config, &config.token_url, request).await
+}
+
+async fn post_to_with_local_document(
+    net: &Net,
+    config: &ResolvedClientConfig,
+    url: &str,
+    request: &TokenRequest,
+) -> Result<AuthResponse, String> {
+    let post = post_token_request(net, url, request);
     let Some(document) = local_client_document(config) else {
         return post.await;
     };
@@ -1101,6 +1119,27 @@ async fn while_serving_document<F: std::future::Future>(
     let output = work.await;
     stop_listener(shutdown_tx, server).await;
     output
+}
+
+/// Asks the config's RFC 7662 introspection endpoint about `token`, authenticating the way the
+/// config's token requests do. Any HTTP answer, errors included, is the response.
+pub async fn introspect_token(net: &Net, config: &ResolvedClientConfig, token: &str) -> Result<AuthResponse, String> {
+    let url = config.introspection_url.trim();
+    if url.is_empty() {
+        return Err("This configuration has no introspection URL. Pull the server's metadata or enter one.".to_string());
+    }
+    let credentials = client_registration::client_credentials(
+        config.credential_style(),
+        &config.client_id,
+        &config.client_secret,
+        &HashSet::new(),
+    );
+    let mut params = vec![
+        ("token".to_string(), token.to_string()),
+        ("token_type_hint".to_string(), "access_token".to_string()),
+    ];
+    params.extend(credentials.body);
+    post_to_with_local_document(net, config, url, &TokenRequest { params, basic: credentials.basic }).await
 }
 
 /// GETs the config's resource URL with the access token, reporting whatever the resource
@@ -1327,6 +1366,7 @@ mod tests {
             token_for_mcp: true,
             signing_alg: "ML-DSA-65".to_string(),
             signing_algs_supported: "RS256 ML-DSA-65".to_string(),
+            introspection_url: "http://localhost:9500/introspect".to_string(),
         }
     }
 
@@ -1402,6 +1442,8 @@ mod tests {
         assert!(config.serve_client_metadata);
         assert_eq!(config.mcp_url, "https://mcp.example.com/mcp-endpoint");
         assert!(config.token_for_mcp);
+        assert_eq!(config.introspection_url, "http://localhost:9500/introspect");
+        assert_eq!(lookup_config(&conn, config.id).unwrap().introspection_url, "http://localhost:9500/introspect");
     }
 
     #[test]
@@ -1418,6 +1460,7 @@ mod tests {
         updated.serve_client_metadata = false;
         updated.mcp_url = String::new();
         updated.token_for_mcp = false;
+        updated.introspection_url = "  https://as.example/introspect ".to_string();
         update(&conn, id, &updated).unwrap();
 
         let config = &get_all(&conn).unwrap()[0];
@@ -1428,6 +1471,7 @@ mod tests {
         assert!(!config.serve_client_metadata);
         assert_eq!(config.mcp_url, "");
         assert!(!config.token_for_mcp);
+        assert_eq!(config.introspection_url, "https://as.example/introspect");
     }
 
     #[test]
@@ -1583,6 +1627,7 @@ mod tests {
             mcp_url: String::new(),
             token_for_mcp: false,
             signing_alg: String::new(),
+            introspection_url: String::new(),
         }
     }
 

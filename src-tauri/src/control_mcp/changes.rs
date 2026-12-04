@@ -90,6 +90,7 @@ pub struct SettingsPatch {
     pub oidc_enabled: Option<bool>,
     pub rsa_signing: Option<bool>,
     pub ml_dsa_signing: Option<bool>,
+    pub introspection_enabled: Option<bool>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -368,6 +369,7 @@ fn plan_update_server(ctx: &AppContext, conn: &Connection, id: i64, patch: &Sett
         ("OpenID Connect", &mut next.oidc_enabled, patch.oidc_enabled),
         ("RS256 signing key", &mut next.rsa_signing, patch.rsa_signing),
         ("ML-DSA-65 signing key", &mut next.ml_dsa_signing, patch.ml_dsa_signing),
+        ("Token introspection", &mut next.introspection_enabled, patch.introspection_enabled),
     ] {
         if let Some(value) = value.filter(|value| value != field) {
             changes.push(line(label, yes_no(*field), yes_no(value)));
@@ -395,9 +397,9 @@ fn plan_update_server(ctx: &AppContext, conn: &Connection, id: i64, patch: &Sett
     let mut notes = Vec::new();
     if !next.public_url.is_empty() || exposed {
         notes.push(format!(
-            "With this change: login as a server user {}, dynamic client registration {}, client ID metadata documents {}, http client ID URLs {}, MCP endpoint {}, OpenID Connect {}.",
+            "With this change: login as a server user {}, dynamic client registration {}, client ID metadata documents {}, http client ID URLs {}, MCP endpoint {}, OpenID Connect {}, token introspection {}.",
             yes_no(next.user_based), yes_no(next.dcr_enabled), yes_no(next.cimd_enabled), yes_no(next.cimd_allow_http), yes_no(next.mcp_enabled),
-            yes_no(next.oidc_enabled),
+            yes_no(next.oidc_enabled), yes_no(next.introspection_enabled),
         ));
         notes.push(if next.redirect_url_override.is_empty() {
             "No redirect URL override is set.".to_string()
@@ -564,6 +566,7 @@ fn blank_config() -> ClientConfig {
         token_for_mcp: false,
         signing_alg: String::new(),
         signing_algs_supported: String::new(),
+        introspection_url: String::new(),
     }
 }
 
@@ -590,6 +593,7 @@ fn into_input(config: ClientConfig) -> ClientConfigInput {
         token_for_mcp: config.token_for_mcp,
         signing_alg: config.signing_alg,
         signing_algs_supported: config.signing_algs_supported,
+        introspection_url: config.introspection_url,
     }
 }
 
@@ -741,8 +745,14 @@ fn plan_config(ctx: &AppContext, conn: &Connection, existing: Option<ClientConfi
         }
     }
     if let Some((server, _)) = &copied {
-        let outside: Vec<&str> =
-            url_fields(&next).into_iter().filter(|(_, url)| !url.is_empty() && !is_own_url(server, url)).map(|(label, _)| label).collect();
+        // AI tools cannot set the introspection URL, but the user may have.
+        let introspection = ("Introspection URL", next.introspection_url.as_str());
+        let outside: Vec<&str> = url_fields(&next)
+            .into_iter()
+            .chain([introspection])
+            .filter(|(_, url)| !url.is_empty() && !is_own_url(server, url))
+            .map(|(label, _)| label)
+            .collect();
         if !outside.is_empty() {
             reasons.push(format!(
                 "The secret of a client of server {} would be saved in a configuration with URLs outside that server: {}.",
@@ -815,6 +825,9 @@ fn patched(saved: &ClientConfig, patch: &ConfigPatch, copied: Option<&(ServerCon
             if given.is_none() && field.is_empty() {
                 *field = url;
             }
+        }
+        if server.introspection_enabled && next.introspection_url.is_empty() {
+            next.introspection_url = format!("{issuer}/introspect");
         }
     }
     let mode = if copied.is_some() { Some(RegistrationMode::Preregistered) } else { patch.registration_mode };

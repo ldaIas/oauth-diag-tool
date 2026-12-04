@@ -574,6 +574,33 @@ pub async fn verify_token_as(
     Finished { result, result_id }
 }
 
+/// Asks the config's introspection endpoint about its access token, with the config's credentials.
+pub async fn introspect_token(ctx: &AppContext, id: i64, access_token: &str) -> Result<AuthResponse, String> {
+    let config = config_for_token(ctx, id, access_token);
+    introspect_token_as(ctx, id, config, access_token, &Caller::user(ctx)).await.result
+}
+
+pub async fn introspect_token_as(
+    ctx: &AppContext,
+    id: i64,
+    config: Result<ResolvedClientConfig, String>,
+    access_token: &str,
+    caller: &Caller,
+) -> Finished<AuthResponse> {
+    log::info!("introspect_token called: id={}", id);
+    let net = caller.begin_flow(ctx, FlowKind::Introspect, Some(id), &[]);
+    let run = async {
+        let config = config?;
+        check_local_target(ctx, config.introspection_url.trim(), metadata_document_client_id(&config)).await?;
+        auth_client::introspect_token(&net, &config, access_token).await
+    };
+    let result = run.await;
+    log_failure(&net, result.as_ref().err().map(String::as_str));
+    let secrets = KnownSecrets(vec![access_token.to_string()]);
+    let result_id = record_response(ctx, id, OperationKind::Introspect, secrets, result.as_ref().map_err(String::as_str));
+    Finished { result, result_id }
+}
+
 /// Replaces a running OpenID Provider's signing keys. The old ones stay published until the
 /// tokens they signed have expired. Blocks while the new keys are generated.
 pub fn rotate_server_keys(ctx: &AppContext, id: i64) -> Result<(), String> {
@@ -692,6 +719,7 @@ mod tests {
             token_for_mcp: false,
             signing_alg: String::new(),
             signing_algs_supported: String::new(),
+            introspection_url: format!("{base}/introspect"),
         }
     }
 

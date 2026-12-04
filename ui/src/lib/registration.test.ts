@@ -64,6 +64,7 @@ function metadata(overrides: Partial<ServerMetadataResponse>): ServerMetadataRes
     scopesSupported: "",
     challengeScope: "",
     jwksUri: "",
+    introspectionEndpoint: "",
     idTokenSigningAlgValuesSupported: "",
     trace: [],
     ...overrides,

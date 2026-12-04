@@ -93,6 +93,11 @@ export function ServerSettingsForm({ edit, saved, changed, changedByTool, onRelo
         <HelpTip text={helpText("serverSettings.dcrEnabled")} />
       </label>
       <label className="settings-checkbox">
+        <input type="checkbox" checked={edit.introspectionEnabled} onChange={(e) => onEdit({ introspectionEnabled: e.target.checked })} />
+        <span className="detail-label">Token introspection</span>
+        <HelpTip text={helpText("serverSettings.introspectionEnabled")} />
+      </label>
+      <label className="settings-checkbox">
         <input type="checkbox" checked={edit.mcpEnabled} onChange={(e) => onEdit({ mcpEnabled: e.target.checked })} />
         <span className="detail-label">MCP endpoint</span>
         <HelpTip text={helpText("serverSettings.mcpEnabled")} />

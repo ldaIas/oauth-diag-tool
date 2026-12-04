@@ -36,6 +36,7 @@ const edit: SettingsEdit = {
   oidcEnabled: true,
   rsaSigning: false,
   mlDsaSigning: true,
+  introspectionEnabled: false,
 };
 
 describe("toServerSettings", () => {
@@ -53,6 +54,7 @@ describe("toServerSettings", () => {
       oidcEnabled: true,
       rsaSigning: false,
       mlDsaSigning: true,
+      introspectionEnabled: false,
     });
   });
 
@@ -70,6 +72,7 @@ describe("toServerSettings", () => {
       oidcEnabled: true,
       rsaSigning: false,
       mlDsaSigning: true,
+      introspectionEnabled: false,
     });
   });
 });

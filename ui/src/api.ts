@@ -62,6 +62,8 @@ export interface Api {
   fetchServerMetadata(source: MetadataSource): Promise<MetadataOutcome>;
   /** GETs the config's resource URL with the access token. */
   callResource(id: number, accessToken: string): Promise<AuthOutcome>;
+  /** POSTs the access token to the config's introspection URL; error bodies are responses, not failures. */
+  introspectToken(id: number, accessToken: string): Promise<AuthOutcome>;
   /** Runs the MCP initialize / initialized / tools/list sequence against the config's resource URL. */
   probeMcp(id: number, accessToken: string): Promise<ProbeOutcome>;
   /** POSTs an RFC 7591 registration request for this app to the endpoint; error bodies are responses, not failures. */
@@ -209,6 +211,9 @@ export function createApi(callbacks: ApiCallbacks): Api {
     },
     async callResource(id, accessToken) {
       return toAuthOutcome(await unreported("call_resource", () => commands.callResource(id, accessToken)));
+    },
+    async introspectToken(id, accessToken) {
+      return toAuthOutcome(await unreported("introspect_token", () => commands.introspectToken(id, accessToken)));
     },
     async probeMcp(id, accessToken) {
       return toProbeOutcome(await unreported("probe_mcp", () => commands.probeMcp(id, accessToken)));

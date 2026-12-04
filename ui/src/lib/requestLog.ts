@@ -87,6 +87,7 @@ function clientTarget(flow: LogFlow, entry: LogEntry): Participant {
     case "verifyDocument":
       return "documentHost";
     case "verifyToken":
+    case "introspect":
       return "authServer";
     case "discovery":
       return path.includes(WELL_KNOWN) ? serverRole(path) : "resourceServer";
@@ -166,6 +167,8 @@ function requestPurpose(flow: LogFlow, entry: LogEntry): string | null {
       return "Get client metadata document";
     case "verifyToken":
       return "Get the server's JWKS";
+    case "introspect":
+      return "Introspect token";
     case "discovery":
       return "Ask for a challenge";
     case "registration":
@@ -354,6 +357,8 @@ function flowAction(flow: LogFlow): string {
       return "verify client metadata document";
     case "verifyToken":
       return "verify token";
+    case "introspect":
+      return "introspect token";
     case "discovery":
       return "Discovery";
     case "registration":

@@ -35,6 +35,7 @@ pub enum OperationKind {
     McpProbe,
     VerifyDocument,
     VerifyToken,
+    Introspect,
     Discovery,
     Registration,
 }
@@ -378,6 +379,7 @@ mod tests {
                 authorization_endpoint: String::new(),
                 token_endpoint: String::new(),
                 registration_endpoint: String::new(),
+                introspection_endpoint: String::new(),
                 client_id_metadata_document_supported: false,
                 token_endpoint_auth_methods_supported: String::new(),
                 scopes_supported: String::new(),
