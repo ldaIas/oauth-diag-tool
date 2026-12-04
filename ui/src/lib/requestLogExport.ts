@@ -15,6 +15,7 @@ import {
   type ServerNames,
   type Step,
 } from "./requestLog";
+import { flowMermaid } from "./requestLogMermaid";
 import { escapeJson, visible } from "./visibleText";
 
 export interface ExportInput {
@@ -70,6 +71,9 @@ export function exportMarkdown({ flows, details, skipped, revealed, serverName }
   for (const { flow, steps } of flows) {
     blocks.push(`## ${inlineCode(flowTitle(flow, serverName))}`);
     blocks.push(`Started ${new Date(flow.startedAt).toISOString()}${flow.startedBy === "tool" ? " by an AI tool" : ""}`);
+    if (steps.length > 0) {
+      blocks.push(fenced(flowMermaid({ flow, steps }, serverName), "mermaid"));
+    }
     steps.forEach((step, index) => blocks.push(...stepBlocks(step, index + 1, details, (participant) => participantName(participant, step, flow, serverName))));
   }
   return `${blocks.join("\n\n")}\n`;

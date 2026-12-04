@@ -19,6 +19,7 @@ import {
   type Step,
 } from "../lib/requestLog";
 import { exportJson, exportMarkdown } from "../lib/requestLogExport";
+import { flowMermaid } from "../lib/requestLogMermaid";
 import { listenTo, useAppState } from "../state";
 
 const NO_DETAILS: ReadonlyMap<number, LogEntryDetails> = new Map();
@@ -127,7 +128,7 @@ export function useRequestLog() {
   );
 
   /** Fails when the secrets toggle changes, or the log is closed, before the text is ready. */
-  function exportOf(format: "json" | "markdown", chosen: readonly FlowSteps[]) {
+  function copyOf(build: (log: RequestLog) => Promise<string>) {
     const wanted = latestReveal.current;
     const allowed = () => isOpenLog.current && wanted === latestReveal.current;
     const read = async () => {
@@ -135,16 +136,27 @@ export function useRequestLog() {
         throw new Error("The log is being read again");
       }
       try {
-        const found = await fetchDetails(entryIds(chosen.flatMap(({ steps }) => steps)), wanted);
-        const input = { flows: chosen, details: found, skipped: log.skipped, revealed: wanted, serverName };
+        const text = await build(log);
         setActionError(null);
-        return format === "json" ? exportJson(input) : exportMarkdown(input);
+        return text;
       } catch (err) {
         setActionError(String(err));
         throw err;
       }
     };
     return { read, allowed };
+  }
+
+  function exportOf(format: "json" | "markdown", chosen: readonly FlowSteps[]) {
+    return copyOf(async ({ skipped, revealed }) => {
+      const found = await fetchDetails(entryIds(chosen.flatMap(({ steps }) => steps)), revealed);
+      const input = { flows: chosen, details: found, skipped, revealed, serverName };
+      return format === "json" ? exportJson(input) : exportMarkdown(input);
+    });
+  }
+
+  function mermaidOf(group: FlowSteps) {
+    return copyOf(() => Promise.resolve(flowMermaid(group, serverName)));
   }
 
   return {
@@ -184,5 +196,6 @@ export function useRequestLog() {
       await load();
     },
     exportOf,
+    mermaidOf,
   };
 }

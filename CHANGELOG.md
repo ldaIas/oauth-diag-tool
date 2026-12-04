@@ -9,6 +9,7 @@
 - Let AI tools in full control run logins and tests, with browser logins and new addresses approved in the app [PR](https://github.com/ldaIas/oauth-diag-tool/pull/45)
 - Show recent AI activity in the settings menu and add a setup guide for AI tools [PR](https://github.com/ldaIas/oauth-diag-tool/pull/46)
 - Add a request log that shows the OAuth requests the app sends and receives as a text timeline, grouped into flows, with secrets hidden [PR](https://github.com/ldaIas/oauth-diag-tool/pull/48)
+- Add a sequence diagram view to the request log, with a Mermaid export [PR](https://github.com/ldaIas/oauth-diag-tool/pull/49)
 
 ## [0.1.2] - 2026-11-18
 - Add a per-server Public URL that replaces the loopback issuer in metadata, challenges and tokens, so a server can be used through a tunnel [PR](https://github.com/ldaIas/oauth-diag-tool/pull/31)

@@ -7,9 +7,19 @@ import { anchorOf, shiftFor, type Anchor, type Row } from "../lib/scrollAnchor";
 /** Placed relative to the list, which itself moves when a message appears above it. */
 function rowsOf(list: HTMLElement): Row[] {
   const listTop = list.getBoundingClientRect().top;
+  const heights = new Map<Element, number>();
+  const covered = (element: HTMLElement) => {
+    const body = element.closest(".sequence-body");
+    if (body === null) return 0;
+    // Measured once for each diagram, which can have hundreds of rows.
+    const height = heights.get(body) ?? body.previousElementSibling?.getBoundingClientRect().height ?? 0;
+    heights.set(body, height);
+    return height;
+  };
   return [...list.querySelectorAll<HTMLElement>("[data-anchor]")].map((element) => ({
     key: element.dataset.anchor ?? "",
     open: element.dataset.open === "true",
+    covered: covered(element),
     edges: () => {
       const { top, bottom } = element.getBoundingClientRect();
       return { top: top - listTop, bottom: bottom - listTop };

@@ -18,6 +18,11 @@ export function visible(text: string): string {
     .replace(UNSAFE_EXCEPT_LAYOUT, (char) => `<U+${(char.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}>`);
 }
 
+/** The text on one line. */
+export function visibleLine(text: string): string {
+  return visible(text.replace(/[\r\n\u2028\u2029]+/g, " ")).replace(/\s+/g, " ").trim();
+}
+
 /** The same JSON, with such characters in strings as JSON escapes. */
 export function escapeJson(json: string): string {
   return json.replace(UNSAFE_EXCEPT_LAYOUT, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
