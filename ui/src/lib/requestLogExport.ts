@@ -3,6 +3,7 @@
 
 import { curlCommand } from "./curl";
 import {
+  bodyNote,
   durationText,
   flowTitle,
   hasRequest,
@@ -14,16 +15,19 @@ import {
   type ServerNames,
   type Step,
 } from "./requestLog";
+import { escapeJson, visible } from "./visibleText";
 
 export interface ExportInput {
   flows: readonly FlowSteps[];
   details: ReadonlyMap<number, LogEntryDetails>;
+  /** Requests that were not recorded. */
+  skipped: number;
   /** Whether the values are the real ones. */
   revealed: boolean;
   serverName: ServerNames;
 }
 
-export function exportJson({ flows, details, revealed, serverName }: ExportInput): string {
+export function exportJson({ flows, details, skipped, revealed, serverName }: ExportInput): string {
   const exchange = (entry: LogEntry) => ({ ...entry, ...details.get(entry.id) });
   const exported = flows.map(({ flow, steps }) => ({
     title: flowTitle(flow, serverName),
@@ -37,7 +41,7 @@ export function exportJson({ flows, details, revealed, serverName }: ExportInput
       otherSide: step.otherSide === null ? null : exchange(step.otherSide),
     })),
   }));
-  return JSON.stringify({ secretsIncluded: revealed, flows: exported }, null, 2);
+  return escapeJson(JSON.stringify({ secretsIncluded: revealed, requestsNotRecorded: skipped, flows: exported }, null, 2));
 }
 
 function longestBacktickRun(text: string): number {
@@ -52,14 +56,17 @@ export function fenced(text: string, language = ""): string {
 
 /** Code within a line, on one line whatever the text holds. */
 export function inlineCode(text: string): string {
-  const line = text.replace(/[\r\n\u2028\u2029]+/g, " ");
+  const line = visible(text.replace(/[\r\n\u2028\u2029]+/g, " "));
   if (line.trim() === "") return "(empty)";
   const ticks = "`".repeat(longestBacktickRun(line) + 1);
   return `${ticks} ${line} ${ticks}`;
 }
 
-export function exportMarkdown({ flows, details, revealed, serverName }: ExportInput): string {
+export function exportMarkdown({ flows, details, skipped, revealed, serverName }: ExportInput): string {
   const blocks = ["# OAuth request log", revealed ? "**Contains real secrets.**" : "Secrets are hidden."];
+  if (skipped > 0) {
+    blocks.push(`${skipped} requests were not recorded.`);
+  }
   for (const { flow, steps } of flows) {
     blocks.push(`## ${inlineCode(flowTitle(flow, serverName))}`);
     blocks.push(`Started ${new Date(flow.startedAt).toISOString()}${flow.startedBy === "tool" ? " by an AI tool" : ""}`);
@@ -78,21 +85,37 @@ function stepBlocks(
   const blocks = [
     `### ${position}. ${inlineCode(step.label)}`,
     [`From ${inlineCode(name(step.from))} to ${inlineCode(name(step.to))}`, ...facts.map((fact) => inlineCode(fact))].join(" · "),
-    ...entryBlocks(step.entry, details.get(step.entry.id)),
   ];
+  if (step.isWait) {
+    blocks.push(`Opened ${new Date(step.startedAt).toISOString()}`, ...errorBlocks(step.entry));
+    return blocks;
+  }
+  if (step.entry.kind !== "browser") {
+    blocks.push(...errorBlocks(step.entry));
+  }
+  blocks.push(...entryBlocks(step.entry, details.get(step.entry.id)));
   if (step.otherSide !== null) {
-    blocks.push("**The same exchange as the other side saw it**", ...entryBlocks(step.otherSide, details.get(step.otherSide.id)));
+    blocks.push("**The same exchange as the other side saw it**", ...errorBlocks(step.otherSide), ...entryBlocks(step.otherSide, details.get(step.otherSide.id)));
   }
   return blocks;
 }
 
+function errorBlocks(entry: LogEntry): string[] {
+  return entry.error === null ? [] : ["**Error**", fenced(visible(entry.error))];
+}
+
+function note(body: LogEntryDetails["requestBody"]): string {
+  const text = bodyNote(body);
+  return text === null ? "" : ` (${text})`;
+}
+
 function entryBlocks(entry: LogEntry, details: LogEntryDetails | undefined): string[] {
   const blocks: string[] = [];
-  if (entry.error !== null) {
-    blocks.push("**Error**", fenced(entry.error));
-  }
   if (entry.url !== "") {
-    blocks.push(`**URL**`, fenced(entry.url));
+    blocks.push(`**URL**`, fenced(visible(entry.url)));
+  }
+  if (entry.finalUrl !== null) {
+    blocks.push("**Redirects were followed to**", fenced(visible(entry.finalUrl)));
   }
   const params = entry.kind === "browser" ? queryParams(entry.url) : [];
   if (params.length > 0) {
@@ -103,15 +126,15 @@ function entryBlocks(entry: LogEntry, details: LogEntryDetails | undefined): str
   }
   const curl = hasRequest(entry) ? curlCommand(entry, details) : null;
   if (curl !== null) {
-    blocks.push(`**Request as cURL**${details.requestBody.truncated ? " (the body was cut off)" : ""}`, fenced(curl, "sh"));
+    blocks.push(`**Request as cURL**${note(details.requestBody)}`, fenced(curl, "sh"));
   }
   const response = [
     ...details.responseHeaders.map(({ name, value }) => `${name}: ${value}`),
     ...(details.responseBody.text === "" ? [] : ["", details.responseBody.text]),
   ];
-  if (response.length > 0) {
+  if (response.length > 0 || details.responseBody.notRead) {
     const status = entry.status === null ? "" : ` ${entry.status}`;
-    blocks.push(`**Response${status}**${details.responseBody.truncated ? " (the body was cut off)" : ""}`, fenced(response.join("\n")));
+    blocks.push(`**Response${status}**${note(details.responseBody)}`, ...(response.length === 0 ? [] : [fenced(visible(response.join("\n")))]));
   }
   return blocks;
 }

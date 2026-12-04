@@ -1610,6 +1610,8 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 }
 
 .request-log-flows {
+  /* useScrollAnchor does this, also where the browser cannot. */
+  overflow-anchor: none;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -1627,13 +1629,14 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 
 .request-log-flow-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-bottom: 8px;
 }
 
 .request-log-flow-title {
-  flex: 1;
+  flex: 1 1 200px;
   font-size: 12px;
   font-weight: 600;
   overflow-wrap: anywhere;
@@ -1695,7 +1698,7 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   font-size: 11px;
 }
 
-.request-log-details table { border-collapse: collapse; }
+.request-log-details table { width: 100%; table-layout: fixed; border-collapse: collapse; }
 
 .request-log-details th,
 .request-log-details td {
@@ -1707,5 +1710,5 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   overflow-wrap: anywhere;
 }
 
-.request-log-details th { color: var(--text-dim); white-space: nowrap; }
+.request-log-details th { width: 30%; color: var(--text-dim); }
 .request-log-details .auth-body-content { max-height: 260px; }

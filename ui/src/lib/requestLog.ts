@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { EntryKind, LogEntry_Serialize, LogEntryDetails, LogFlow_Serialize, RequestLogView_Serialize } from "../bindings";
+import { visible } from "./visibleText";
 
 export type LogEntry = LogEntry_Serialize;
 export type LogFlow = LogFlow_Serialize;
@@ -14,8 +15,10 @@ export type StepOutcome = { kind: "ok" | "info" | "pending" | "error"; text: str
 
 /** One exchange or event of a flow. */
 export interface Step {
-  /** The id of `entry`. */
+  /** The id of `entry`, negative for the wait that follows its request. */
   id: number;
+  /** The wait for the user, which is a step of its own. */
+  isWait: boolean;
   from: Participant;
   to: Participant;
   label: string;
@@ -50,12 +53,32 @@ export function pathOf(url: string): string {
   }
 }
 
+/** The metadata path can follow the path of the issuer. */
+const WELL_KNOWN = "/.well-known/";
+
 /** Where a request for this path arrives, by the paths OAuth servers use. */
 function serverRole(path: string): Participant {
-  return path === "/resource" || path === "/mcp" || path.startsWith("/.well-known/oauth-protected-resource") ? "resourceServer" : "authServer";
+  return path === "/resource" || path === "/mcp" || path.includes(`${WELL_KNOWN}oauth-protected-resource`) ? "resourceServer" : "authServer";
 }
 
-function clientTarget(flow: LogFlow, path: string): Participant {
+function clientTarget(flow: LogFlow, entry: LogEntry): Participant {
+  const path = pathOf(entry.url);
+  switch (entry.purpose) {
+    case null:
+      break;
+    case "serverMetadata":
+      return "authServer";
+    case "challenge":
+    case "resourceMetadata":
+    case "mcpInitialize":
+    case "mcpInitialized":
+    case "mcpToolsList":
+      return "resourceServer";
+    default: {
+      const exhaustive: never = entry.purpose;
+      return exhaustive;
+    }
+  }
   switch (flow.kind) {
     case "resource":
     case "mcpProbe":
@@ -63,7 +86,7 @@ function clientTarget(flow: LogFlow, path: string): Participant {
     case "verifyDocument":
       return "documentHost";
     case "discovery":
-      return path.startsWith("/.well-known/") ? serverRole(path) : "resourceServer";
+      return path.includes(WELL_KNOWN) ? serverRole(path) : "resourceServer";
     case "authorize":
     case "refresh":
     case "registration":
@@ -80,7 +103,7 @@ function ends(flow: LogFlow, entry: LogEntry): { from: Participant; to: Particip
   const path = pathOf(entry.url);
   switch (entry.kind) {
     case "clientRequest":
-      return { from: "client", to: clientTarget(flow, path) };
+      return { from: "client", to: clientTarget(flow, entry) };
     case "browser":
       return { from: "browser", to: "authServer" };
     case "callback":
@@ -101,9 +124,30 @@ function ends(flow: LogFlow, entry: LogEntry): { from: Participant; to: Particip
   }
 }
 
-function requestPurpose(flow: LogFlow, path: string): string | null {
-  if (path.startsWith("/.well-known/oauth-protected-resource")) return "Get protected resource metadata";
-  if (path.startsWith("/.well-known/")) return "Get authorization server metadata";
+function requestPurpose(flow: LogFlow, entry: LogEntry): string | null {
+  switch (entry.purpose) {
+    case null:
+      break;
+    case "challenge":
+      return "Ask for a challenge";
+    case "resourceMetadata":
+      return "Get protected resource metadata";
+    case "serverMetadata":
+      return "Get authorization server metadata";
+    case "mcpInitialize":
+      return "MCP initialize";
+    case "mcpInitialized":
+      return "MCP notifications/initialized";
+    case "mcpToolsList":
+      return "MCP tools/list";
+    default: {
+      const exhaustive: never = entry.purpose;
+      return exhaustive;
+    }
+  }
+  const path = pathOf(entry.url);
+  if (path.includes(`${WELL_KNOWN}oauth-protected-resource`)) return "Get protected resource metadata";
+  if (path.includes(WELL_KNOWN)) return "Get authorization server metadata";
   switch (flow.kind) {
     case "authorize":
       return flow.grantType === "authorization_code" ? "Exchange code for token" : "Request token";
@@ -129,10 +173,10 @@ function requestPurpose(flow: LogFlow, path: string): string | null {
 }
 
 function label(flow: LogFlow, entry: LogEntry): string {
-  const request = `${entry.method} ${pathOf(entry.url)}`.trim();
+  const request = visible(`${entry.method} ${pathOf(entry.url)}`.trim());
   switch (entry.kind) {
     case "clientRequest": {
-      const purpose = requestPurpose(flow, pathOf(entry.url));
+      const purpose = requestPurpose(flow, entry);
       return purpose === null ? request : `${purpose}: ${request}`;
     }
     case "browser":
@@ -206,10 +250,15 @@ export function stepsOf(flow: LogFlow, entries: readonly LogEntry[]): Step[] {
     if (partner !== undefined && MAIN_KINDS.includes(partner.kind)) {
       continue;
     }
+    if (entry.kind === "browser") {
+      steps.push(...browserSteps(flow, entry));
+      continue;
+    }
     const otherSide = partner ?? null;
     const outcomes = [outcomeOf(entry), ...(otherSide === null ? [] : [outcomeOf(otherSide)])];
     steps.push({
       id: entry.id,
+      isWait: false,
       ...ends(flow, entry),
       label: label(flow, entry),
       outcome: outcomes.find((outcome) => outcome.kind === "error") ?? outcomeOf(entry),
@@ -220,6 +269,23 @@ export function stepsOf(flow: LogFlow, entries: readonly LogEntry[]): Step[] {
     });
   }
   return steps;
+}
+
+function browserSteps(flow: LogFlow, entry: LogEntry): Step[] {
+  const shared = { startedAt: entry.startedAt, entry, otherSide: null };
+  return [
+    { ...shared, id: entry.id, isWait: false, ...ends(flow, entry), label: label(flow, entry), outcome: { kind: "info", text: "" }, durationMs: null },
+    {
+      ...shared,
+      id: -entry.id,
+      isWait: true,
+      from: "browser",
+      to: "browser",
+      label: "Browser: waiting for the user",
+      outcome: outcomeOf(entry),
+      durationMs: entry.durationMs,
+    },
+  ];
 }
 
 /** The flows that pass the filter, newest first, each with its steps in order. */
@@ -290,6 +356,10 @@ function flowAction(flow: LogFlow): string {
 }
 
 export function flowTitle(flow: LogFlow, serverName: ServerNames): string {
+  return visible(rawFlowTitle(flow, serverName));
+}
+
+function rawFlowTitle(flow: LogFlow, serverName: ServerNames): string {
   const client = flow.clientId === "" ? "" : ` (client ID ${flow.clientId})`;
   if (flow.kind === "inbound") {
     const caller = flow.clientId === "" ? "unidentified caller" : `client ID ${flow.clientId}`;
@@ -301,10 +371,10 @@ export function flowTitle(flow: LogFlow, serverName: ServerNames): string {
 
 export function participantName(participant: Participant, step: Step, flow: LogFlow, serverName: ServerNames): string {
   const serverId = step.entry.serverId ?? step.otherSide?.serverId ?? null;
-  const named = (role: string) => (serverId === null ? role : `${role}: ${serverName(serverId)}`);
+  const named = (role: string) => (serverId === null ? role : visible(`${role}: ${serverName(serverId)}`));
   switch (participant) {
     case "client":
-      return flow.configName === "" ? "OAuth Client" : `OAuth Client: ${flow.configName}`;
+      return flow.configName === "" ? "OAuth Client" : visible(`OAuth Client: ${flow.configName}`);
     case "browser":
       return "Browser";
     case "authServer":
@@ -318,6 +388,16 @@ export function participantName(participant: Participant, step: Step, flow: LogF
       return exhaustive;
     }
   }
+}
+
+export function isFiltered(filter: LogFilter): boolean {
+  return filter.serverId !== null || filter.configId !== null || filter.flowId !== null;
+}
+
+/** Null when the body is all there is. */
+export function bodyNote(body: LogEntryDetails["requestBody"]): string | null {
+  if (body.notRead) return "The body was not read.";
+  return body.truncated ? "The body was cut off." : null;
 }
 
 export function durationText(ms: number | null): string {
@@ -343,7 +423,7 @@ export function isExpanded(step: Step, choices: ReadonlyMap<number, boolean>): b
 }
 
 export function entryIds(steps: readonly Step[]): number[] {
-  return steps.flatMap((step) => (step.otherSide === null ? [step.entry.id] : [step.entry.id, step.otherSide.id]));
+  return [...new Set(steps.flatMap((step) => (step.otherSide === null ? [step.entry.id] : [step.entry.id, step.otherSide.id])))];
 }
 
 /** The backend answers at most this many entries at once. */

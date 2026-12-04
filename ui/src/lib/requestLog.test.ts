@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { durationText, flowTitle, groupFlows, inBatches, isExpanded, NO_FILTER, outcomeOf, queryParams, stepsOf, validFilter } from "./requestLog";
+import { bodyNote, durationText, entryIds, flowTitle, groupFlows, inBatches, isExpanded, isFiltered, NO_FILTER, outcomeOf, participantName, queryParams, stepsOf, validFilter } from "./requestLog";
 import { entry, flow } from "./requestLog.testdata";
 
 const names = (id: number) => `srv${id}`;
@@ -27,10 +27,61 @@ describe("steps", () => {
       entry({ id: 5 }),
     ]);
     expect(steps.map((step) => `${step.from}>${step.to}`)).toEqual([
-      "browser>authServer", "browser>authServer", "browser>client", "authServer>documentHost", "client>authServer",
+      "browser>authServer", "browser>browser", "browser>authServer", "browser>client", "authServer>documentHost", "client>authServer",
     ]);
-    expect(steps[0]?.outcome).toEqual({ kind: "info", text: "callback received" });
-    expect(steps[4]?.label).toBe("Exchange code for token: POST /token");
+    expect(steps[1]?.outcome).toEqual({ kind: "info", text: "callback received" });
+    expect(steps[5]?.label).toBe("Exchange code for token: POST /token");
+  });
+
+  it("shows the wait for the user as a step of its own", () => {
+    const opened = entry({ id: 4, kind: "browser", method: "GET", url: "http://a.test/authorize", status: null, startedAt: 5000, durationMs: 300, error: "gone", ending: "browserClosed" });
+    const [request, wait] = stepsOf(flow(), [opened]);
+    expect(request).toMatchObject({ label: "Initiate authorization: GET /authorize", isWait: false, durationMs: null, outcome: { kind: "info" } });
+    expect(wait).toMatchObject({ label: "Browser: waiting for the user", isWait: true, startedAt: 5000, durationMs: 300, outcome: { kind: "error", text: "browser closed" } });
+    expect(request?.id).not.toBe(wait?.id);
+    expect(stepsOf(flow(), [{ ...opened, pending: true, ending: null, error: null }])[1]?.outcome.text).toBe("waiting for the user");
+  });
+
+  it("finds the roles in discovery and at any metadata path", () => {
+    const to = (values: Parameters<typeof entry>[0], kind: "discovery" | "inbound" = "discovery") => {
+      const [step] = stepsOf(flow({ kind }), [entry({ method: "GET", ...values })]);
+      return `${step?.to} ${step?.label.split(":")[0]}`;
+    };
+    expect(to({ url: "http://k.test/realms/x/.well-known/openid-configuration" })).toBe("authServer Get authorization server metadata");
+    expect(to({ url: "http://k.test/x/.well-known/oauth-protected-resource" })).toBe("resourceServer Get protected resource metadata");
+    expect(to({ url: "http://k.test/custom", purpose: "resourceMetadata" })).toBe("resourceServer Get protected resource metadata");
+    expect(to({ url: "http://k.test/custom", purpose: "serverMetadata" })).toBe("authServer Get authorization server metadata");
+    expect(to({ url: "http://k.test/api", purpose: "challenge" })).toBe("resourceServer Ask for a challenge");
+    expect(to({ url: "http://k.test/api" })).toBe("resourceServer Ask for a challenge");
+    for (const path of ["/resource", "/mcp"]) {
+      expect(to({ kind: "serverRequest", url: `http://a.test${path}` }, "inbound")).toBe(`resourceServer GET ${path}`);
+    }
+    expect(to({ kind: "serverRequest", url: "http://a.test/token" }, "inbound")).toBe("authServer GET /token");
+  });
+
+  it("names a failure without a request", () => {
+    const [step] = stepsOf(flow(), [entry({ kind: "failure", method: "", url: "", status: null, error: "no" })]);
+    expect(step).toMatchObject({ label: "Operation failed", from: "client", to: "client", outcome: { kind: "error", text: "failed" } });
+  });
+
+  it("names MCP steps by their method", () => {
+    const labels = (["mcpInitialize", "mcpInitialized", "mcpToolsList"] as const).map(
+      (purpose) => stepsOf(flow({ kind: "mcpProbe" }), [entry({ purpose, url: "http://a.test/mcp" })])[0]?.label,
+    );
+    expect(labels).toEqual(["MCP initialize: POST /mcp", "MCP notifications/initialized: POST /mcp", "MCP tools/list: POST /mcp"]);
+  });
+
+  it("are in order of time, then of arrival", () => {
+    const steps = stepsOf(flow(), [entry({ id: 3, startedAt: 2000 }), entry({ id: 2, startedAt: 3000 }), entry({ id: 5, startedAt: 1000 }), entry({ id: 4, startedAt: 1000 })]);
+    expect(steps.map((step) => step.id)).toEqual([4, 5, 3, 2]);
+  });
+
+  it("joins a document fetch with the listener's side, and asks for the details of both", () => {
+    const steps = stepsOf(flow(), [entry({ id: 1, kind: "clientMetadata", pairId: 2 }), entry({ id: 2, kind: "documentFetch", pairId: 1 })]);
+    expect(steps.map((step) => [step.id, step.otherSide?.id])).toEqual([[2, 1]]);
+    expect(entryIds(steps)).toEqual([2, 1]);
+    const browser = stepsOf(flow(), [entry({ kind: "browser" })]);
+    expect(entryIds(browser)).toEqual([1]);
   });
 
   it("marks errors, also the other side's, and opens them", () => {
@@ -63,6 +114,13 @@ describe("flows", () => {
     expect(validFilter(both, { serverId: 3, configId: 7, flowId: 2 })).toEqual({ serverId: 3, configId: 7, flowId: 2 });
   });
 
+  it("show hidden characters in names", () => {
+    expect(flowTitle(flow({ configName: "a\u202eb" }), names)).toContain("a<U+202E>b");
+    const [step] = stepsOf(flow(), [entry({ url: "x\u200b/y" })]);
+    expect(step?.label).toContain("<U+200B>");
+    expect(step && participantName("client", step, flow({ configName: "\u0007" }), names)).toBe("OAuth Client: <U+0007>");
+  });
+
   it("have titles", () => {
     expect(flowTitle(flow(), names)).toBe("OAuth Client mine (client ID abc): authorization code");
     expect(flowTitle(flows[1]!, names)).toBe("srv3: requests from unidentified caller");
@@ -73,6 +131,12 @@ describe("helpers", () => {
   it("decode query parameters", () => {
     expect(queryParams("http://a.test/?a=b%20c&a=%zz#x=1")).toEqual([{ name: "a", value: "b c" }, { name: "a", value: "%zz" }]);
     expect(queryParams("http://a.test/")).toEqual([]);
+  });
+
+  it("tell whether a view is filtered and what is missing of a body", () => {
+    expect([isFiltered(NO_FILTER), isFiltered({ ...NO_FILTER, flowId: 1 })]).toEqual([false, true]);
+    const body = { text: "", truncated: false, notRead: false };
+    expect([bodyNote(body), bodyNote({ ...body, truncated: true }), bodyNote({ ...body, notRead: true })]).toEqual([null, "The body was cut off.", "The body was not read."]);
   });
 
   it("format durations and split requests", () => {

@@ -77,6 +77,7 @@ function Shell() {
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
+  const logButton = useRef<HTMLButtonElement>(null);
   const [pullingMetadata, setPullingMetadata] = useState(false);
   // A form submitted with "Use Authorization Server Metadata" waits here until its metadata fetch resolves.
   const pendingFormSubmit = useRef<PendingSubmit | null>(null);
@@ -208,7 +209,7 @@ function Shell() {
       <div className="header">
         <span className="header-title">OAuth Diagnostic</span>
         <span className="header-subtitle">authorization server and client manager</span>
-        <button type="button" className="header-button" aria-expanded={logOpen} onClick={() => setLogOpen(!logOpen)}>
+        <button type="button" className="header-button" ref={logButton} aria-expanded={logOpen} onClick={() => setLogOpen(!logOpen)}>
           Request log
         </button>
         <SettingsMenu />
@@ -221,7 +222,14 @@ function Shell() {
           </span>
         </div>
       )}
-      {logOpen && <RequestLogPanel onClose={() => setLogOpen(false)} />}
+      {logOpen && (
+        <RequestLogPanel
+          onClose={() => {
+            setLogOpen(false);
+            logButton.current?.focus();
+          }}
+        />
+      )}
       {/* Stays mounted behind the log, so that forms and results survive. */}
       <div className="split-layout" hidden={logOpen}>
         {leftCollapsed ? (

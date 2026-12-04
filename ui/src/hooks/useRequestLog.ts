@@ -3,11 +3,13 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { events } from "../bindings";
+import { coalesced } from "../lib/coalesce";
 import {
   entryIds,
   groupFlows,
   inBatches,
   isExpanded,
+  isFiltered,
   NO_FILTER,
   validFilter,
   type FlowSteps,
@@ -29,26 +31,37 @@ export function useRequestLog() {
   const [reveal, setReveal] = useState(false);
   const [filter, setFilter] = useState<LogFilter>(NO_FILTER);
   const [choices, setChoices] = useState<ReadonlyMap<number, boolean>>(new Map());
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   // Answers to a request made before the toggle changed must not be shown after it.
   const latestReveal = useRef(reveal);
-  const newestLoad = useRef(0);
-  const newestDetails = useRef(0);
+  // Nothing is copied any more once the log is closed.
+  const isOpenLog = useRef(false);
+  useEffect(() => {
+    isOpenLog.current = true;
+    return () => {
+      isOpenLog.current = false;
+    };
+  }, []);
 
-  const load = useCallback(async () => {
-    const thisLoad = ++newestLoad.current;
-    const wanted = latestReveal.current;
-    const result = await api.getRequestLog(wanted);
-    if (thisLoad !== newestLoad.current || wanted !== latestReveal.current) {
-      return;
-    }
-    if (result.status === "ok") {
-      setLog(result.data);
-      setError(null);
-    } else {
-      setError(result.error);
-    }
-  }, [api]);
+  const load = useMemo(
+    () =>
+      coalesced(async () => {
+        const wanted = latestReveal.current;
+        const result = await api.getRequestLog(wanted);
+        if (wanted !== latestReveal.current) {
+          return;
+        }
+        if (result.status === "ok") {
+          setLog(result.data);
+          setLoadError(null);
+        } else {
+          setLoadError(result.error);
+        }
+      }),
+    [api],
+  );
 
   useEffect(() => void load(), [load, reveal]);
   useEffect(() => listenTo("request-logged", events.requestLogged, () => void load(), showError), [load, showError]);
@@ -71,41 +84,56 @@ export function useRequestLog() {
     [api],
   );
 
+  const wantedIds = useRef<readonly number[]>([]);
+  const loadDetails = useMemo(
+    () =>
+      coalesced(async () => {
+        const wanted = latestReveal.current;
+        try {
+          const found = await fetchDetails(wantedIds.current, wanted);
+          if (wanted === latestReveal.current) {
+            setDetails(found);
+            setDetailsError(null);
+          }
+        } catch (err) {
+          if (wanted === latestReveal.current) {
+            setDetailsError(String(err));
+          }
+        }
+      }),
+    [fetchDetails],
+  );
+
   // Read again with every change, because a secret learned later is then hidden here too.
   useEffect(() => {
-    const ids = flows.flatMap(({ steps }) => entryIds(steps.filter((step) => isExpanded(step, choices))));
-    const thisLoad = ++newestDetails.current;
-    const isCurrent = () => thisLoad === newestDetails.current && reveal === latestReveal.current;
-    fetchDetails(ids, reveal)
-      .then((found) => {
-        if (isCurrent()) {
-          setDetails(found);
-        }
-      })
-      .catch((err: unknown) => {
-        if (isCurrent()) {
-          setError(String(err));
-        }
-      });
-  }, [flows, choices, reveal, fetchDetails]);
+    wantedIds.current = flows.flatMap(({ steps }) => entryIds(steps.filter((step) => isExpanded(step, choices))));
+    void loadDetails();
+  }, [flows, choices, reveal, loadDetails]);
 
   const serverName = useCallback(
     (id: number) => servers.find((server) => server.id === id)?.configName ?? `Server #${id}`,
     [servers],
   );
 
-  /** Resolves to null when the toggle changed meanwhile. */
-  async function exported(format: "json" | "markdown", chosen: readonly FlowSteps[]): Promise<string | null> {
+  /** Fails when the secrets toggle changes, or the log is closed, before the text is ready. */
+  function exportOf(format: "json" | "markdown", chosen: readonly FlowSteps[]) {
     const wanted = latestReveal.current;
-    if (log === null || log.revealed !== wanted) {
-      return null;
-    }
-    const found = await fetchDetails(chosen.flatMap(({ steps }) => entryIds(steps)), wanted);
-    if (wanted !== latestReveal.current) {
-      return null;
-    }
-    const input = { flows: chosen, details: found, revealed: wanted, serverName };
-    return format === "json" ? exportJson(input) : exportMarkdown(input);
+    const allowed = () => isOpenLog.current && wanted === latestReveal.current;
+    const read = async () => {
+      if (log === null || log.revealed !== wanted) {
+        throw new Error("The log is being read again");
+      }
+      try {
+        const found = await fetchDetails(entryIds(chosen.flatMap(({ steps }) => steps)), wanted);
+        const input = { flows: chosen, details: found, skipped: log.skipped, revealed: wanted, serverName };
+        setActionError(null);
+        return format === "json" ? exportJson(input) : exportMarkdown(input);
+      } catch (err) {
+        setActionError(String(err));
+        throw err;
+      }
+    };
+    return { read, allowed };
   }
 
   return {
@@ -114,7 +142,8 @@ export function useRequestLog() {
     details,
     reveal,
     filter: shownFilter,
-    error,
+    error: loadError ?? detailsError ?? actionError,
+    isFiltered: isFiltered(shownFilter),
     serverName,
     isOpen: (step: Step) => isExpanded(step, choices),
     setFilter,
@@ -131,12 +160,14 @@ export function useRequestLog() {
     async clear() {
       const result = await api.clearRequestLog();
       if (result.status === "error") {
-        setError(result.error);
+        setActionError(result.error);
         return;
       }
+      setActionError(null);
+      setFilter(NO_FILTER);
       setChoices(new Map());
       await load();
     },
-    exported,
+    exportOf,
   };
 }

@@ -2,17 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { LogEntry, LogEntryDetails } from "./requestLog";
+import { isUnsafe } from "./visibleText";
 
 /** Headers curl sets itself, or that describe the connection rather than the request. */
 const SKIPPED_HEADERS = ["host", "content-length", "connection", "transfer-encoding", "accept-encoding", "expect", "upgrade", "te", "trailer"];
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
-/** Characters a terminal could act on when pasted, or that hide or reorder what is shown. */
-const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ud800-\udfff]/;
 
 function escapeUnit(unit: string): string {
   if (unit === "'" || unit === "\\") return `\\${unit}`;
   if (unit === "\n") return "\\n";
-  if (!UNSAFE.test(unit)) return unit;
+  // Old versions of bash see history expansion after an escaped quote.
+  if (unit === "!") return "\\x21";
+  if (!isUnsafe(unit)) return unit;
   // Bytes, because old versions of bash do not know \\u.
   return [...new TextEncoder().encode(unit)].map((byte) => `\\x${byte.toString(16).padStart(2, "0")}`).join("");
 }
@@ -22,7 +23,7 @@ export function shellQuote(text: string): string {
   // A shell word cannot hold NUL, and half of a surrogate pair is not a character.
   const clean = text.replaceAll("\0", "").replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");
   const chars = [...clean];
-  if (chars.some((char) => char.length === 1 && UNSAFE.test(char))) {
+  if (chars.some((char) => char.length === 1 && isUnsafe(char))) {
     return `$'${chars.map((char) => (char.length === 1 ? escapeUnit(char) : char)).join("")}'`;
   }
   return `'${clean.replaceAll("'", "'\\''")}'`;
@@ -44,7 +45,8 @@ export function curlCommand(entry: LogEntry, details: LogEntryDetails): string |
   }
   parts.push(`--url ${shellQuote(entry.url)}`);
   parts.push(...headers.map(({ name, value }) => `-H ${shellQuote(value === "" ? `${name};` : `${name}: ${value}`)}`));
-  if (body !== "") {
+  // curl refuses a body together with --head.
+  if (body !== "" && entry.method !== "HEAD") {
     if (!headers.some(({ name }) => name.toLowerCase() === "content-type")) {
       // Keeps curl from adding a content type of its own.
       parts.push("-H 'Content-Type:'");

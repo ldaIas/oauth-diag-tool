@@ -1,11 +1,14 @@
 // Copyright 2026 Sam Sovereign
 // SPDX-License-Identifier: Apache-2.0
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRequestLog } from "../hooks/useRequestLog";
+import { useScrollAnchor } from "../hooks/useScrollAnchor";
+import { copyText } from "../lib/copyText";
 import { curlCommand } from "../lib/curl";
 import { helpText } from "../lib/help";
 import {
+  bodyNote,
   configs,
   durationText,
   flowTitle,
@@ -18,6 +21,7 @@ import {
   type LogEntryDetails,
   type Step,
 } from "../lib/requestLog";
+import { visible } from "../lib/visibleText";
 import { HelpTip } from "./HelpTip";
 import { chevron } from "./shared";
 
@@ -26,9 +30,24 @@ type Ui = ReturnType<typeof useRequestLog>;
 export function RequestLogPanel({ onClose }: { onClose: () => void }) {
   const ui = useRequestLog();
   const { log, flows, filter } = ui;
+  const { ref: list, onScroll } = useScrollAnchor();
+  const closeButton = useRef<HTMLButtonElement>(null);
+
+  // Without focus in the log, Escape would not reach it.
+  useEffect(() => closeButton.current?.focus(), []);
 
   return (
-    <section className="request-log" aria-label="Request log">
+    <section
+      className="request-log"
+      aria-label="Request log"
+      onKeyDown={(e) => {
+        // An open select or help tip closes itself on Escape.
+        const inControl = e.target instanceof HTMLSelectElement || (e.target instanceof Element && e.target.closest(".help-tip") !== null);
+        if (e.key === "Escape" && !e.defaultPrevented && !inControl) {
+          onClose();
+        }
+      }}
+    >
       <div className="request-log-bar">
         <span className="label-with-help">
           <span className="header-title">Request log</span>
@@ -38,14 +57,14 @@ export function RequestLogPanel({ onClose }: { onClose: () => void }) {
           label="Server"
           all="All servers"
           value={filter.serverId}
-          options={log === null ? [] : serverIds(log).map((id) => ({ id, name: ui.serverName(id) }))}
+          options={log === null ? [] : serverIds(log).map((id) => ({ id, name: visible(ui.serverName(id)) }))}
           onChange={(serverId) => ui.setFilter({ ...filter, serverId })}
         />
         <FilterSelect
           label="Client configuration"
           all="All client configurations"
           value={filter.configId}
-          options={log === null ? [] : configs(log)}
+          options={log === null ? [] : configs(log).map(({ id, name }) => ({ id, name: visible(name) }))}
           onChange={(configId) => ui.setFilter({ ...filter, configId })}
         />
         <FilterSelect
@@ -68,11 +87,11 @@ export function RequestLogPanel({ onClose }: { onClose: () => void }) {
           Show secrets
           <HelpTip text={helpText("requestLog.showSecrets")} />
         </label>
-        <ExportButtons ui={ui} flows={flows} />
+        <ExportButtons ui={ui} flows={flows} what={ui.isFiltered ? "filtered " : ""} />
         <button type="button" className="btn-import" onClick={() => void ui.clear()}>
           Clear
         </button>
-        <button type="button" className="btn-import" onClick={onClose}>
+        <button type="button" className="btn-import" ref={closeButton} onClick={onClose}>
           Close
         </button>
       </div>
@@ -83,7 +102,7 @@ export function RequestLogPanel({ onClose }: { onClose: () => void }) {
       )}
       {ui.error !== null && (
         <span className="form-error" role="alert">
-          {ui.error}
+          {visible(ui.error)}
         </span>
       )}
       {log !== null && log.skipped > 0 && (
@@ -92,8 +111,10 @@ export function RequestLogPanel({ onClose }: { onClose: () => void }) {
           <HelpTip text={helpText("requestLog.skipped")} />
         </span>
       )}
-      <div className="request-log-flows">
-        {log !== null && flows.length === 0 && <span className="request-log-hint">Nothing recorded yet.</span>}
+      <div className="request-log-flows" ref={list} onScroll={onScroll}>
+        {log !== null && flows.length === 0 && (
+          <span className="request-log-hint">{log.flows.length === 0 ? "Nothing recorded yet." : "No flows match the filters."}</span>
+        )}
         {flows.map((group) => (
           <FlowView key={group.flow.id} ui={ui} group={group} />
         ))}
@@ -132,26 +153,24 @@ function FilterSelect({
   );
 }
 
-function ExportButtons({ ui, flows }: { ui: Ui; flows: readonly FlowSteps[] }) {
+function ExportButtons({ ui, flows, what = "" }: { ui: Ui; flows: readonly FlowSteps[]; what?: string }) {
   return (
     <>
-      <CopyButton label="Copy JSON" text={() => ui.exported("json", flows)} />
-      <CopyButton label="Copy Markdown" text={() => ui.exported("markdown", flows)} />
+      <CopyButton label={`Copy ${what}JSON`} start={() => ui.exportOf("json", flows)} />
+      <CopyButton label={`Copy ${what}Markdown`} start={() => ui.exportOf("markdown", flows)} />
     </>
   );
 }
 
-function CopyButton({ label, text }: { label: string; text: () => Promise<string | null> }) {
+function CopyButton({ label, start }: { label: string; start: () => { read: () => Promise<string>; allowed?: () => boolean } }) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
 
   async function copy() {
     let copied = false;
     try {
-      const value = await text();
-      if (value !== null) {
-        await navigator.clipboard.writeText(value);
-        copied = true;
-      }
+      const { read, allowed } = start();
+      await copyText(read, allowed);
+      copied = true;
     } catch (err) {
       console.error("copy failed:", err);
     }
@@ -170,7 +189,7 @@ function FlowView({ ui, group }: { ui: Ui; group: FlowSteps }) {
   const { flow, steps } = group;
   return (
     <article className="request-log-flow">
-      <div className="request-log-flow-head">
+      <div className="request-log-flow-head" data-anchor={`flow-${flow.id}`}>
         <span className="request-log-flow-title">
           {flowTitle(flow, ui.serverName)}
           {flow.startedBy === "tool" && " · started by an AI tool"}
@@ -195,7 +214,7 @@ function StepView({ ui, group, step }: { ui: Ui; group: FlowSteps; step: Step })
   const to = participantName(step.to, step, group.flow, ui.serverName);
   const result = [step.outcome.text, durationText(step.durationMs)].filter((text) => text !== "").join(" · ");
   return (
-    <li className={`request-log-step request-log-step-${step.outcome.kind}`}>
+    <li className={`request-log-step request-log-step-${step.outcome.kind}`} data-anchor={`step-${step.id}`}>
       <button type="button" className="request-log-step-toggle" aria-expanded={open} onClick={() => ui.toggle(step)}>
         <span>{chevron(open)}</span>
         <span className="request-log-who">{from === to ? from : `${from} → ${to}`}</span>
@@ -204,7 +223,7 @@ function StepView({ ui, group, step }: { ui: Ui; group: FlowSteps; step: Step })
       </button>
       {open && (
         <div className="request-log-details">
-          <EntryView entry={step.entry} details={ui.details.get(step.entry.id)} />
+          {step.isWait ? <WaitView entry={step.entry} /> : <EntryView entry={step.entry} details={ui.details.get(step.entry.id)} />}
           {step.otherSide !== null && (
             <>
               <span className="detail-label">The same exchange as the other side saw it</span>
@@ -217,21 +236,36 @@ function StepView({ ui, group, step }: { ui: Ui; group: FlowSteps; step: Step })
   );
 }
 
+function WaitView({ entry }: { entry: LogEntry }) {
+  return (
+    <>
+      <span className="request-log-hint">Opened {new Date(entry.startedAt).toLocaleString()}</span>
+      {entry.error !== null && <span className="form-error">{visible(entry.error)}</span>}
+    </>
+  );
+}
+
 function EntryView({ entry, details }: { entry: LogEntry; details: LogEntryDetails | undefined }) {
   const params = queryParams(entry.url);
   const curl = details !== undefined && hasRequest(entry) ? curlCommand(entry, details) : null;
   return (
     <>
       <span className="request-log-hint">{new Date(entry.startedAt).toLocaleString()}</span>
-      {entry.error !== null && <span className="form-error">{entry.error}</span>}
-      {entry.url !== "" && <pre className="auth-body-content">{`${entry.method} ${entry.url}`.trim()}</pre>}
+      {entry.error !== null && entry.kind !== "browser" && <span className="form-error">{visible(entry.error)}</span>}
+      {entry.url !== "" && <pre className="auth-body-content">{visible(`${entry.method} ${entry.url}`.trim())}</pre>}
+      {entry.finalUrl !== null && (
+        <>
+          <span className="detail-label">Redirects were followed to</span>
+          <pre className="auth-body-content">{visible(entry.finalUrl)}</pre>
+        </>
+      )}
       {params.length > 0 && (
         <table>
           <tbody>
             {params.map(({ name, value }, index) => (
               <tr key={index}>
-                <th scope="row">{name}</th>
-                <td>{value}</td>
+                <th scope="row">{visible(name)}</th>
+                <td>{visible(value)}</td>
               </tr>
             ))}
           </tbody>
@@ -239,8 +273,8 @@ function EntryView({ entry, details }: { entry: LogEntry; details: LogEntryDetai
       )}
       {curl !== null && (
         <span>
-          <CopyButton label="Copy as cURL" text={() => Promise.resolve(curl)} />
-          {details?.requestBody.truncated === true && <span className="request-log-hint"> The body was cut off.</span>}
+          <CopyButton label="Copy as cURL" start={() => ({ read: () => Promise.resolve(curl) })} />
+          {details !== undefined && <span className="request-log-hint"> {bodyNote(details.requestBody)}</span>}
         </span>
       )}
       {details !== undefined && (
@@ -254,15 +288,16 @@ function EntryView({ entry, details }: { entry: LogEntry; details: LogEntryDetai
 }
 
 function MessageView({ title, headers, body }: { title: string; headers: LogEntryDetails["requestHeaders"]; body: LogEntryDetails["requestBody"] }) {
-  if (headers.length === 0 && body.text === "") {
+  const note = bodyNote(body);
+  if (headers.length === 0 && body.text === "" && note === null) {
     return null;
   }
   const lines = headers.map(({ name, value }) => `${name}: ${value}`);
   return (
     <div>
       <span className="detail-label">{title}</span>
-      <pre className="auth-body-content">{[...lines, ...(body.text === "" ? [] : ["", body.text])].join("\n").trim()}</pre>
-      {body.truncated && <span className="request-log-hint">The body was cut off.</span>}
+      <pre className="auth-body-content">{visible([...lines, ...(body.text === "" ? [] : ["", body.text])].join("\n").trim())}</pre>
+      {note !== null && <span className="request-log-hint">{note}</span>}
     </div>
   );
 }
