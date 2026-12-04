@@ -297,6 +297,8 @@ export type FlowKind = "authorize" | "refresh" | "resource" | "mcpProbe" | "veri
 export type LogBody = {
 	text: string,
 	truncated: boolean,
+	/**  There is a body, but nobody read it. */
+	notRead: boolean,
 };
 
 export type LogEntry = LogEntry_Serialize | LogEntry_Deserialize;
@@ -325,6 +327,9 @@ export type LogEntry_Deserialize = {
 	status?: number | null,
 	ending?: BrowserEnding | null,
 	error?: string | null,
+	purpose?: Purpose | null,
+	/**  Where redirects that were followed ended. */
+	finalUrl?: string | null,
 };
 
 export type LogEntry_Serialize = {
@@ -343,6 +348,9 @@ export type LogEntry_Serialize = {
 	status: number | null,
 	ending: BrowserEnding | null,
 	error: string | null,
+	purpose: Purpose | null,
+	/**  Where redirects that were followed ended. */
+	finalUrl: string | null,
 };
 
 export type LogFlow = LogFlow_Serialize | LogFlow_Deserialize;
@@ -435,6 +443,9 @@ export type PromptChange_Serialize = {
 	/**  False for something to know, which has no value before. */
 	isChange: boolean,
 };
+
+/**  What a request is for, where its URL does not say. */
+export type Purpose = "challenge" | "resourceMetadata" | "serverMetadata" | "mcpInitialize" | "mcpInitialized" | "mcpToolsList";
 
 /**  How a client came to exist on a server. */
 export type Registration = 

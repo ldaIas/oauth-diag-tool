@@ -1117,6 +1117,14 @@ pub struct LaunchedBrowser {
     launched_at: std::time::Instant,
 }
 
+#[cfg(test)]
+impl LaunchedBrowser {
+    /// One that was launched before the handoff window.
+    pub fn launched_earlier(child: tokio::process::Child) -> Self {
+        Self { child, launched_at: std::time::Instant::now() - BROWSER_HANDOFF_WINDOW * 2 }
+    }
+}
+
 /// Resolves when the launched browser process exits. Never resolves when the browser
 /// is untracked or its exit looks like a handoff to an existing instance.
 async fn browser_closed(browser: Option<LaunchedBrowser>, handoff_window: std::time::Duration) {

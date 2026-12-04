@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::request_log::{FlowHandle, Recorder, Recording};
+use crate::request_log::{FlowHandle, Purpose, Recorder, Recording};
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -109,11 +109,19 @@ impl Client {
         &self.recorder
     }
 
-    /// The only way to send a request, so that none goes unrecorded.
     pub async fn send(&self, build: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder) -> Result<Response, reqwest::Error> {
+        self.send_for(None, build).await
+    }
+
+    /// Every request is sent here, so that none goes unrecorded.
+    pub async fn send_for(
+        &self,
+        purpose: Option<Purpose>,
+        build: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<Response, reqwest::Error> {
         let request = build(&self.inner).build()?;
         let body = request.body().and_then(|body| body.as_bytes());
-        let mut recording = self.recorder.begin(request.method().as_str(), request.url().as_str(), request.headers(), body);
+        let mut recording = self.recorder.begin(purpose, request.method().as_str(), request.url().as_str(), request.headers(), body);
         match self.inner.execute(request).await {
             Ok(inner) => {
                 recording.response(inner.status().as_u16(), inner.headers(), inner.url().as_str());
@@ -149,7 +157,10 @@ impl Response {
     pub async fn chunk(&mut self) -> Result<Option<axum::body::Bytes>, reqwest::Error> {
         match self.inner.chunk().await {
             Ok(chunk) => {
-                self.recording.body(chunk.as_deref().unwrap_or_default());
+                match &chunk {
+                    Some(chunk) => self.recording.body(chunk),
+                    None => self.recording.body_ended(),
+                }
                 Ok(chunk)
             }
             Err(error) => {

@@ -349,7 +349,7 @@ pub struct Redactor {
     /// Which literals begin with these bytes, so that a text is searched only for the ones it
     /// can contain.
     by_start: HashMap<[u8; MIN_LITERAL], Vec<usize>>,
-    short_literals: Vec<Regex>,
+    short_literals: HashSet<String>,
 }
 
 impl Redactor {
@@ -359,7 +359,7 @@ impl Redactor {
         S: AsRef<str>,
     {
         let mut literals = HashSet::new();
-        let mut short_literals = Vec::new();
+        let mut short_literals = HashSet::new();
         for secret in secrets {
             let secret = secret.as_ref().trim();
             if PROTOCOL_WORDS.iter().any(|word| word.eq_ignore_ascii_case(secret)) {
@@ -371,7 +371,7 @@ impl Redactor {
                 && secret.chars().any(|c| c.is_ascii_digit())
                 && secret.chars().any(|c| c.is_ascii_alphabetic())
             {
-                short_literals.extend(Regex::new(&format!(r"(^|[^\w-]){}($|[^\w-])", regex::escape(secret))));
+                short_literals.insert(secret.to_string());
             }
         }
         let mut literals: Vec<String> = literals.into_iter().collect();
@@ -519,12 +519,32 @@ impl Redactor {
                 out = out.replace(literal.as_str(), PLACEHOLDER);
             }
         }
-        for literal in &self.short_literals {
-            // Each pass consumes the separators, so adjacent repeats need a second one.
-            for _ in 0..2 {
-                replace(&mut out, literal, |c| format!("{}{}{}", &c[1], PLACEHOLDER, &c[2]));
-            }
+        self.hide_short_literals(out)
+    }
+
+    fn hide_short_literals(&self, text: String) -> String {
+        if self.short_literals.is_empty() {
+            return text;
         }
+        let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+        let mut out = String::with_capacity(text.len());
+        let mut copied = 0;
+        let mut previous = None;
+        for (at, c) in text.char_indices() {
+            if at >= copied && !previous.is_some_and(in_word) {
+                let found = (MIN_SHORT_LITERAL..MIN_LITERAL).rev().find(|len| {
+                    text.get(at..at + len).is_some_and(|part| self.short_literals.contains(part))
+                        && !text[at + len..].chars().next().is_some_and(in_word)
+                });
+                if let Some(len) = found {
+                    out.push_str(&text[copied..at]);
+                    out.push_str(PLACEHOLDER);
+                    copied = at + len;
+                }
+            }
+            previous = Some(c);
+        }
+        out.push_str(&text[copied..]);
         out
     }
 

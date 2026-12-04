@@ -7,17 +7,22 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use reqwest::Url;
 
-use super::store::{Body, Entry};
+use super::body;
+use super::store::Entry;
 use crate::redact;
 
 /// Per direction of one exchange.
 const MAX_SECRETS: usize = 64;
 const MIN_SECRET: usize = 5;
+const MAX_IDENTITY_BYTES: usize = 1024;
+/// Codes and tokens of one exchange.
+const MAX_PRESENTED: usize = 4;
 
 #[derive(Default)]
 pub struct Facts {
     pub client_id: Option<String>,
     pub state: Option<String>,
+    pub code_challenge: Option<String>,
     /// Codes and tokens the request presents.
     pub presented: Vec<String>,
     /// Codes and tokens the response hands out.
@@ -26,6 +31,8 @@ pub struct Facts {
     pub registered_client_id: Option<String>,
     pub request_secrets: Vec<String>,
     pub response_secrets: Vec<String>,
+    /// The ones one of the app's servers made itself. Others can repeat what a caller sent.
+    pub made_secrets: Vec<String>,
 }
 
 pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -64,8 +71,8 @@ fn in_pairs(pairs: &[(String, String)]) -> impl Iterator<Item = String> + '_ {
     pairs.iter().filter(|(name, value)| redact::is_secret_name(name) && !is_error_word(name, value)).map(|(_, value)| value.clone())
 }
 
-fn in_json(body: &Body) -> Vec<String> {
-    redact::secrets_in_json(&body.text()).into_iter().filter(|value| !is_error_word("code", value)).collect()
+fn in_body(body: &body::Body, headers: &[(String, String)]) -> Vec<String> {
+    body::secrets(body, headers).into_iter().filter(|value| !is_error_word("code", value)).collect()
 }
 
 fn in_headers(headers: &[(String, String)]) -> Vec<String> {
@@ -77,13 +84,17 @@ fn in_headers(headers: &[(String, String)]) -> Vec<String> {
                 found.push(credential.to_string());
                 found.extend(basic(value).map(|(_, secret)| secret));
             }
-            "cookie" | "set-cookie" => {
-                found.extend(value.split(';').filter_map(|part| part.split_once('=')).map(|(_, cookie)| cookie.trim().to_string()));
-            }
+            "cookie" => found.extend(value.split(';').filter_map(cookie_value)),
+            // What follows the first pair are attributes such as the path.
+            "set-cookie" => found.extend(value.split(';').next().and_then(cookie_value)),
             _ => found.push(value.clone()),
         }
     }
     found
+}
+
+fn cookie_value(pair: &str) -> Option<String> {
+    pair.split_once('=').map(|(_, value)| value.trim().to_string())
 }
 
 fn basic(authorization: &str) -> Option<(String, String)> {
@@ -112,41 +123,46 @@ fn bounded(mut found: Vec<String>) -> Vec<String> {
     found
 }
 
-/// The client ID and state in the query of an authorization request.
-pub fn authorization_request(url: &str) -> Option<(String, String)> {
-    let pairs = query_pairs(url);
-    Some((pick(&pairs, "client_id")?, pick(&pairs, "state")?))
-}
-
 pub fn of(entry: &Entry) -> Facts {
     let mut facts = Facts::default();
     let mut pairs = query_pairs(&entry.url);
     if is_form(&entry.request_headers) {
-        pairs.extend(form_urlencoded::parse(entry.request_body.bytes()).into_owned());
+        pairs.extend(form_urlencoded::parse(entry.request_body.text(&entry.request_headers).as_bytes()).into_owned());
     }
     let authorization = header(&entry.request_headers, "authorization");
     facts.client_id = pick(&pairs, "client_id").or_else(|| authorization.and_then(basic).map(|(id, _)| id));
     facts.state = pick(&pairs, "state");
+    facts.code_challenge = pick(&pairs, "code_challenge");
+    for identity in [&mut facts.client_id, &mut facts.state, &mut facts.code_challenge] {
+        // Too long to be kept as an identity.
+        if identity.as_ref().is_some_and(|value| value.len() > MAX_IDENTITY_BYTES) {
+            *identity = None;
+        }
+    }
     facts.presented = ["code", "refresh_token"].iter().filter_map(|name| pick(&pairs, name)).collect();
     facts.presented.extend(authorization.and_then(bearer));
 
     let mut request_secrets: Vec<String> = in_pairs(&pairs).collect();
     request_secrets.extend(userinfo(&entry.url));
     request_secrets.extend(in_headers(&entry.request_headers));
-    request_secrets.extend(in_json(&entry.request_body));
+    request_secrets.extend(in_body(&entry.request_body, &entry.request_headers));
 
     let mut response_secrets = in_headers(&entry.response_headers);
-    response_secrets.extend(in_json(&entry.response_body));
+    response_secrets.extend(in_body(&entry.response_body, &entry.response_headers));
     if let Some(location) = header(&entry.response_headers, "location") {
         let pairs = query_pairs(location);
         facts.issued.extend(pick(&pairs, "code"));
         response_secrets.extend(in_pairs(&pairs));
         response_secrets.extend(userinfo(location));
     }
-    if let Ok(serde_json::Value::Object(body)) = serde_json::from_slice(entry.response_body.bytes()) {
+    if let Ok(serde_json::Value::Object(body)) = serde_json::from_str(&entry.response_body.text(&entry.response_headers)) {
         let text = |name: &str| body.get(name).and_then(|value| value.as_str()).map(str::to_string);
         facts.issued.extend(["access_token", "refresh_token"].iter().filter_map(|name| text(name)));
-        facts.registered_client_id = text("client_id").filter(|_| entry.status == Some(201));
+        facts.registered_client_id = text("client_id").filter(|id| entry.status == Some(201) && id.len() <= MAX_IDENTITY_BYTES);
+    }
+    facts.presented.truncate(MAX_PRESENTED);
+    if matches!(super::store::path_of(&entry.url).as_str(), "/token" | "/register") {
+        facts.made_secrets = bounded(in_body(&entry.response_body, &entry.response_headers));
     }
     facts.request_secrets = bounded(request_secrets);
     facts.response_secrets = bounded(response_secrets);

@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use crate::discovery::bearer_param;
 use crate::net::{self, Net, Redirects};
+use crate::request_log::Purpose;
 
 const PROBE_PROTOCOL_VERSION: &str = "2025-11-25";
 /// Response headers worth showing; everything else is noise for a protocol check.
@@ -122,7 +123,7 @@ impl Probe {
             }
             request
         };
-        let response = match self.client.send(build).await {
+        let response = match self.client.send_for(Purpose::of_mcp_method(&step.method), build).await {
             Ok(response) => response,
             Err(e) => {
                 self.fail(step, format!("Request failed: {}", crate::auth_client::request_error_detail(&e)));

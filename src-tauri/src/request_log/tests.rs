@@ -144,9 +144,10 @@ fn header_map(pairs: &[(&'static str, &str)]) -> HeaderMap {
 
 /// Records an exchange of an operation without a network.
 fn exchange(flow: &FlowHandle, url: &str, status: u16, headers: &[(&'static str, &str)], body: &[u8]) {
-    let mut recording = Recorder::Flow(flow.clone()).begin("POST", url, &HeaderMap::new(), None);
+    let mut recording = Recorder::Flow(flow.clone()).begin(None, "POST", url, &HeaderMap::new(), None);
     recording.response(status, &header_map(headers), url);
     recording.body(body);
+    recording.body_ended();
 }
 
 fn response_text(log: &RequestLog, known: &[&str]) -> Vec<(String, bool)> {
@@ -728,4 +729,469 @@ fn clearing_keeps_running_operations_in_their_flow() {
     assert_eq!((view.entries.len(), view.flows.len()), (1, 1));
     log.clear();
     assert!(raw(&log).flows.is_empty());
+}
+
+fn server_identity(port: u16, issuer_url: &str) -> ServerIdentity {
+    ServerIdentity { id: 1, port, issuer_url: issuer_url.to_string() }
+}
+
+type Headers<'a> = &'a [(&'static str, &'a str)];
+
+/// A finished request of an outside caller.
+struct Outside<'a> {
+    method: &'a str,
+    url: &'a str,
+    headers: Headers<'a>,
+    body: &'a [u8],
+    status: u16,
+    response_headers: Headers<'a>,
+    response_body: &'a [u8],
+}
+
+impl Default for Outside<'_> {
+    fn default() -> Self {
+        Self { method: "GET", url: "http://localhost/", headers: &[], body: b"", status: 200, response_headers: &[], response_body: b"" }
+    }
+}
+
+impl Outside<'_> {
+    fn put(&self, log: &RequestLog) -> i64 {
+        self.put_with(log, &Default::default())
+    }
+
+    fn put_with(&self, log: &RequestLog, candidates: &store::Candidates) -> i64 {
+        let mut state = log.lock();
+        let mut entry = Entry::new(state.next_id(), EntryKind::ServerRequest, self.method, self.url);
+        entry.request_headers = store::kept_headers(&header_map(self.headers));
+        entry.request_body = Body::whole(self.body);
+        entry.status = Some(self.status);
+        entry.response_headers = store::kept_headers(&header_map(self.response_headers));
+        entry.response_body = Body::whole(self.response_body);
+        let id = entry.id;
+        state.put_inbound(entry, 1, candidates, Vec::new());
+        id
+    }
+}
+
+const JSON: Headers<'static> = &[("content-type", "application/json")];
+const FORM: Headers<'static> = &[("content-type", "application/x-www-form-urlencoded")];
+
+fn hidden_text(log: &RequestLog) -> String {
+    let view = log.view(Some(Vec::new()));
+    let ids: Vec<i64> = view.entries.iter().map(|entry| entry.id).collect();
+    serde_json::to_string(&(view, log.details(&ids, Some(Vec::new())))).unwrap()
+}
+
+#[test]
+fn many_short_secrets_do_not_slow_reads_down() {
+    let log = RequestLog::default();
+    let mut next = 0;
+    for _ in 0..100 {
+        let members: Vec<String> = (0..64)
+            .map(|_| {
+                next += 1;
+                format!("{{\"token\":\"a{next:06}\"}}")
+            })
+            .collect();
+        let body = format!("[{}]", members.join(","));
+        Outside { method: "POST", url: "http://localhost/register", headers: JSON, body: body.as_bytes(), status: 400, ..Default::default() }.put(&log);
+    }
+    let started = Instant::now();
+    log.view(Some(Vec::new()));
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    let most = log.lock().flow_secrets().values().map(Vec::len).max().unwrap();
+    assert!(most <= 64, "{most}");
+}
+
+#[test]
+fn a_known_login_does_not_lift_the_limits() {
+    let log = RequestLog::default();
+    let server = server_identity(1, "");
+    let target = "/authorize?client_id=c&state=s";
+    let admit = |target: &str| log.lock().admit(&server, "GET", target, &HeaderMap::new()).is_some();
+    let admitted = |target: &str| (0..300).filter(|_| admit(target)).count();
+
+    // A stranger's login earns nothing: it shares the limit of open requests with the others.
+    Outside { url: &format!("http://localhost{target}"), ..Default::default() }.put(&log);
+    assert_eq!(admitted(target), 32);
+    assert!(!admit("/x"));
+
+    // The app's own gets through a flood, but not without limit, and only at /authorize.
+    let flow = log.begin(flow_start(FlowKind::Authorize));
+    let wait = flow.browser_opened("http://localhost:1/authorize?client_id=mine&state=s");
+    assert!(!admit("/token?client_id=mine&state=s"));
+    assert_eq!(admitted("/authorize?client_id=mine&state=s"), 16);
+    wait.end(BrowserEnding::Callback, None);
+    drop(flow);
+    assert!(!admit("/authorize?client_id=mine&state=s"));
+}
+
+#[test]
+fn what_identifies_callers_takes_bounded_memory() {
+    let log = RequestLog::default();
+    for n in 0..600 {
+        let long = format!("{n}-{}", "x".repeat(20_000));
+        let body = format!("client_id={long}&state={long}&code={long}&refresh_token={long}");
+        Outside { method: "POST", url: "http://localhost/token", headers: FORM, body: body.as_bytes(), ..Default::default() }.put(&log);
+        let url = format!("http://localhost/authorize?client_id=c{n}&state={n}");
+        Outside { url: &url, ..Default::default() }.put(&log);
+    }
+    let view = raw(&log);
+    assert!(view.flows.iter().all(|flow| flow.client_id.len() <= 1024));
+    assert!(flows(&view, FlowKind::Inbound).len() <= store::MAX_INBOUND_FLOWS);
+    let state = log.lock();
+    assert!(state.key_count() <= view.entries.len() * 8, "{}", state.key_count());
+    assert!(state.inbound_bytes() <= store::MAX_INBOUND_BYTES);
+}
+
+#[test]
+fn keys_go_with_the_entries_that_brought_them() {
+    let log = RequestLog::default();
+    let flow = log.begin(flow_start(FlowKind::Discovery));
+    for n in 0..MAX_APP_ENTRIES * 2 {
+        let body = format!("{{\"access_token\":\"token-number-{n}\"}}");
+        exchange(&flow, "http://a.test/token", 200, JSON, body.as_bytes());
+    }
+    assert!(log.lock().key_count() <= MAX_APP_ENTRIES);
+}
+
+#[test]
+fn cookie_attributes_are_not_secrets() {
+    let log = RequestLog::default();
+    let flow = log.begin(flow_start(FlowKind::Discovery));
+    exchange(&flow, "http://a.test/", 200, &[("set-cookie", "sid=cookie-value-1; Path=/resource-path; SameSite=Strict")], b"");
+    exchange(&flow, "http://a.test/resource-path", 200, &[], b"Strict and cookie-value-1");
+    let hidden = hidden_text(&log);
+    assert!(hidden.contains("/resource-path") && hidden.contains("Strict and"), "{hidden}");
+    assert!(!hidden.contains("cookie-value-1"));
+}
+
+#[tokio::test]
+async fn a_body_that_broke_off_is_cut() {
+    let secret = "Zq7Wv9Xk3Lm5Np8R";
+    for cut in 1..secret.len() {
+        let log = RequestLog::default();
+        let flow = log.begin(flow_start(FlowKind::Discovery));
+        let mut recording = Recorder::Flow(flow.clone()).begin(None, "GET", "http://a.test/", &HeaderMap::new(), None);
+        recording.response(200, &header_map(&[("content-length", "900")]), "http://a.test/");
+        recording.body(format!("some text {}", &secret[..cut]).as_bytes());
+        drop(recording);
+        let (shown, truncated) = response_text(&log, &[secret]).remove(0);
+        assert!(truncated);
+        assert!(cut < 4 || !shown.contains(&secret[..cut]), "{shown}");
+    }
+
+    // The same when the server goes away in the middle of an answer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0; 1024]).await;
+        stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 900\r\n\r\nsome text").await.unwrap();
+    });
+    let log = RequestLog::default();
+    fetch(&Net::new(REQUEST_TIMEOUT, None).in_flow(log.begin(flow_start(FlowKind::Discovery))), &url).await.unwrap_err();
+    assert!(response_text(&log, &[])[0].1);
+
+    // And when a caller of a server does.
+    let log = RequestLog::default();
+    let router = Router::new().route("/", post(|body: String| async move { body }));
+    let base = serve(record_server(router, log.clone(), server_identity(1, ""))).await;
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(base.strip_prefix("http://").unwrap()).await.unwrap();
+        stream.write_all(b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 900\r\n\r\nsome text").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let view = settled(&log, |view| view.entries.len() == 1).await;
+    assert!(log.details(&[view.entries[0].id], None)[0].request_body.truncated);
+}
+
+#[test]
+fn secrets_are_hidden_in_every_kind_of_body() {
+    let wide = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let part = "--b\r\nContent-Disposition: form-data; name=\"client_secret\"\r\n\r\nplanted-value-1\r\n--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nkept\r\n--b--\r\n";
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("multipart/form-data; boundary=b", part.as_bytes().to_vec()),
+        ("multipart/form-data", part.as_bytes().to_vec()),
+        ("application/json; charset=utf-16le", wide("{\"password\":\"planted-value-1\"}")),
+        ("application/json", wide("{\"password\":\"planted-value-1\"}")),
+        ("text/event-stream", b"data: {\"password\":\ndata: \"planted-value-1\"}\n\n".to_vec()),
+        ("text/event-stream", b"data: {\"userData\":{\"a\":\r\ndata: \"planted-value-1\"}}\r\n\r\n".to_vec()),
+    ];
+    for (content_type, body) in cases {
+        let log = RequestLog::default();
+        let flow = log.begin(flow_start(FlowKind::Discovery));
+        exchange(&flow, "http://a.test/", 200, &[("content-type", content_type)], &body);
+        let shown = response_text(&log, &[]).remove(0).0;
+        let spread = "planted-value-1".chars().map(String::from).collect::<Vec<_>>().join("\0");
+        assert!(!shown.contains("planted-value-1") && !shown.contains(&spread), "{content_type}: {shown}");
+    }
+}
+
+#[test]
+fn secrets_in_the_urls_of_an_operation_are_hidden_in_its_answers() {
+    run(
+        |ctx| async move {
+            let echo = serve(Router::new().fallback(|| async { (axum::http::StatusCode::BAD_REQUEST, "you sent PLANTEDkey1") })).await;
+            actions::discover(&ctx, "", ResourceKind::Resource, &format!("{echo}/?custom=PLANTEDkey1")).await.err().unwrap();
+            actions::register_client(&ctx, &format!("{echo}/register?custom=PLANTEDkey1"), "Reg", "", TokenAuthMethod::None).await.unwrap();
+            assert!(revealed(&ctx.request_log).contains("you sent PLANTEDkey1"));
+            let hidden = redacted(&ctx);
+            assert!(!hidden.contains("PLANTEDkey1"), "{hidden}");
+        },
+        |_| {},
+    );
+}
+
+/// A login of an app that is not this one: five requests, the token request accepted.
+fn outside_login(log: &RequestLog) {
+    let url = "http://localhost/authorize?client_id=user-app&state=user-state";
+    Outside { url, ..Default::default() }.put(log);
+    let location: Headers = &[("location", "http://h.test/cb?code=user-code-1&state=user-state")];
+    Outside { method: "POST", url, status: 302, response_headers: location, ..Default::default() }.put(log);
+    let body = b"grant_type=authorization_code&code=user-code-1&client_id=user-app";
+    Outside { method: "POST", url: "http://localhost/token", headers: FORM, body, response_headers: JSON, response_body: br#"{"access_token":"user-token-1"}"#, ..Default::default() }.put(log);
+    for _ in 0..2 {
+        Outside { url: "http://localhost/resource", headers: &[("authorization", "Bearer user-token-1")], ..Default::default() }.put(log);
+    }
+}
+
+#[test]
+fn many_small_callers_do_not_push_out_a_finished_login() {
+    let log = RequestLog::default();
+    outside_login(&log);
+    for n in 0..MAX_INBOUND_ENTRIES * 2 {
+        Outside { url: &format!("http://localhost/authorize?client_id=c{n}&state={n}"), status: 400, ..Default::default() }.put(&log);
+    }
+    let login_entries = || {
+        let view = raw(&log);
+        let login = view.flows.iter().find(|flow| flow.client_id == "user-app").expect("the login is gone");
+        in_flow(&view, login.id).len()
+    };
+    assert_eq!(login_entries(), 5);
+    // Nor do fewer callers with more requests each.
+    for n in 0..MAX_INBOUND_ENTRIES * 2 {
+        let caller = n % (store::MAX_INBOUND_FLOWS - 10);
+        Outside { url: &format!("http://localhost/authorize?client_id=d{caller}&state={caller}"), status: 400, ..Default::default() }.put(&log);
+    }
+    assert_eq!(login_entries(), 5);
+}
+
+#[test]
+fn a_caller_with_the_apps_token_cannot_push_out_the_app_or_hide_text_elsewhere() {
+    let log = RequestLog::default();
+    let flow = log.begin(flow_start(FlowKind::Authorize));
+    exchange(&flow, "http://a.test/token", 200, JSON, br#"{"access_token":"the-apps-token"}"#);
+    let other = log.begin(flow_start(FlowKind::Discovery));
+    exchange(&other, "http://b.test/", 200, &[], b"innocent words");
+    for n in 0..1000 {
+        let body = format!("client_secret=innocent&password=value-{n}");
+        let headers: Headers = &[("authorization", "Bearer the-apps-token"), ("content-type", "application/x-www-form-urlencoded")];
+        Outside { method: "POST", url: "http://localhost/resource", headers, body: body.as_bytes(), status: 400, ..Default::default() }.put(&log);
+    }
+    let view = raw(&log);
+    let app = |flow: &FlowHandle| in_flow(&view, flow.0.id).iter().filter(|entry| entry.kind == EntryKind::ClientRequest).count();
+    assert_eq!((app(&flow), app(&other)), (1, 1));
+    let joined = in_flow(&view, flow.0.id).len() - 1;
+    assert!((1..=store::MAX_JOINED).contains(&joined), "{joined}");
+    let ids: Vec<i64> = in_flow(&view, other.0.id).iter().map(|entry| entry.id).collect();
+    assert_eq!(log.details(&ids, Some(Vec::new()))[0].response_body.text, "innocent words");
+}
+
+#[test]
+fn only_the_request_the_app_sent_is_the_other_side_of_it() {
+    let server = server_identity(8099, "https://pub.test");
+    let begin = |url: &str| {
+        let log = RequestLog::default();
+        let flow = log.begin(flow_start(FlowKind::Discovery));
+        let recording = Recorder::Flow(flow.clone()).begin(None, "GET", url, &header_map(&[("accept", "*/*")]), None);
+        (log, flow, recording)
+    };
+    let receive = |log: &RequestLog, headers: Headers| {
+        let candidates = log.lock().admit(&server, "GET", "/x", &header_map(headers)).unwrap();
+        let id = Outside { url: "http://localhost:8099/x", headers, ..Default::default() }.put_with(log, &candidates);
+        raw(log).entries.into_iter().find(|entry| entry.id == id).unwrap()
+    };
+    let local = "http://localhost:8099/x";
+    for (url, headers, paired) in [
+        (local, &[("accept", "*/*"), ("host", "localhost:8099")] as Headers, true),
+        ("https://pub.test/x", &[("accept", "*/*"), ("host", "pub.test"), ("x-forwarded-for", "1.2.3.4")], true),
+        ("https://pub.test/x", &[("accept", "*/*"), ("host", "localhost:8099")], true),
+        ("https://pub.test/x", &[("accept", "*/*"), ("host", "other.test")], false),
+        ("https://elsewhere.test/x", &[("accept", "*/*"), ("host", "elsewhere.test")], false),
+        (local, &[("accept", "*/*"), ("host", "pub.test")], false),
+        (local, &[("accept", "*/*"), ("host", "localhost:8099"), ("cookie", "sid=strangers-cookie")], false),
+        (local, &[("accept", "*/*"), ("host", "localhost:8099"), ("user-agent", "curl/8")], false),
+        (local, &[("host", "localhost:8099")], false),
+    ] {
+        let (log, flow, recording) = begin(url);
+        let entry = receive(&log, headers);
+        assert_eq!(entry.pair_id.is_some(), paired, "{url} {headers:?}");
+        assert_eq!(entry.flow_id == flow.0.id, paired);
+        drop(recording);
+        assert!(!log.lock().secrets().contains(&"strangers-cookie".to_string()));
+    }
+
+    // Two that fit: neither is believed.
+    let (log, flow, recording) = begin(local);
+    let headers: Headers = &[("accept", "*/*"), ("host", "localhost:8099")];
+    let first = receive(&log, headers);
+    assert_eq!(first.flow_id, flow.0.id);
+    receive(&log, headers);
+    drop(recording);
+    let view = raw(&log);
+    assert!(view.entries.iter().all(|entry| entry.pair_id.is_none()));
+    assert_eq!(in_flow(&view, flow.0.id).len(), 1, "{view:?}");
+}
+
+#[tokio::test]
+async fn a_followed_redirect_keeps_the_url_that_was_sent() {
+    let router = Router::new()
+        .route("/from", get(|| async { axum::response::Redirect::temporary("/to") }))
+        .route("/to", get(|| async { "there" }));
+    let base = serve(router).await;
+    let log = RequestLog::default();
+    let net = Net::new(REQUEST_TIMEOUT, None).in_flow(log.begin(flow_start(FlowKind::Discovery)));
+    let url = format!("{base}/from");
+    let client = net.client(&url, Redirects::SameOrigin, REQUEST_TIMEOUT).await.unwrap();
+    crate::net::read_text(client.send(|c| c.get(&url)).await.unwrap()).await.unwrap();
+    let entry = raw(&log).entries.remove(0);
+    assert_eq!((entry.url, entry.final_url), (url, Some(format!("{base}/to"))));
+}
+
+#[tokio::test]
+async fn a_body_nobody_read_is_not_shown_as_empty() {
+    let log = RequestLog::default();
+    let base = serve(record_server(Router::new(), log.clone(), server_identity(1, ""))).await;
+    reqwest::Client::new().post(format!("{base}/nowhere")).body("a body").send().await.unwrap();
+    reqwest::get(format!("{base}/nowhere")).await.unwrap();
+    let view = settled(&log, |view| view.entries.len() == 2).await;
+    let ids: Vec<i64> = view.entries.iter().map(|entry| entry.id).collect();
+    let not_read: Vec<bool> = log.details(&ids, None).iter().map(|details| details.request_body.not_read).collect();
+    assert_eq!(not_read, [true, false]);
+}
+
+#[test]
+fn a_failure_is_left_out_only_when_an_entry_shows_the_same_error() {
+    let shown = |entry_error: &str, error: &str| {
+        let log = RequestLog::default();
+        let flow = log.begin(flow_start(FlowKind::Discovery));
+        Recorder::Flow(flow.clone()).refused("http://a.test/", entry_error);
+        flow.failed(error);
+        count(&raw(&log), EntryKind::Failure) == 0
+    };
+    assert!(shown("connection refused", "connection refused"));
+    assert!(shown("connection refused", "Request failed: connection refused"));
+    assert!(shown("error sending request: connection refused", "Request failed: connection refused"));
+    assert!(!shown("connection refused", "The answer is not JSON"));
+    assert!(!shown("connection refused", "Request failed: "));
+}
+
+#[test]
+fn problems_found_in_good_answers_are_failures() {
+    run(
+        |ctx| async move {
+            let (ts, client) = own_server(&ctx, |_| {}).await;
+            let answering = serve(Router::new().fallback(|| async { "not json" })).await;
+            let id = config_for(&ctx, &ts.base, client, "client_credentials");
+            ctx.with_db(|conn| conn.execute("UPDATE oauth_client_configs SET mcp_url = ?1 WHERE id = ?2", (format!("{answering}/mcp"), id)).map_err(|e| e.to_string()))
+                .unwrap();
+            actions::probe_mcp(&ctx, id, "some-token").await.unwrap();
+            let view = raw(&ctx.request_log);
+            assert_eq!(count(&view, EntryKind::Failure), 1, "{view:?}");
+            assert_eq!(view.entries[0].purpose, Some(Purpose::McpInitialize));
+
+            ctx.request_log.clear();
+            ctx.with_db(|conn| {
+                conn.execute(
+                    "UPDATE oauth_client_configs SET registration_mode = 'cimd', client_id = ?1 WHERE id = ?2",
+                    (format!("{answering}/doc"), id),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+            let checks = actions::verify_client_document(&ctx, id).await.unwrap();
+            assert!(checks.iter().any(|check| !check.passed));
+            assert!(count(&raw(&ctx.request_log), EntryKind::Failure) > 0);
+        },
+        |_| {},
+    );
+}
+
+#[test]
+fn a_login_without_state_is_one_flow() {
+    run(
+        |ctx| async move {
+            let (ts, client) = own_server(&ctx, |_| {}).await;
+            let id = config_for(&ctx, &ts.base, client, "authorization_code");
+            ctx.with_db(|conn| conn.execute("UPDATE oauth_client_configs SET disabled_params = '{\"state\":true}' WHERE id = ?1", [id]).map_err(|e| e.to_string()))
+                .unwrap();
+            actions::authorize(&ctx, id).await.unwrap();
+            let view = settled(&ctx.request_log, |view| count(view, EntryKind::ServerRequest) == 3).await;
+            assert_eq!(view.flows.len(), 1, "{view:?}");
+            assert!(!view.entries[0].url.contains("state="));
+
+            // Later requests with the same challenge are somebody else's.
+            let url = view.entries[0].url.replace("localhost", "127.0.0.1");
+            reqwest::get(&url).await.unwrap();
+            let view = settled(&ctx.request_log, |view| count(view, EntryKind::ServerRequest) == 4).await;
+            assert_eq!(flows(&view, FlowKind::Inbound).len(), 1);
+        },
+        approving,
+    );
+}
+
+#[test]
+fn a_closed_browser_shows_on_the_wait() {
+    run(
+        |ctx| async move {
+            let (ts, client) = own_server(&ctx, |_| {}).await;
+            let id = config_for(&ctx, &ts.base, client, "authorization_code");
+            actions::authorize(&ctx, id).await.unwrap_err();
+            let view = raw(&ctx.request_log);
+            assert_eq!((view.entries.len(), view.entries[0].ending), (1, Some(BrowserEnding::BrowserClosed)));
+        },
+        |ctx| {
+            ctx.login_settings = LoginSettings {
+                callback_port: free_port(),
+                open_browser: Arc::new(|_| {
+                    let child = tokio::process::Command::new("sh").args(["-c", "exit 0"]).spawn().map_err(|e| e.to_string())?;
+                    Ok(Some(auth_client::LaunchedBrowser::launched_earlier(child)))
+                }),
+                timeout: Duration::from_secs(20),
+            };
+        },
+    );
+}
+
+#[test]
+fn both_sides_of_a_document_the_app_serves_are_linked() {
+    run(
+        |ctx| async move {
+            let (ts, client) = own_server(&ctx, |_| {}).await;
+            let id = config_for(&ctx, &ts.base, client, "authorization_code");
+            let client_id = format!("http://127.0.0.1:{}/client-metadata/{id}", ctx.login_settings.callback_port);
+            ctx.with_db(|conn| {
+                conn.execute(
+                    "UPDATE oauth_client_configs SET registration_mode = 'cimd', serve_client_metadata = 1, client_id = ?1, client_secret = '' WHERE id = ?2",
+                    (client_id, id),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+            let _ = actions::authorize(&ctx, id).await;
+            let view = settled(&ctx.request_log, |view| count(view, EntryKind::DocumentFetch) >= 1 && count(view, EntryKind::ClientMetadata) >= 1).await;
+            assert_eq!(view.flows.len(), 1, "{view:?}");
+            let one = |kind| view.entries.iter().find(|entry| entry.kind == kind).unwrap();
+            let (fetched, served) = (one(EntryKind::DocumentFetch), one(EntryKind::ClientMetadata));
+            assert_eq!((fetched.pair_id, served.pair_id), (Some(served.id), Some(fetched.id)));
+        },
+        |ctx| {
+            approving(ctx);
+            // The rest of the login does not matter here.
+            ctx.login_settings.timeout = Duration::from_secs(1);
+        },
+    );
 }

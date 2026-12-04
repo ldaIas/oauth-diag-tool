@@ -59,10 +59,11 @@ impl Caller {
         Self { net, started_by, on_phase: Box::new(on_phase) }
     }
 
-    /// How one operation makes its requests, which the request log shows as one flow.
-    fn begin_flow(&self, ctx: &AppContext, kind: FlowKind, config_id: Option<i64>) -> Net {
+    /// How one operation makes its requests, which the request log shows as one flow. `urls` are
+    /// the ones it got besides its config's.
+    fn begin_flow(&self, ctx: &AppContext, kind: FlowKind, config_id: Option<i64>, urls: &[&str]) -> Net {
         let config = config_id.and_then(|id| ctx.with_db(|conn| auth_client::lookup_config(conn, id)).ok());
-        let mut secrets = KnownSecrets::default();
+        let mut secrets = KnownSecrets(urls.iter().flat_map(|url| secrets::in_url(url)).collect());
         if let Some(config) = &config {
             secrets.add_config(config);
         }
@@ -336,7 +337,7 @@ pub async fn authorize_as(
     caller: &Caller,
 ) -> Finished<AuthResponse, LoginError> {
     log::info!("authorize_client called: id={}", id);
-    let net = caller.begin_flow(ctx, FlowKind::Authorize, Some(id));
+    let net = caller.begin_flow(ctx, FlowKind::Authorize, Some(id), &[]);
     let mut secrets = KnownSecrets::default();
     let result = match config {
         Ok(config) => run_authorize(ctx, config, caller, &net, &mut secrets).await,
@@ -405,7 +406,7 @@ pub async fn refresh(ctx: &AppContext, id: i64) -> Result<AuthResponse, String> 
 /// Callers hold the config's `in_flight` entry.
 pub async fn refresh_as(ctx: &AppContext, id: i64, input: Result<RefreshInput, String>, caller: &Caller) -> Finished<AuthResponse> {
     log::info!("refresh_token called: id={}", id);
-    let net = caller.begin_flow(ctx, FlowKind::Refresh, Some(id));
+    let net = caller.begin_flow(ctx, FlowKind::Refresh, Some(id), &[]);
     let mut secrets = KnownSecrets::default();
     let result = match input {
         Ok(input) => run_refresh(ctx, input, &net, &mut secrets).await,
@@ -442,7 +443,7 @@ pub async fn call_resource_as(
     caller: &Caller,
 ) -> Finished<AuthResponse> {
     log::info!("call_resource called: id={}", id);
-    let net = caller.begin_flow(ctx, FlowKind::Resource, Some(id));
+    let net = caller.begin_flow(ctx, FlowKind::Resource, Some(id), &[]);
     let run = async {
         let resource_url = resource_url?;
         check_local_target(ctx, &resource_url, None).await?;
@@ -478,7 +479,7 @@ pub async fn probe_mcp_as(
     caller: &Caller,
 ) -> Finished<ProbeReport> {
     log::info!("probe_mcp called: id={}", id);
-    let net = caller.begin_flow(ctx, FlowKind::McpProbe, Some(id));
+    let net = caller.begin_flow(ctx, FlowKind::McpProbe, Some(id), &[]);
     let run = async {
         let mcp_url = mcp_url?;
         check_local_target(ctx, &mcp_url, None).await?;
@@ -486,6 +487,9 @@ pub async fn probe_mcp_as(
     };
     let result = run.await;
     log_failure(&net, result.as_ref().err().map(String::as_str));
+    for step in result.iter().flat_map(|report| &report.steps).filter(|step| !step.ok && step.status < 400) {
+        log_failure(&net, Some(&step.problem));
+    }
     let secrets = KnownSecrets(vec![access_token.to_string()]);
     let result_id = record(ctx, id, OperationKind::McpProbe, secrets, None, |r| match &result {
         Ok(report) => r.probe(report),
@@ -506,12 +510,15 @@ pub async fn verify_client_document_as(
     caller: &Caller,
 ) -> Finished<Vec<CheckResult>> {
     log::info!("verify_client_document called: id={}", id);
-    let net = caller.begin_flow(ctx, FlowKind::VerifyDocument, Some(id));
+    let net = caller.begin_flow(ctx, FlowKind::VerifyDocument, Some(id), &[]);
     let result = match config {
         Ok(config) => run_verify_client_document(&config, &net).await,
         Err(error) => Err(error),
     };
     log_failure(&net, result.as_ref().err().map(String::as_str));
+    for check in result.iter().flatten().filter(|check| !check.passed) {
+        log_failure(&net, Some(&check.message));
+    }
     let result_id = record(ctx, id, OperationKind::VerifyDocument, KnownSecrets::default(), None, |r| match &result {
         Ok(checks) => r.checks(checks),
         Err(error) => r.failed(error),
@@ -542,7 +549,7 @@ pub async fn register_client(
 ) -> Result<AuthResponse, String> {
     log::info!("register_client called: endpoint={}", registration_endpoint);
     let body = client_registration::registration_request(client_name, &auth_client::callback_url(), token_auth_method, scopes);
-    let net = Caller::user(ctx).begin_flow(ctx, FlowKind::Registration, None);
+    let net = Caller::user(ctx).begin_flow(ctx, FlowKind::Registration, None, &[registration_endpoint]);
     let result = client_registration::register_client(&net, registration_endpoint, &body).await;
     log_failure(&net, result.as_ref().err().map(String::as_str));
 
@@ -575,7 +582,7 @@ pub async fn discover_as(
     issuer_url: &str,
     caller: &Caller,
 ) -> Finished<ServerMetadataResponse, DiscoveryFailure> {
-    let net = caller.begin_flow(ctx, FlowKind::Discovery, None);
+    let net = caller.begin_flow(ctx, FlowKind::Discovery, None, &[issuer_url, resource_url]);
     let result = discovery::discover(&net, resource_url, kind, issuer_url).await;
     log_failure(&net, result.as_ref().err().map(|failure| failure.error.as_str()));
     let mut secrets = KnownSecrets(secrets::in_url(issuer_url));

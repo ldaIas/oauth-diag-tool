@@ -10,6 +10,7 @@
 //! The store's lock is a leaf: no other lock is taken while it is held, and it is never held
 //! across an await.
 
+mod body;
 mod capture;
 mod facts;
 mod store;
@@ -24,6 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::auth_client::StartedBy;
+use body::Body;
 use store::{Entry, State};
 
 pub use capture::{current_inbound, record_listener, record_server, CallbackProblem, ServerIdentity};
@@ -31,7 +33,7 @@ pub use view::{LogEntryDetails, RequestLogView};
 
 /// Kept of each body.
 const MAX_BODY_BYTES: usize = 64 * 1024;
-const MAX_URL_BYTES: usize = 16 * 1024;
+const MAX_URL_BYTES: usize = 4 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_ERROR_BYTES: usize = 4 * 1024;
@@ -86,6 +88,29 @@ pub enum EntryKind {
     DocumentCacheHit,
     /// An operation failed without a request that shows why.
     Failure,
+}
+
+/// What a request is for, where its URL does not say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum Purpose {
+    Challenge,
+    ResourceMetadata,
+    ServerMetadata,
+    McpInitialize,
+    McpInitialized,
+    McpToolsList,
+}
+
+impl Purpose {
+    pub fn of_mcp_method(method: &str) -> Option<Self> {
+        match method {
+            "initialize" => Some(Self::McpInitialize),
+            "notifications/initialized" => Some(Self::McpInitialized),
+            "tools/list" => Some(Self::McpToolsList),
+            _ => None,
+        }
+    }
 }
 
 /// How the wait for the browser ended.
@@ -202,9 +227,9 @@ impl FlowHandle {
         Entry::new(self.0.log.lock().next_id(), kind, method, url)
     }
 
-    /// Adds an entry for an error that no entry of the flow shows.
+    /// Adds an entry for an error, unless an entry of the flow shows the same one.
     pub fn failed(&self, error: &str) {
-        if self.0.log.lock().flow_shows_error(self.0.id) {
+        if self.0.log.lock().flow_shows_error(self.0.id, error) {
             return;
         }
         let mut entry = self.new_entry(EntryKind::Failure, "", "");
@@ -266,7 +291,7 @@ pub enum Recorder {
 }
 
 impl Recorder {
-    pub fn begin(&self, method: &str, url: &str, headers: &HeaderMap, body: Option<&[u8]>) -> Recording {
+    pub fn begin(&self, purpose: Option<Purpose>, method: &str, url: &str, headers: &HeaderMap, body: Option<&[u8]>) -> Recording {
         let (sink, kind) = match self {
             Recorder::Off => return Recording::off(),
             Recorder::Flow(flow) => (Sink::Flow(flow.clone()), EntryKind::ClientRequest),
@@ -278,7 +303,8 @@ impl Recorder {
         };
         let mut entry = Entry::new(id, kind, method, url);
         entry.request_headers = store::kept_headers(headers);
-        entry.request_body.push(body.unwrap_or_default());
+        entry.request_body = Body::whole(body.unwrap_or_default());
+        entry.purpose = purpose;
         if let Sink::Flow(flow) = &sink {
             // Visible from the start, so that the server's side of it can be matched.
             entry.pending = true;
@@ -299,7 +325,7 @@ impl Recorder {
     pub fn cache_hit(&self, url: &str, body: &str) {
         if let Recorder::Inbound(children) = self {
             let mut entry = Entry::new(children.next_id(), EntryKind::DocumentCacheHit, "GET", url);
-            entry.response_body.push(body.as_bytes());
+            entry.response_body = Body::whole(body.as_bytes());
             children.push(entry);
         }
     }
@@ -325,6 +351,7 @@ impl Recording {
         if let Some((entry, _)) = &mut self.open {
             entry.status = Some(status);
             entry.response_headers = store::kept_headers(headers);
+            entry.response_body = Body::expected();
             entry.set_final_url(url);
         }
     }
@@ -332,6 +359,12 @@ impl Recording {
     pub fn body(&mut self, chunk: &[u8]) {
         if let Some((entry, _)) = &mut self.open {
             entry.response_body.push(chunk);
+        }
+    }
+
+    pub fn body_ended(&mut self) {
+        if let Some((entry, _)) = &mut self.open {
+            entry.response_body.end();
         }
     }
 

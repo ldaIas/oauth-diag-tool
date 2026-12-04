@@ -10,6 +10,7 @@
 use serde::Serialize;
 use std::time::Duration;
 
+use crate::request_log::Purpose;
 use crate::net::{self, Net, Redirects};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -273,6 +274,8 @@ enum Ask {
 
 struct Discovery {
     net: Net,
+    /// What the current requests are for, which their URLs need not show.
+    purpose: Purpose,
     trace: Vec<DiscoveryStep>,
 }
 
@@ -339,7 +342,7 @@ impl Discovery {
                 .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
                 .json(&mcp_initialize_request()),
         };
-        client.send(build).await.map_err(|e| crate::auth_client::request_error_detail(&e))
+        client.send_for(Some(self.purpose), build).await.map_err(|e| crate::auth_client::request_error_detail(&e))
     }
 
     fn redirect(&self, url: &str, response: &net::Response) -> Option<String> {
@@ -378,6 +381,7 @@ impl Discovery {
     /// resource, an `initialize` POST for an MCP endpoint (Streamable HTTP servers often reject
     /// GET). Returns the `resource_metadata` and `scope` parameters of a Bearer challenge.
     async fn probe_resource(&mut self, resource_url: &str, kind: ResourceKind) -> (Option<String>, Option<String>) {
+        self.purpose = Purpose::Challenge;
         let (method, fetched) = match kind {
             ResourceKind::Resource => ("GET", self.get(resource_url).await),
             ResourceKind::Mcp => ("POST initialize", self.ask(resource_url, Ask::Initialize).await),
@@ -411,6 +415,7 @@ impl Discovery {
         resource_url: &str,
         challenge_url: Option<String>,
     ) -> Result<serde_json::Value, String> {
+        self.purpose = Purpose::ResourceMetadata;
         if let Some(url) = challenge_url {
             challenge_metadata_url(&url)?;
             return self
@@ -432,6 +437,7 @@ impl Discovery {
     }
 
     async fn find_authorization_server_metadata(&mut self, issuer_url: &str) -> Result<serde_json::Value, String> {
+        self.purpose = Purpose::ServerMetadata;
         let candidates = authorization_server_metadata_urls(issuer_url)?;
         for url in &candidates {
             if let Some(json) = self.get_json(url).await {
@@ -541,7 +547,7 @@ pub enum ResourceKind {
 /// Discovers authorization server metadata, starting from `resource_url` when it is
 /// non-empty and from `issuer_url` otherwise.
 pub async fn discover(net: &Net, resource_url: &str, kind: ResourceKind, issuer_url: &str) -> Result<ServerMetadataResponse, DiscoveryFailure> {
-    let mut d = Discovery { net: net.clone(), trace: Vec::new() };
+    let mut d = Discovery { net: net.clone(), purpose: Purpose::Challenge, trace: Vec::new() };
     match run(&mut d, resource_url, kind, issuer_url).await {
         Ok(response) => Ok(ServerMetadataResponse { trace: d.trace, ..response }),
         Err(error) => Err(DiscoveryFailure { error, trace: d.trace }),

@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use super::store::{Body, Candidates, Entry};
+use super::body::Body;
+use super::store::{Candidates, Entry};
 use super::{millis_since, EntryKind, FlowHandle, Recorder, RequestLog};
 
 /// Documents recorded for one request to a server.
@@ -64,18 +65,22 @@ pub struct ServerIdentity {
 }
 
 impl ServerIdentity {
+    pub fn is_local(&self, url: &str) -> bool {
+        reqwest::Url::parse(url).is_ok_and(|url| matches!(url.host_str(), Some("localhost" | "127.0.0.1")) && url.port_or_known_default() == Some(self.port))
+    }
+
     /// Whether `url` leads to this server's `target` (path and query).
     pub fn is_target(&self, url: &str, target: &str) -> bool {
+        let local = self.is_local(url);
         let Ok(url) = reqwest::Url::parse(url) else {
             return false;
         };
-        let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1")) && url.port_or_known_default() == Some(self.port);
         let public = || reqwest::Url::parse(&self.issuer_url).is_ok_and(|issuer| issuer.origin() == url.origin());
         let same_target = match target.split_once('?') {
             Some((path, query)) => url.path() == path && url.query() == Some(query),
             None => url.path() == target && url.query().is_none(),
         };
-        same_target && (loopback || public())
+        same_target && (local || public())
     }
 
     /// The URL a request came in for.
@@ -168,12 +173,12 @@ struct Recording {
 fn begin(request: Request, id: i64, kind: EntryKind, url: &str, sink: Sink) -> (Recording, Request) {
     let mut entry = Entry::new(id, kind, request.method().as_str(), url);
     entry.request_headers = super::store::kept_headers(request.headers());
-    let request_body = Arc::new(Mutex::new(Body::default()));
+    let request_body = Arc::new(Mutex::new(Body::expected()));
     let copy = request_body.clone();
     let request = request.map(|inner| {
-        AxumBody::new(Tee {
-            inner,
-            on_data: move |chunk: &[u8]| copy.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(chunk),
+        Tee::wrap(inner, move |piece| {
+            let mut body = copy.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            piece.add_to(&mut body);
         })
     });
     (Recording { open: Some((entry, sink)), request_body, started: Instant::now() }, request)
@@ -187,14 +192,14 @@ fn answered(mut recording: Recording, response: Response) -> Response {
             entry.set_error(problem);
         }
     }
+    if let Some((entry, _)) = &mut recording.open {
+        entry.response_body = Body::expected();
+    }
     response.map(|inner| {
-        AxumBody::new(Tee {
-            inner,
-            on_data: move |chunk: &[u8]| {
-                if let Some((entry, _)) = &mut recording.open {
-                    entry.response_body.push(chunk);
-                }
-            },
+        Tee::wrap(inner, move |piece| {
+            if let Some((entry, _)) = &mut recording.open {
+                piece.add_to(&mut entry.response_body);
+            }
         })
     })
 }
@@ -212,9 +217,24 @@ impl Drop for Recording {
         match sink {
             Sink::Listener(flow) => flow.put(entry),
             Sink::Server { log, server_id, candidates, children } => {
-                log.lock().put_inbound(entry, server_id, &candidates, children.take());
+                let children = children.take();
+                log.lock().put_inbound(entry, server_id, &candidates, children);
                 log.notify();
             }
+        }
+    }
+}
+
+enum Piece<'a> {
+    Data(&'a [u8]),
+    End,
+}
+
+impl Piece<'_> {
+    fn add_to(&self, body: &mut Body) {
+        match self {
+            Piece::Data(chunk) => body.push(chunk),
+            Piece::End => body.end(),
         }
     }
 }
@@ -222,20 +242,37 @@ impl Drop for Recording {
 /// Passes a body through and shows each piece of it.
 struct Tee<F> {
     inner: AxumBody,
-    on_data: F,
+    show: F,
 }
 
-impl<F: FnMut(&[u8]) + Unpin> HttpBody for Tee<F> {
+impl<F: FnMut(Piece) + Send + Unpin + 'static> Tee<F> {
+    fn wrap(inner: AxumBody, mut show: F) -> AxumBody {
+        if inner.is_end_stream() {
+            show(Piece::End);
+        }
+        AxumBody::new(Tee { inner, show })
+    }
+}
+
+impl<F: FnMut(Piece) + Unpin> HttpBody for Tee<F> {
     type Data = Bytes;
     type Error = axum::Error;
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(frame))) = &polled {
-            if let Some(data) = frame.data_ref() {
-                (this.on_data)(data);
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    (this.show)(Piece::Data(data));
+                }
+                // The reader need not ask again.
+                if this.inner.is_end_stream() {
+                    (this.show)(Piece::End);
+                }
             }
+            Poll::Ready(None) => (this.show)(Piece::End),
+            Poll::Ready(Some(Err(_))) | Poll::Pending => {}
         }
         polled
     }
