@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApprovalDialog } from "./components/ApprovalDialog";
 import { ClientConfigForm } from "./components/ClientConfigForm";
 import { ClientConfigList } from "./components/ClientConfigList";
+import { RequestLogPanel } from "./components/RequestLogPanel";
 import { ServerForm } from "./components/ServerForm";
 import { ServerList } from "./components/ServerList";
 import { SettingsMenu } from "./components/SettingsMenu";
@@ -75,6 +76,8 @@ function Shell() {
   const [rightPage, setRightPage] = useState<RightPage>(CLIENT_CONFIG_LIST);
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
+  const logButton = useRef<HTMLButtonElement>(null);
   const [pullingMetadata, setPullingMetadata] = useState(false);
   // A form submitted with "Use Authorization Server Metadata" waits here until its metadata fetch resolves.
   const pendingFormSubmit = useRef<PendingSubmit | null>(null);
@@ -206,6 +209,9 @@ function Shell() {
       <div className="header">
         <span className="header-title">OAuth Diagnostic</span>
         <span className="header-subtitle">authorization server and client manager</span>
+        <button type="button" className="header-button" ref={logButton} aria-expanded={logOpen} onClick={() => setLogOpen(!logOpen)}>
+          Request log
+        </button>
         <SettingsMenu />
       </div>
       {lastError !== null && (
@@ -216,7 +222,16 @@ function Shell() {
           </span>
         </div>
       )}
-      <div className="split-layout">
+      {logOpen && (
+        <RequestLogPanel
+          onClose={() => {
+            setLogOpen(false);
+            logButton.current?.focus();
+          }}
+        />
+      )}
+      {/* Stays mounted behind the log, so that forms and results survive. */}
+      <div className="split-layout" hidden={logOpen}>
         {leftCollapsed ? (
           <div
             className="panel-collapsed panel-collapsed-left"

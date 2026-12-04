@@ -16,6 +16,7 @@ import type { ActivityEntry } from "./lib/controlMcpActivity";
 import type { MetadataSource } from "./lib/clientConfigForm";
 import { toProbeOutcome, type ProbeOutcome } from "./lib/mcpProbe";
 import { parseClientConfig, toClientConfigInput } from "./lib/convert";
+import type { LogEntryDetails, RequestLog } from "./lib/requestLog";
 import type { ServerSettings } from "./lib/serverSettings";
 import type { NewUser, UserEdit } from "./lib/serverUsers";
 import type { ClientConfigFields, ParsedClientConfig } from "./lib/types";
@@ -72,6 +73,10 @@ export interface Api {
   /** Changes from AI tools that wait for the user, oldest first. */
   getControlMcpActivity(): Promise<CommandResult<ActivityEntry[]>>;
   clearControlMcpActivity(): Promise<CommandResult<null>>;
+  /** The request log's calls return their errors, which the log panel shows. Secrets are hidden unless `reveal`. */
+  getRequestLog(reveal: boolean): Promise<CommandResult<RequestLog>>;
+  getRequestLogDetails(ids: number[], reveal: boolean): Promise<CommandResult<LogEntryDetails[]>>;
+  clearRequestLog(): Promise<CommandResult<null>>;
   getWaitingApprovals(): Promise<CommandResult<WaitingApproval[]>>;
   approveChange(id: number): Promise<CommandResult<null>>;
   denyChange(id: number): Promise<CommandResult<null>>;
@@ -207,6 +212,9 @@ export function createApi(callbacks: ApiCallbacks): Api {
     setControlMcpAccessMode: (mode) => unreported("set_control_mcp_access_mode", () => commands.setControlMcpAccessMode(mode)),
     getControlMcpActivity: () => unreported("get_control_mcp_activity", () => commands.getControlMcpActivity()),
     clearControlMcpActivity: () => unreported("clear_control_mcp_activity", () => commands.clearControlMcpActivity()),
+    getRequestLog: (reveal) => unreported("get_request_log", () => commands.getRequestLog(reveal)),
+    getRequestLogDetails: (ids, reveal) => unreported("get_request_log_details", () => commands.getRequestLogDetails(ids, reveal)),
+    clearRequestLog: () => unreported("clear_request_log", () => commands.clearRequestLog()),
     getWaitingApprovals: () => reported("get_waiting_approvals", () => commands.getWaitingApprovals()),
     approveChange: (id) => unreported("approve_change", () => commands.approveChange(id)),
     denyChange: (id) => unreported("deny_change", () => commands.denyChange(id)),

@@ -13,7 +13,7 @@ use sha2::{Sha256, Digest};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use axum::{
-    extract::{Path, Query, State as AxumState},
+    extract::{Extension, Path, Query, State as AxumState},
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get as axum_get,
@@ -24,6 +24,7 @@ use crate::client_registration::{
     self, ClientCredentials, CredentialStyle, RegistrationMode, TokenAuthMethod,
 };
 use crate::net::{self, Net, Redirects};
+use crate::request_log::{self, BrowserEnding, CallbackProblem, FlowHandle};
 
 pub const CALLBACK_PORT: u16 = 5757;
 
@@ -31,6 +32,7 @@ pub const CALLBACK_PORT: u16 = 5757;
 /// already-running instance of the same profile, so its exit says nothing about the page.
 const BROWSER_HANDOFF_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
 const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const STATE_MISMATCH: &str = "State parameter mismatch";
 /// How long a new login waits for a cancelled one to give up the callback port.
 const CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -301,6 +303,13 @@ pub enum LoginError {
 }
 
 impl LoginError {
+    pub fn message(&self) -> &str {
+        match self {
+            LoginError::Cancelled => "Authorization cancelled",
+            LoginError::TimedOut(error) | LoginError::Failed(error) => error,
+        }
+    }
+
     pub fn into_message(self) -> String {
         match self {
             LoginError::Cancelled => "Authorization cancelled".to_string(),
@@ -585,11 +594,14 @@ pub async fn authorize_client_credentials(net: &Net, config: ResolvedClientConfi
 /// included: following one would hand the credentials to whatever address it names.
 pub async fn post_token_request(net: &Net, token_url: &str, request: &TokenRequest) -> Result<AuthResponse, String> {
     let client = net.client(token_url, Redirects::None, net.timeout).await?;
-    let mut builder = client.post(token_url).form(&request.params);
-    if let Some((id, secret)) = &request.basic {
-        builder = builder.basic_auth(id, Some(secret));
-    }
-    let response = builder.send().await.map_err(|e| request_error_detail(&e))?;
+    let build = |client: &reqwest::Client| {
+        let builder = client.post(token_url).form(&request.params);
+        match &request.basic {
+            Some((id, secret)) => builder.basic_auth(id, Some(secret)),
+            None => builder,
+        }
+    };
+    let response = client.send(build).await.map_err(|e| request_error_detail(&e))?;
     build_auth_response(response).await
 }
 
@@ -798,7 +810,7 @@ pub async fn authorize_code_flow(
         auth_url: auth_url.clone(),
         client_document: local_client_document(&config),
     };
-    let router = callback_router(callback_state);
+    let router = request_log::record_listener(callback_router(callback_state), net.flow().cloned());
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server = AbortOnDrop(tokio::spawn(async move {
@@ -811,26 +823,43 @@ pub async fn authorize_code_flow(
     }));
 
     let trampoline_url = format!("http://localhost:{}/start", port);
-    let browser = (settings.open_browser)(&trampoline_url)?;
+    let waiting = net.flow().map(|flow| flow.browser_opened(&auth_url));
+    let end_wait = |ending: BrowserEnding, error: Option<&str>| {
+        if let Some(waiting) = waiting {
+            waiting.end(ending, error);
+        }
+    };
+    let browser = match (settings.open_browser)(&trampoline_url) {
+        Ok(browser) => browser,
+        Err(error) => {
+            end_wait(BrowserEnding::Failed, Some(&error));
+            return Err(error.into());
+        }
+    };
     log::info!("Opened browser for authorization");
     on_phase(LoginPhase::WaitingForUser);
 
-    let code = tokio::select! {
+    let (ending, code) = tokio::select! {
         // A callback that arrives together with the browser closing wins.
         biased;
-        _ = &mut cancelled => Err(LoginError::Cancelled),
+        _ = &mut cancelled => (BrowserEnding::Cancelled, Err(LoginError::Cancelled)),
         result = rx => match result {
-            Ok(Ok(code)) => Ok(code),
-            Ok(Err(e)) => Err(LoginError::Failed(format!("Authorization failed: {}", e))),
-            Err(_) => Err(LoginError::Failed("Callback channel closed unexpectedly".to_string())),
+            Ok(Ok(code)) => (BrowserEnding::Callback, Ok(code)),
+            Ok(Err(e)) => {
+                let ending = if e == STATE_MISMATCH { BrowserEnding::StateMismatch } else { BrowserEnding::Callback };
+                (ending, Err(LoginError::Failed(format!("Authorization failed: {}", e))))
+            }
+            Err(_) => (BrowserEnding::Failed, Err(LoginError::Failed("Callback channel closed unexpectedly".to_string()))),
         },
         _ = browser_closed(browser, BROWSER_HANDOFF_WINDOW) => {
-            Err(LoginError::Failed("Browser closed before authorization completed".to_string()))
+            (BrowserEnding::BrowserClosed, Err(LoginError::Failed("Browser closed before authorization completed".to_string())))
         }
         _ = tokio::time::sleep(settings.timeout) => {
-            Err(LoginError::TimedOut(format!("Authorization timed out ({} minutes)", settings.timeout.as_secs() / 60)))
+            let error = format!("Authorization timed out ({} minutes)", settings.timeout.as_secs() / 60);
+            (BrowserEnding::TimedOut, Err(LoginError::TimedOut(error)))
         }
     };
+    end_wait(ending, code.as_ref().err().map(LoginError::message));
     let result = match code {
         Ok(code) => {
             log::info!("Received auth code, exchanging for tokens");
@@ -916,14 +945,14 @@ setTimeout(() => {{
 async fn callback_handler(
     AxumState(state): AxumState<CallbackState>,
     Query(params): Query<CallbackQuery>,
-) -> Html<String> {
+) -> Response {
     let result = if let Some(error) = params.error {
         let desc = params.error_description.unwrap_or_default();
         Err(format!("{}: {}", error, desc))
     } else if let Some(code) = params.code {
         match &state.expected_state {
             Some(expected) if params.state.as_deref() != Some(expected.as_str()) => {
-                Err("State parameter mismatch".to_string())
+                Err(STATE_MISMATCH.to_string())
             }
             _ => Ok(code),
         }
@@ -931,21 +960,20 @@ async fn callback_handler(
         Err("No code or error in callback".to_string())
     };
 
-    let is_ok = result.is_ok();
+    let problem = result.as_ref().err().cloned();
     if let Ok(mut guard) = state.tx.lock() {
         if let Some(tx) = guard.take() {
             let _ = tx.send(result);
         }
     }
 
-    if is_ok {
-        Html("<html><body style=\"font-family:sans-serif;text-align:center;padding:60px\"><h1>Authorization Successful</h1><p>You can close this tab and return to the diagnostic tool.</p></body></html>".to_string())
-    } else {
-        Html("<html><body style=\"font-family:sans-serif;text-align:center;padding:60px\"><h1>Authorization Failed</h1><p>Check the diagnostic tool for details.</p></body></html>".to_string())
+    match problem {
+        None => Html("<html><body style=\"font-family:sans-serif;text-align:center;padding:60px\"><h1>Authorization Successful</h1><p>You can close this tab and return to the diagnostic tool.</p></body></html>".to_string()).into_response(),
+        Some(problem) => (Extension(CallbackProblem(problem)), Html("<html><body style=\"font-family:sans-serif;text-align:center;padding:60px\"><h1>Authorization Failed</h1><p>Check the diagnostic tool for details.</p></body></html>".to_string())).into_response(),
     }
 }
 
-pub(crate) async fn build_auth_response(response: reqwest::Response) -> Result<AuthResponse, String> {
+pub(crate) async fn build_auth_response(response: net::Response) -> Result<AuthResponse, String> {
     let status_code = response.status().as_u16();
     let headers: Vec<(String, String)> = response
         .headers()
@@ -1032,17 +1060,19 @@ async fn post_with_local_document(net: &Net, config: &ResolvedClientConfig, requ
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", CALLBACK_PORT))
         .await
         .map_err(|e| format!("Could not serve the client metadata document on port {} (is an authorization running?): {}", CALLBACK_PORT, e))?;
-    while_serving_document(listener, document, post).await
+    while_serving_document(listener, document, net.flow().cloned(), post).await
 }
 
 async fn while_serving_document<F: std::future::Future>(
     listener: tokio::net::TcpListener,
     document: LocalDocument,
+    flow: Option<FlowHandle>,
     work: F,
 ) -> F::Output {
+    let router = request_log::record_listener(document_router(Some(document)), flow);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server = AbortOnDrop(tokio::spawn(async move {
-        axum::serve(listener, document_router(Some(document)))
+        axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = shutdown_rx.await;
             })
@@ -1063,9 +1093,7 @@ pub async fn call_resource(net: &Net, resource_url: &str, access_token: &str) ->
     }
     let client = net.client(resource_url, Redirects::SameOrigin, net.timeout).await?;
     let response = client
-        .get(resource_url.trim())
-        .bearer_auth(access_token)
-        .send()
+        .send(|client| client.get(resource_url.trim()).bearer_auth(access_token))
         .await
         .map_err(|e| format!("Failed to call resource: {}", request_error_detail(&e)))?;
 
@@ -1087,6 +1115,14 @@ const CHROME_PATHS: &[&str] = &["google-chrome", "google-chrome-stable", "chromi
 pub struct LaunchedBrowser {
     child: tokio::process::Child,
     launched_at: std::time::Instant,
+}
+
+#[cfg(test)]
+impl LaunchedBrowser {
+    /// One that was launched before the handoff window.
+    pub fn launched_earlier(child: tokio::process::Child) -> Self {
+        Self { child, launched_at: std::time::Instant::now() - BROWSER_HANDOFF_WINDOW * 2 }
+    }
 }
 
 /// Resolves when the launched browser process exits. Never resolves when the browser
@@ -1698,7 +1734,7 @@ mod tests {
         let url = format!("http://{}/client-metadata/5", listener.local_addr().unwrap());
         let document = local_client_document(&cimd_config(true)).unwrap();
 
-        let status = while_serving_document(listener, document, async {
+        let status = while_serving_document(listener, document, None, async {
             reqwest::get(&url).await.unwrap().status()
         })
         .await;

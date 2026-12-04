@@ -959,7 +959,7 @@ fn carry_out(ctx: &AppContext, conn: &Connection, step: Step, app: Option<tauri:
         }
         Step::StartServer { id } => {
             let mut running = ctx.running.lock().map_err(|e| internal(e.to_string()))?;
-            auth_server::start(&ctx.db, conn, &mut running, id, app).map_err(ToolError::Arguments)?;
+            auth_server::start(&ctx.db, conn, &mut running, id, app, &ctx.request_log).map_err(ToolError::Arguments)?;
             done(Target::Server(id))
         }
         Step::StopServer { id } | Step::RestartServer { id, .. } => {

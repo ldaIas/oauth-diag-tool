@@ -1008,3 +1008,17 @@ fn a_config_is_not_changed_while_its_login_runs() {
     app.ok("cancel_login", json!({ "runId": run["runId"] }));
     assert_eq!(app.ok("update_client_config", json!({ "configId": id, "name": "x" }))["status"], "done");
 }
+
+#[test]
+fn the_request_log_names_ai_tools_as_the_starter_and_no_tool_reads_it() {
+    let app = app(idle_browser());
+    let site = Site::token();
+    let id = app.site_config(&site, "client_credentials");
+    let answer = app.run_approved("refresh_token", id);
+    let done = app.until(&answer, "done");
+    let log = serde_json::to_string(&app.ctx.request_log.view(None)).unwrap();
+    assert!(log.contains("\"startedBy\":\"tool\""), "{log}");
+    let sent = app.ctx.request_log.details(&[1], None);
+    assert!(sent[0].request_body.text.contains("PLANTEDrefreshtoken"));
+    assert!(!done.to_string().contains("PLANTED"), "{done}");
+}

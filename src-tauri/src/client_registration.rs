@@ -183,9 +183,7 @@ pub async fn register_client(net: &Net, registration_endpoint: &str, body: &Valu
         .ok_or_else(|| format!("\"{}\" is not an http(s) registration endpoint URL", registration_endpoint.trim()))?;
     let client = net.client(endpoint.as_str(), Redirects::None, net.timeout).await?;
     let response = client
-        .post(endpoint)
-        .json(body)
-        .send()
+        .send(|client| client.post(endpoint).json(body))
         .await
         .map_err(|e| format!("Registration request failed: {}", e))?;
     auth_client::build_auth_response(response).await

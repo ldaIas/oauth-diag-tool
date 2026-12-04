@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use crate::discovery::bearer_param;
 use crate::net::{self, Net, Redirects};
+use crate::request_log::Purpose;
 
 const PROBE_PROTOCOL_VERSION: &str = "2025-11-25";
 /// Response headers worth showing; everything else is noise for a protocol check.
@@ -65,7 +66,7 @@ fn pretty(value: &Value) -> String {
 }
 
 struct Probe {
-    client: reqwest::Client,
+    client: net::Client,
     url: String,
     token: String,
     protocol_version: Option<String>,
@@ -108,19 +109,21 @@ impl Probe {
             problem: String::new(),
         };
 
-        let mut request = self
-            .client
-            .post(&self.url)
-            .bearer_auth(&self.token)
-            .header("Accept", "application/json, text/event-stream")
-            .json(&payload);
-        if let Some(version) = &self.protocol_version {
-            request = request.header("MCP-Protocol-Version", version);
-        }
-        if let Some(session) = &self.session_id {
-            request = request.header("Mcp-Session-Id", session);
-        }
-        let response = match request.send().await {
+        let build = |client: &reqwest::Client| {
+            let mut request = client
+                .post(&self.url)
+                .bearer_auth(&self.token)
+                .header("Accept", "application/json, text/event-stream")
+                .json(&payload);
+            if let Some(version) = &self.protocol_version {
+                request = request.header("MCP-Protocol-Version", version);
+            }
+            if let Some(session) = &self.session_id {
+                request = request.header("Mcp-Session-Id", session);
+            }
+            request
+        };
+        let response = match self.client.send_for(Purpose::of_mcp_method(&step.method), build).await {
             Ok(response) => response,
             Err(e) => {
                 self.fail(step, format!("Request failed: {}", crate::auth_client::request_error_detail(&e)));

@@ -21,6 +21,7 @@ mod mcp_probe;
 mod net;
 mod oauth_server;
 mod redact;
+mod request_log;
 mod results;
 mod secrets;
 
@@ -30,6 +31,7 @@ use tauri::Manager;
 use actions::AppContext;
 use auth_server::RunningServers;
 use control_mcp::{AccessMode, ActivityEntry, ControlMcp, ControlMcpChange, ControlMcpStatus, Listener, ControlMcpNotice, WaitingApproval};
+use request_log::{LogEntryDetails, RequestLogView, RequestLogged};
 use tauri_specta::Event;
 
 #[tauri::command]
@@ -341,6 +343,38 @@ fn clear_control_mcp_activity(control: tauri::State<'_, ControlMcp>) -> Result<(
     Ok(())
 }
 
+/// The secrets to hide, or None when the window asks for the real values.
+fn secrets_to_hide(ctx: &AppContext, reveal: bool) -> Result<Option<Vec<String>>, String> {
+    if reveal {
+        return Ok(None);
+    }
+    ctx.with_db(|conn| ctx.known_secrets(conn)).map(Some)
+}
+
+// Async so that redaction does not run on the main thread.
+#[tauri::command]
+#[specta::specta]
+async fn get_request_log(ctx: tauri::State<'_, Arc<AppContext>>, reveal: bool) -> Result<RequestLogView, String> {
+    Ok(ctx.request_log.view(secrets_to_hide(&ctx, reveal)?))
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn get_request_log_details(
+    ctx: tauri::State<'_, Arc<AppContext>>,
+    ids: Vec<i64>,
+    reveal: bool,
+) -> Result<Vec<LogEntryDetails>, String> {
+    Ok(ctx.request_log.details(&ids, secrets_to_hide(&ctx, reveal)?))
+}
+
+#[tauri::command]
+#[specta::specta]
+fn clear_request_log(ctx: tauri::State<'_, Arc<AppContext>>) -> Result<(), String> {
+    ctx.request_log.clear();
+    Ok(())
+}
+
 /// Passes the control MCP server's notices to the windows.
 struct AppListener(tauri::AppHandle);
 
@@ -403,13 +437,17 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             deny_change,
             get_control_mcp_activity,
             clear_control_mcp_activity,
+            get_request_log,
+            get_request_log_details,
+            clear_request_log,
         ])
         .events(tauri_specta::collect_events![
             oauth_server::ResourceAccessInfo,
             oauth_server::ServerUsersChanged,
             oauth_server::ServerClientsChanged,
             oauth_server::ClientMetadataFetched,
-            ControlMcpNotice
+            ControlMcpNotice,
+            RequestLogged
         ])
         // The only i64s crossing the bridge are SQLite row IDs, token expiries
         // in seconds and times in milliseconds, far below 2^53.
@@ -456,6 +494,12 @@ pub fn run() {
       let runtime = tokio::runtime::Runtime::new()
           .expect("failed to create tokio runtime");
       let ctx = Arc::new(AppContext::new(conn, RunningServers::new(runtime)));
+      let handle = app.handle().clone();
+      ctx.request_log.set_listener(move |event| {
+        if let Err(e) = event.emit(&handle) {
+          log::warn!("could not notify the UI: {}", e);
+        }
+      });
       let control = ControlMcp::new(ctx.clone(), Arc::new(AppListener(app.handle().clone())))?;
       control.start_if_enabled();
       app.manage(ctx);

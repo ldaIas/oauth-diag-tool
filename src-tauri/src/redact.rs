@@ -11,7 +11,7 @@ use base64::Engine;
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 pub const PLACEHOLDER: &str = "[REDACTED]";
@@ -335,11 +335,21 @@ fn redact_tag(caps: &Captures) -> String {
     format!("<{}{}>{}", tag, attributes, text)
 }
 
+/// Every literal is at least this long.
+fn literal_start(bytes: &[u8]) -> [u8; MIN_LITERAL] {
+    let mut start = [0; MIN_LITERAL];
+    start.copy_from_slice(&bytes[..MIN_LITERAL]);
+    start
+}
+
 /// Hides secrets in text, JSON, URLs and headers.
 pub struct Redactor {
     /// Written forms of the known secrets, longest first so a short one never splits a long one.
     literals: Vec<String>,
-    short_literals: Vec<Regex>,
+    /// Which literals begin with these bytes, so that a text is searched only for the ones it
+    /// can contain.
+    by_start: HashMap<[u8; MIN_LITERAL], Vec<usize>>,
+    short_literals: HashSet<String>,
 }
 
 impl Redactor {
@@ -349,7 +359,7 @@ impl Redactor {
         S: AsRef<str>,
     {
         let mut literals = HashSet::new();
-        let mut short_literals = Vec::new();
+        let mut short_literals = HashSet::new();
         for secret in secrets {
             let secret = secret.as_ref().trim();
             if PROTOCOL_WORDS.iter().any(|word| word.eq_ignore_ascii_case(secret)) {
@@ -361,12 +371,16 @@ impl Redactor {
                 && secret.chars().any(|c| c.is_ascii_digit())
                 && secret.chars().any(|c| c.is_ascii_alphabetic())
             {
-                short_literals.extend(Regex::new(&format!(r"(^|[^\w-]){}($|[^\w-])", regex::escape(secret))));
+                short_literals.insert(secret.to_string());
             }
         }
         let mut literals: Vec<String> = literals.into_iter().collect();
         literals.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        Self { literals, short_literals }
+        let mut by_start: HashMap<_, Vec<usize>> = HashMap::new();
+        for (index, literal) in literals.iter().enumerate() {
+            by_start.entry(literal_start(literal.as_bytes())).or_default().push(index);
+        }
+        Self { literals, by_start, short_literals }
     }
 
     /// A response body: JSON is redacted by structure and re-serialized, anything else as text.
@@ -493,15 +507,65 @@ impl Redactor {
 
     fn hide_literals(&self, text: &str) -> String {
         let mut out = text.to_string();
-        for literal in &self.literals {
+        let mut candidates: Vec<usize> = Vec::new();
+        if !self.by_start.is_empty() {
+            let starts = text.as_bytes().windows(MIN_LITERAL).map(literal_start);
+            candidates.extend(starts.filter_map(|start| self.by_start.get(&start)).flatten());
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+        for literal in candidates.into_iter().map(|index| &self.literals[index]) {
             if out.contains(literal.as_str()) {
                 out = out.replace(literal.as_str(), PLACEHOLDER);
             }
         }
-        for literal in &self.short_literals {
-            // Each pass consumes the separators, so adjacent repeats need a second one.
-            for _ in 0..2 {
-                replace(&mut out, literal, |c| format!("{}{}{}", &c[1], PLACEHOLDER, &c[2]));
+        self.hide_short_literals(out)
+    }
+
+    /// Hides short secrets that stand alone. What is hidden next to one counts as a separator,
+    /// so hiding one can make another stand alone; ones that overlap are all hidden.
+    fn hide_short_literals(&self, text: String) -> String {
+        if self.short_literals.is_empty() {
+            return text;
+        }
+        let in_word = |c: char| c.is_alphabetic() || c.is_ascii_digit() || matches!(c, '_' | '-');
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        for (at, _) in text.char_indices() {
+            for end in (MIN_SHORT_LITERAL..MIN_LITERAL).map(|len| at + len) {
+                if text.get(at..end).is_some_and(|part| self.short_literals.contains(part)) {
+                    found.push((at, end));
+                }
+            }
+        }
+        if found.is_empty() {
+            return text;
+        }
+        let mut touching: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (index, (start, end)) in found.iter().enumerate() {
+            touching.entry(*start).or_default().push(index);
+            touching.entry(*end).or_default().push(index);
+        }
+        let mut hidden = vec![false; text.len()];
+        let mut waiting: Vec<usize> = (0..found.len()).collect();
+        while let Some(index) = waiting.pop() {
+            let (start, end) = found[index];
+            let free_before = start == 0 || hidden[start - 1] || !text[..start].chars().next_back().is_some_and(in_word);
+            let free_after = end == text.len() || hidden[end] || !text[end..].chars().next().is_some_and(in_word);
+            if !free_before || !free_after {
+                continue;
+            }
+            for (at, hidden) in hidden.iter_mut().enumerate().take(end).skip(start) {
+                if !std::mem::replace(hidden, true) {
+                    waiting.extend([at, at + 1].iter().filter_map(|edge| touching.get(edge)).flatten());
+                }
+            }
+        }
+        let mut out = String::with_capacity(text.len());
+        for (at, c) in text.char_indices() {
+            if !hidden[at] {
+                out.push(c);
+            } else if at == 0 || !hidden[at - 1] {
+                out.push_str(PLACEHOLDER);
             }
         }
         out
@@ -993,5 +1057,20 @@ mod tests {
             assert_eq!(r.hide_cut_end(&format!("x {}", &"plantedliteral01"[..len])), format!("x {PLACEHOLDER}"));
         }
         assert_eq!(r.hide_cut_end("x planted elsewhere"), "x planted elsewhere");
+    }
+
+    #[test]
+    fn touching_short_secrets_are_all_hidden() {
+        for (secrets, text) in [
+            (["ab12c", "$a1b2"], "x ab12c$a1b2 y"),
+            (["a1b2$", "ab12c"], "x a1b2$ab12c y"),
+            (["ab1$$", "$$cd3"], "x ab1$$$cd3 y"),
+            (["ab12c", "zz9zz"], "x ab12c zz9zz y"),
+            (["ab12c", "zz9zz"], "x \u{bd}ab12c\u{b2} y"),
+        ] {
+            let shown = Redactor::new(secrets).text(text);
+            assert!(!secrets.iter().any(|secret| shown.contains(&secret[..3])), "{text}: {shown}");
+        }
+        assert_eq!(Redactor::new(["ab12c"]).text("xab12c ab12cx"), "xab12c ab12cx");
     }
 }

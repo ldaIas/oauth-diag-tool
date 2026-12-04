@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 use crate::cimd::{self, ClientIdKind};
 use crate::dcr::ClientRegistration;
 use crate::oauth_server;
+use crate::request_log::RequestLog;
 
 /// How long a stopping server's open requests may take.
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -634,6 +635,7 @@ pub fn start(
     running: &mut RunningServers,
     id: i64,
     app_handle: Option<tauri::AppHandle>,
+    request_log: &RequestLog,
 ) -> Result<(), String> {
     log::info!("start_server: id={}", id);
 
@@ -683,6 +685,7 @@ pub fn start(
     let server_state = oauth_server::ServerState {
         db: Arc::clone(db),
         server_id: id,
+        port,
         issuer_url: issuer_url(port, &public_url),
         token_url: advertised_token_url(&token_url, &public_url),
         auth_codes: Arc::new(Mutex::new(HashMap::new())),
@@ -700,6 +703,7 @@ pub fn start(
         http: crate::cimd::http_client(),
         signing_key,
         app_handle,
+        request_log: request_log.clone(),
     };
 
     let router = oauth_server::build_router(server_state);
@@ -1399,7 +1403,7 @@ mod tests {
         let id = create(&conn, "s", &format!("http://localhost:{port}/authorize"), &format!("http://localhost:{port}/token")).unwrap();
         let db = Arc::new(Mutex::new(conn));
         let mut running = RunningServers::new(tokio::runtime::Runtime::new().unwrap());
-        start(&db, &db.lock().unwrap(), &mut running, id, None).unwrap();
+        start(&db, &db.lock().unwrap(), &mut running, id, None, &RequestLog::default()).unwrap();
         assert!(running.has_port(port));
         let mut stuck = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         stuck.write_all(b"POST /token HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc").unwrap();

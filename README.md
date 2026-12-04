@@ -67,6 +67,12 @@ Client Configurations let you store and test OAuth client details against any OA
 - For configs with a stored refresh token, "Refresh" exchanges it for new tokens; rotated refresh tokens are persisted automatically.
 - Auth results appear in an expandable section on the configuration card.
 
+### Request Log
+
+- "Request log" in the header shows the requests the app made and its servers received, grouped into flows, with errors opened.
+- Filter by server, client configuration or flow, copy a request as cURL, or copy flows as JSON or Markdown.
+- Secrets are hidden unless "Show secrets" is on. The log is kept in memory only and is lost when the app closes.
+
 ### Connecting AI Tools
 
 The app has a built-in MCP server that lets AI tools on your computer, such as Claude Code, look at your setup and help explain problems. It is off by default and read-only unless you choose **full control**. Secrets stay hidden, and risky changes and browser logins wait for your approval in the app.

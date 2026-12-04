@@ -32,11 +32,15 @@ use crate::auth_server;
 use crate::cimd::{self, ClientIdKind, ClientMetadata, DocumentCache};
 use crate::dcr::{self, ClientRegistration};
 use crate::mcp;
+use crate::net;
+use crate::request_log::{self, RequestLog, ServerIdentity};
 
 #[derive(Clone)]
 pub struct ServerState {
     pub db: Arc<Mutex<Connection>>,
     pub server_id: i64,
+    /// The loopback port it listens on
+    pub port: u16,
     /// The server's public URL when one is set, else its loopback URL. Every advertised URL,
     /// the token `iss`, and the expected audiences derive from it.
     pub issuer_url: String,
@@ -70,6 +74,7 @@ pub struct ServerState {
     pub http: reqwest::Client,
     /// Tauri app handle for emitting events to the frontend; None where no UI exists (tests)
     pub app_handle: Option<AppHandle>,
+    pub request_log: RequestLog,
 }
 
 impl ServerState {
@@ -214,7 +219,9 @@ struct AuthorizeQuery {
 }
 
 pub fn build_router(state: ServerState) -> Router {
-    Router::new()
+    let log = state.request_log.clone();
+    let server = ServerIdentity { id: state.server_id, port: state.port, issuer_url: state.issuer_url.clone() };
+    let router = Router::new()
         .route("/.well-known/oauth-authorization-server", get(authorization_server_metadata))
         .route("/.well-known/oauth-protected-resource/resource", get(sample_resource_metadata))
         .route("/.well-known/oauth-protected-resource/mcp", get(mcp_resource_metadata))
@@ -227,7 +234,8 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/register", post(register_endpoint))
         .route("/resource", get(resource_endpoint))
         .route("/mcp", post(mcp_post).get(mcp_method_not_allowed).delete(mcp_method_not_allowed))
-        .with_state(state)
+        .with_state(state);
+    request_log::record_server(router, log, server)
 }
 
 async fn authorization_server_metadata(
@@ -415,12 +423,14 @@ async fn load_client_metadata(
     url: &reqwest::Url,
     redirect_uri: Option<&str>,
 ) -> Result<ClientMetadata, String> {
+    let client = net::Client::new(state.http.clone(), request_log::current_inbound());
     if let Some(doc) = state.cimd_cache.get(client_id) {
+        client.recorder().cache_hit(client_id, &doc.to_string());
         return cimd::validate_metadata(client_id, &doc, redirect_uri);
     }
 
     let mut parsed: Option<ClientMetadata> = None;
-    let result = match cimd::fetch_document(&state.http, url).await {
+    let result = match cimd::fetch_document(&client, url).await {
         Ok(fetched) => cimd::parse_metadata(client_id, &fetched.doc).and_then(|metadata| {
             // Cached before the redirect check: the document is fine even if this request is not.
             state.cimd_cache.put(client_id, fetched.doc, fetched.ttl);
@@ -1489,7 +1499,7 @@ fn resource_body(claims: &JwtClaims, user_data: Option<&str>, user_based: bool) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::net::Net;
     use crate::auth_client::{callback_url, code_exchange_request, post_token_request, refresh_token_flow, AuthResponse, ResolvedClientConfig};
@@ -1961,7 +1971,7 @@ mod tests {
         assert!(ClientKind::MetadataDocument.is_public());
     }
 
-    mod harness {
+    pub(crate) mod harness {
         use super::*;
         use axum::routing::get;
         use axum::Router;
@@ -1986,6 +1996,7 @@ mod tests {
             ServerState {
                 db: Arc::new(Mutex::new(conn)),
                 server_id: 1,
+                port,
                 issuer_url: format!("http://127.0.0.1:{}", port),
                 token_url: format!("http://127.0.0.1:{}/token", port),
                 auth_codes: Arc::new(Mutex::new(HashMap::new())),
@@ -2002,6 +2013,7 @@ mod tests {
                 cimd_cache: DocumentCache::default(),
                 http: cimd::http_client(),
                 app_handle: None,
+                request_log: RequestLog::default(),
             }
         }
 
