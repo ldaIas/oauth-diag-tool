@@ -78,6 +78,15 @@ describe("a flow", () => {
     }
   });
 
+  it("limits names and escapes results", () => {
+    const named = source([entry()], names, { configName: "n".repeat(500) });
+    expect(named.split("\n")[1]).toBe(`  participant client as OAuth Client#58; ${"n".repeat(60 - 14 - 1)}…`);
+    const steps = stepsOf(flow(), [entry()]).map((step) => ({ ...step, outcome: { kind: "ok" as const, text: "a; %%{b}\nend" } }));
+    expect(flowMermaid({ flow: flow(), steps }, names).split("\n").at(-1)).toBe(
+      "  client->>authServer: Exchange code for token#58; POST /token → a#59; #37;#37;#123;b#125; #101;nd · 84 ms",
+    );
+  });
+
   it("never holds queries, errors or bodies", () => {
     expect(source([entry({ url: "http://a.test/token?code=PLANTED", error: "PLANTED", finalUrl: "http://PLANTED" })])).not.toContain("PLANTED");
   });

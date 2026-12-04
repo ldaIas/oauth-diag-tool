@@ -61,6 +61,7 @@ describe("wrapping", () => {
 
   it("gives other scripts more room and never halves a character", () => {
     expect(wrapText("\u{1f600}".repeat(50), ten, 2)).toEqual(["\u{1f600}".repeat(5), "\u{1f600}".repeat(4) + "…"]);
+    expect(["→", "…", "·", "é"].map(textWidth)).toEqual(Array(4).fill(textWidth("a")));
     expect(textWidth("漢")).toBe(2 * textWidth("a"));
   });
 
@@ -124,6 +125,13 @@ describe("the diagram", () => {
       expectInside(diagramOf({ flow: flow(), steps: stepsOf(flow(), login) }, () => bad));
     }
     expect(diagram([])).toMatchObject({ width: 0, columns: [], rows: [] });
+  });
+
+  it("has room for a loop without text", () => {
+    const steps = stepsOf(flow(), [entry({ kind: "documentCacheHit", status: null, durationMs: null })]).map((step) => ({ ...step, label: "" }));
+    const row = diagramOf({ flow: flow(), steps }, names).rows[0];
+    expect(row?.label.lines).toEqual([]);
+    expect(row?.loop?.endY).toBeLessThan((row?.height ?? 0) - 6);
   });
 
   it("keeps the text of a loop clear of the next column", () => {

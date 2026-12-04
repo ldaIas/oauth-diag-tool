@@ -32,6 +32,13 @@ describe("columns", () => {
     expect(columnName("client", group(own), names)).toBe("OAuth Client: mine");
   });
 
+  it("also looks at the steps that begin at a column", () => {
+    const fetched = entry({ id: 1, kind: "documentFetch", serverId: 3, url: "http://d.test/doc" });
+    expect(columnName("authServer", group(fetched), names)).toBe("Authorization Server: srv3");
+    const other = entry({ id: 2, kind: "serverRequest", serverId: 4, url: "http://a.test/token" });
+    expect(columnName("authServer", group(fetched, other), names)).toBe("Authorization Server");
+  });
+
   it("takes the server from the other side of a pair", () => {
     const pair = group(entry({ pairId: 2 }), entry({ id: 2, kind: "serverRequest", serverId: 3, pairId: 1 }));
     expect(columnName("authServer", pair, names)).toBe("Authorization Server: srv3");
