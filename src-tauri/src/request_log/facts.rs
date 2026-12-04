@@ -75,7 +75,19 @@ fn in_body(body: &body::Body, headers: &[(String, String)]) -> Vec<String> {
     body::secrets(body, headers).into_iter().filter(|value| !is_error_word("code", value)).collect()
 }
 
-fn in_headers(headers: &[(String, String)]) -> Vec<String> {
+/// Some tunnels set a cookie to their own host name, which the URL shows anyway.
+fn is_host_of(url: &str, value: &str) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let with_port = url.port().map(|port| format!("{host}:{port}"));
+    value.eq_ignore_ascii_case(host) || with_port.is_some_and(|authority| value.eq_ignore_ascii_case(&authority))
+}
+
+fn in_headers(headers: &[(String, String)], url: &str) -> Vec<String> {
     let mut found = Vec::new();
     for (name, value) in headers.iter().filter(|(name, _)| redact::is_secret_name(name)) {
         match name.to_ascii_lowercase().as_str() {
@@ -84,9 +96,9 @@ fn in_headers(headers: &[(String, String)]) -> Vec<String> {
                 found.push(credential.to_string());
                 found.extend(basic(value).map(|(_, secret)| secret));
             }
-            "cookie" => found.extend(value.split(';').filter_map(cookie_value)),
+            "cookie" => found.extend(value.split(';').filter_map(cookie_value).filter(|value| !is_host_of(url, value))),
             // What follows the first pair are attributes such as the path.
-            "set-cookie" => found.extend(value.split(';').next().and_then(cookie_value)),
+            "set-cookie" => found.extend(value.split(';').next().and_then(cookie_value).filter(|value| !is_host_of(url, value))),
             _ => found.push(value.clone()),
         }
     }
@@ -144,10 +156,10 @@ pub fn of(entry: &Entry) -> Facts {
 
     let mut request_secrets: Vec<String> = in_pairs(&pairs).collect();
     request_secrets.extend(userinfo(&entry.url));
-    request_secrets.extend(in_headers(&entry.request_headers));
+    request_secrets.extend(in_headers(&entry.request_headers, &entry.url));
     request_secrets.extend(in_body(&entry.request_body, &entry.request_headers));
 
-    let mut response_secrets = in_headers(&entry.response_headers);
+    let mut response_secrets = in_headers(&entry.response_headers, &entry.url);
     response_secrets.extend(in_body(&entry.response_body, &entry.response_headers));
     if let Some(location) = header(&entry.response_headers, "location") {
         let pairs = query_pairs(location);

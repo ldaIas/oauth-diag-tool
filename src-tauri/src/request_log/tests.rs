@@ -866,6 +866,25 @@ fn cookie_attributes_are_not_secrets() {
     assert!(!hidden.contains("cookie-value-1"));
 }
 
+#[test]
+fn a_cookie_that_repeats_the_host_does_not_hide_it() {
+    for (url, host) in [("https://name.ngrok-free.dev/authorize", "name.ngrok-free.dev"), ("http://localhost:9500/authorize", "localhost:9500")] {
+        let log = RequestLog::default();
+        let flow = log.begin(flow_start(FlowKind::Discovery));
+        let cookie = format!("abuse_interstitial={host}; sid=cookie-value-1; other=unrelated.example");
+        let headers = header_map(&[("host", host), ("cookie", &cookie)]);
+        let mut recording = Recorder::Flow(flow.clone()).begin(None, "GET", url, &headers, None);
+        recording.response(200, &HeaderMap::new(), url);
+        drop(recording);
+        exchange(&flow, url, 200, &[("set-cookie", &format!("seen={host}; Path=/"))], b"cookie-value-1 unrelated.example");
+        let hidden = hidden_text(&log);
+        assert!(hidden.contains(url), "{hidden}");
+        assert!(!hidden.contains("cookie-value-1") && !hidden.contains("unrelated.example"), "{hidden}");
+        // The cookies themselves stay hidden.
+        assert!(!hidden.contains("abuse_interstitial"), "{hidden}");
+    }
+}
+
 #[tokio::test]
 async fn a_body_that_broke_off_is_cut() {
     let secret = "Zq7Wv9Xk3Lm5Np8R";
