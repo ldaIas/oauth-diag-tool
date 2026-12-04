@@ -369,8 +369,16 @@ function rawFlowTitle(flow: LogFlow, serverName: ServerNames): string {
   return flow.configId === null ? action : `OAuth Client ${flow.configName}${client}: ${action}`;
 }
 
+/** The app's server that took part, as far as known. */
+export function stepServerId(step: Step): number | null {
+  return step.entry.serverId ?? step.otherSide?.serverId ?? null;
+}
+
 export function participantName(participant: Participant, step: Step, flow: LogFlow, serverName: ServerNames): string {
-  const serverId = step.entry.serverId ?? step.otherSide?.serverId ?? null;
+  return nameInFlow(participant, stepServerId(step), flow, serverName);
+}
+
+export function nameInFlow(participant: Participant, serverId: number | null, flow: LogFlow, serverName: ServerNames): string {
   const named = (role: string) => (serverId === null ? role : visible(`${role}: ${serverName(serverId)}`));
   switch (participant) {
     case "client":

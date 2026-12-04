@@ -26,6 +26,15 @@ describe("Markdown", () => {
     expect(text).toContain("(The body was cut off.)");
   });
 
+  it("has the diagram of each flow that has steps, with only the summaries", () => {
+    const text = exportMarkdown(input("PLANTEDbody"));
+    const block = /```mermaid\n([\s\S]*?)\n```/.exec(text)?.[1] ?? "";
+    expect(block.split("\n")[0]).toBe("sequenceDiagram");
+    expect(block).toContain("browser->>authServer: Initiate authorization#58; GET /authorize");
+    expect(block).not.toMatch(/`|PLANTED|client_id|bad/);
+    expect(exportMarkdown({ ...input(""), flows: [{ flow: flow(), steps: [] }] })).not.toContain("mermaid");
+  });
+
   it("says whether secrets are included", () => {
     expect(exportMarkdown(input("x"))).toContain("Secrets are hidden.");
     expect(exportMarkdown(input("x", true))).toContain("Contains real secrets.");
