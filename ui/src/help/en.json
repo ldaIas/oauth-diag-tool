@@ -76,6 +76,11 @@
     "setupCommand": "Run it in a terminal to connect Claude Code. The command contains the access key, which then stays in your shell history and in Claude Code's settings. If the server is already set up there, run \"claude mcp remove oauth-diag-tool\" first.",
     "activity": "The newest 50 calls of AI tools, newest first. Repeated questions about the status of an approval or login are counted in one line. Failed also covers calls the app refused. What a tool sent or received is not kept. The list stays when you replace the key or turn the server off, and is lost when the app closes. Clear empties only this list: it cancels nothing and takes back no approval."
   },
+  "requestLog": {
+    "log": "The requests this app made and its servers received since the app started, grouped into flows. The log is kept in memory only: it is limited in size, the oldest entries go first, and it is lost when the app closes.",
+    "showSecrets": "Shows tokens, secrets, codes and passwords, and puts them in what you copy. Turns off when you close the log.",
+    "skipped": "Servers answered these requests, but too many came at once to record them all."
+  },
   "paramSection": {
     "authorize": "Parameters sent to the authorization endpoint. Uncheck one to leave it out and see how the server reacts.",
     "token": "Parameters sent when exchanging the authorization code. Uncheck one to leave it out and see how the server reacts.",
