@@ -12,6 +12,8 @@ use crate::redact::{self, Redactor, PLACEHOLDER};
 /// How far back to look for a place to cut unfinished text.
 const MAX_TAIL: usize = 8 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
+/// Stands around the place of a data block; what it stands for is already redacted.
+const BLOCK: char = '\u{e000}';
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Progress {
@@ -121,15 +123,30 @@ enum Shape {
     Other,
 }
 
+const EVENT_FIELDS: [&str; 5] = ["data:", "event:", "id:", "retry:", ":"];
+
+fn is_form_data(text: &str) -> bool {
+    let is_disposition = |line: &str| {
+        let line = line.to_ascii_lowercase();
+        line.strip_prefix("content-disposition:").is_some_and(|value| value.trim_start().starts_with("form-data"))
+    };
+    text.lines().any(is_disposition)
+}
+
 fn shape(text: &str, headers: &[(String, String)]) -> Shape {
     let content_type = header(headers, "content-type").unwrap_or_default();
     let lower = content_type.to_ascii_lowercase();
     if lower.starts_with("multipart/") {
         return Shape::Multipart(parameter(content_type, "boundary").filter(|boundary| !boundary.is_empty()));
     }
-    let first = text.trim_start();
-    if lower.starts_with("text/event-stream") || ["data:", "event:", "id:", ":"].iter().any(|start| first.starts_with(start)) {
+    if lower.starts_with("text/event-stream") || (EVENT_FIELDS.iter().any(|field| text.trim_start().starts_with(field)) && text.lines().any(|line| line.starts_with("data:"))) {
         return Shape::Events;
+    }
+    // Sent without its content type.
+    let text = text.trim_start();
+    if text.starts_with("--") && is_form_data(text) {
+        let boundary = text.lines().next().unwrap_or_default()[2..].trim_end();
+        return Shape::Multipart(Some(boundary.to_string()).filter(|boundary| !boundary.is_empty()));
     }
     Shape::Other
 }
@@ -197,28 +214,41 @@ fn redact_whole(text: &str, cut: bool, redactors: &[&Redactor]) -> String {
     redactors.iter().fold(whole, |text, redactor| redactor.body(&text))
 }
 
+/// Data is redacted event by event. The other lines stay together, because a secret can take
+/// more than one of them.
 fn redact_events(text: &str, cut: bool, redactors: &[&Redactor]) -> String {
     let text = normalized_lines(text);
     let events: Vec<&str> = text.split("\n\n").collect();
     let last = events.len() - 1;
-    let shown: Vec<String> = events
+    let mut data_blocks = Vec::new();
+    let rest: Vec<String> = events
         .iter()
         .enumerate()
         .map(|(index, event)| {
-            let unfinished = cut && index == last;
-            let mut lines: Vec<String> = event
-                .lines()
-                .filter(|line| !line.starts_with("data:"))
-                .map(|line| redact_whole(line, unfinished, redactors))
-                .collect();
+            let mut lines: Vec<String> = event.lines().filter(|line| !line.starts_with("data:")).map(str::to_string).collect();
             let data = event_data(event);
             if !data.is_empty() {
-                lines.extend(redact_whole(&data, unfinished, redactors).lines().map(|line| format!("data: {line}")));
+                let shown = redact_whole(&data, cut && index == last, redactors);
+                lines.push(format!("{BLOCK}{}{BLOCK}", data_blocks.len()));
+                data_blocks.push(shown.lines().map(|line| format!("data: {line}")).collect::<Vec<_>>().join("\n"));
             }
             lines.join("\n")
         })
         .collect();
-    shown.join("\n\n")
+    // The line feed keeps the last data from counting as an unfinished word.
+    let rest = redact_whole(&format!("{}{}", rest.join("\n\n"), if text.ends_with('\n') || ends_in_data(&events) { "\n" } else { "" }), cut, redactors);
+    let mut shown = String::new();
+    for (index, piece) in rest.split(BLOCK).enumerate() {
+        match piece.parse::<usize>().ok().filter(|_| index % 2 == 1).and_then(|at| data_blocks.get(at)) {
+            Some(block) => shown.push_str(block),
+            None => shown.push_str(piece),
+        }
+    }
+    shown.trim_end_matches('\n').to_string()
+}
+
+fn ends_in_data(events: &[&str]) -> bool {
+    events.last().and_then(|event| event.lines().last()).is_some_and(|line| line.starts_with("data:"))
 }
 
 fn redact_parts(text: &str, boundary: &str, cut: bool, redactors: &[&Redactor]) -> String {

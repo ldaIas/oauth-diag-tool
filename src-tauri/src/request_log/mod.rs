@@ -33,7 +33,7 @@ pub use view::{LogEntryDetails, RequestLogView};
 
 /// Kept of each body.
 const MAX_BODY_BYTES: usize = 64 * 1024;
-const MAX_URL_BYTES: usize = 4 * 1024;
+const MAX_URL_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_ERROR_BYTES: usize = 4 * 1024;

@@ -526,7 +526,7 @@ fn an_operation_cannot_push_the_log_past_its_bounds() {
     let long = format!("http://a.test/p?secret={}", "s".repeat(MAX_URL_BYTES));
     exchange(&flow, &long, 200, &[("x-long", &"h".repeat(MAX_HEADER_BYTES + 1))], b"");
     let newest = raw(&log).entries.pop().unwrap();
-    assert!(newest.url.starts_with("http://a.test/p[query of") && !newest.url.contains("sss"));
+    assert!(newest.url.starts_with("http://a.test/p?secret=[value of") && !newest.url.contains("sss"));
     assert!(log.details(&[newest.id], None)[0].response_headers[0].value.contains("was not kept"));
 }
 
@@ -918,6 +918,11 @@ fn secrets_are_hidden_in_every_kind_of_body() {
         ("application/json; charset=utf-16le", wide("{\"password\":\"planted-value-1\"}")),
         ("application/json", wide("{\"password\":\"planted-value-1\"}")),
         ("text/event-stream", b"data: {\"password\":\ndata: \"planted-value-1\"}\n\n".to_vec()),
+        ("text/plain", part.as_bytes().to_vec()),
+        ("application/octet-stream", part.replace("\r\n", "\n").into_bytes()),
+        ("text/plain", b"id: 1\n-----BEGIN PRIVATE KEY-----\nplanted-value-1\n-----END PRIVATE KEY-----\n".to_vec()),
+        ("text/event-stream", b"id: 1\n-----BEGIN PRIVATE KEY-----\nplanted-value-1\n-----END PRIVATE KEY-----\ndata: x\n\n".to_vec()),
+        ("text/event-stream", b"id: 1\n-----BEGIN PRIVATE KEY-----\ndata: x\n\nplanted-value-1\n-----END PRIVATE KEY-----\n".to_vec()),
         ("text/event-stream", b"data: {\"userData\":{\"a\":\r\ndata: \"planted-value-1\"}}\r\n\r\n".to_vec()),
     ];
     for (content_type, body) in cases {
@@ -1039,6 +1044,8 @@ fn only_the_request_the_app_sent_is_the_other_side_of_it() {
     let headers: Headers = &[("accept", "*/*"), ("host", "localhost:8099")];
     let first = receive(&log, headers);
     assert_eq!(first.flow_id, flow.0.id);
+    receive(&log, headers);
+    // Nor is a third.
     receive(&log, headers);
     drop(recording);
     let view = raw(&log);
@@ -1194,4 +1201,31 @@ fn both_sides_of_a_document_the_app_serves_are_linked() {
             ctx.login_settings.timeout = Duration::from_secs(1);
         },
     );
+}
+
+#[test]
+fn an_event_stream_keeps_its_order() {
+    let log = RequestLog::default();
+    let flow = log.begin(flow_start(FlowKind::Discovery));
+    let body = b"id: 1\nevent: message\ndata: one\n\nid: 2\ndata: two\n\n";
+    exchange(&flow, "http://a.test/", 200, &[("content-type", "text/event-stream")], body);
+    let shown = response_text(&log, &[]).remove(0).0;
+    let at = |part: &str| shown.find(part).unwrap_or_else(|| panic!("{part} in {shown}"));
+    assert!(at("id: 1") < at("data: one") && at("data: one") < at("id: 2") && at("id: 2") < at("data: two"));
+}
+
+#[test]
+fn a_long_url_keeps_what_identifies_its_flow() {
+    let log = RequestLog::default();
+    let flow = log.begin(flow_start(FlowKind::Authorize));
+    let url = format!("http://localhost:1/authorize?client_id=mine&request={}&state=s", "r".repeat(30_000));
+    let _wait = flow.browser_opened(&url);
+    let id = Outside { url: &url, ..Default::default() }.put(&log);
+    let view = raw(&log);
+    let joined = view.entries.iter().find(|entry| entry.id == id).unwrap();
+    assert_eq!(joined.flow_id, flow.0.id);
+    assert!(joined.url.len() < 1000 && joined.url.ends_with("&state=s"), "{}", joined.url);
+    let many = format!("http://localhost:1/x?{}", "a=1&".repeat(20_000));
+    let id = Outside { url: &many, ..Default::default() }.put(&log);
+    assert!(raw(&log).entries.into_iter().find(|entry| entry.id == id).unwrap().url.len() < MAX_URL_BYTES);
 }

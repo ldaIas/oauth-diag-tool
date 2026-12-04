@@ -9,6 +9,7 @@
 
 use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use super::body::Body;
@@ -58,6 +59,8 @@ pub struct Entry {
     pub server_id: Option<i64>,
     /// The other side's entry for the same exchange.
     pub pair: Option<i64>,
+    /// More than one request claimed to be the other side, so none is believed any more.
+    disputed: bool,
     pub started_ms: i64,
     pub duration_ms: Option<i64>,
     pub pending: bool,
@@ -101,9 +104,37 @@ pub fn path_of(url: &str) -> String {
     reqwest::Url::parse(url).map(|url| url.path().to_string()).unwrap_or_default()
 }
 
+/// Drops the longest query values until the URL fits. The short ones tell which flow it is in.
+fn without_long_values(url: &str) -> Option<String> {
+    let (base, rest) = url.split_once('?')?;
+    let query = rest.split('#').next().unwrap_or_default();
+    let mut pairs: Vec<(&str, Cow<str>)> =
+        query.split('&').map(|pair| pair.split_once('=').map_or((pair, "".into()), |(name, value)| (name, value.into()))).collect();
+    let mut by_length: Vec<usize> = (0..pairs.len()).collect();
+    by_length.sort_by_key(|at| std::cmp::Reverse(pairs[*at].1.len()));
+    let mut size = base.len() + 1 + pairs.iter().map(|(name, value)| name.len() + value.len() + 2).sum::<usize>();
+    for at in by_length {
+        if size <= MAX_URL_BYTES {
+            break;
+        }
+        let length = pairs[at].1.len();
+        let shown = too_long("value", length);
+        if shown.len() >= length {
+            return None;
+        }
+        size -= length - shown.len();
+        pairs[at].1 = shown.into();
+    }
+    let query: Vec<String> = pairs.iter().map(|(name, value)| format!("{name}={value}")).collect();
+    (size <= MAX_URL_BYTES).then(|| format!("{base}?{}", query.join("&")))
+}
+
 fn kept_url(url: &str) -> String {
     if url.len() <= MAX_URL_BYTES {
         return url.to_string();
+    }
+    if let Some(shorter) = without_long_values(url) {
+        return shorter;
     }
     let base = url.split(['?', '#']).next().unwrap_or_default();
     let base = if base.len() <= MAX_URL_BYTES { base } else { "" };
@@ -118,6 +149,7 @@ impl Entry {
             kind,
             server_id: None,
             pair: None,
+            disputed: false,
             started_ms: now_ms(),
             duration_ms: None,
             pending: false,
@@ -458,6 +490,7 @@ impl State {
         entry.in_app_pool = true;
         if let Some(previous) = self.remove(entry.id) {
             entry.pair = previous.pair;
+            entry.disputed = previous.disputed;
         }
         self.add_keys(&mut entry, keys);
         self.pair_document(&mut entry);
@@ -674,17 +707,17 @@ impl State {
     /// The client's entry for the same exchange, if exactly one fits. When two requests claim
     /// to be the other side of one, neither is believed.
     fn pair_of(&mut self, entry: &Entry, candidates: &Candidates) -> Option<i64> {
-        let fitting: Vec<(i64, Option<i64>)> = candidates
+        let fitting: Vec<(i64, Option<i64>, bool)> = candidates
             .open
             .iter()
             .filter_map(|id| self.entries.get(id))
             // A handler that refuses early leaves the rest of the body unread.
             .filter(|client| client.request_body.bytes().starts_with(entry.request_body.bytes()))
-            .map(|client| (client.id, client.pair))
+            .map(|client| (client.id, client.pair, client.disputed))
             .collect();
         match fitting.as_slice() {
-            [(only, None)] => Some(*only),
-            [(client, Some(first))] => {
+            [(only, None, false)] => Some(*only),
+            [(client, Some(first), _)] => {
                 self.separate(*client, *first);
                 None
             }
@@ -696,6 +729,7 @@ impl State {
     fn separate(&mut self, client: i64, server: i64) {
         if let Some(client) = self.entries.get_mut(&client) {
             client.pair = None;
+            client.disputed = true;
         }
         let Some(mut entry) = self.remove(server) else {
             return;
