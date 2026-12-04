@@ -174,6 +174,14 @@ export function ClientConfigForm({ model, metadataError, discoveryTrace, pulling
             onChange={set("tokenUrl")}
           />
         )}
+        <FormInput
+          label="Introspection URL"
+          value={model.introspectionUrl}
+          placeholder="https://auth.example.com/introspect"
+          help="clientConfig.introspectionUrl"
+          error={errors.introspectionUrl}
+          onChange={set("introspectionUrl")}
+        />
         <RegistrationFields model={model} clientIdError={errors.clientId} onChange={onChange} />
         <FormInput label="Scopes" value={model.scopes} placeholder="openid profile email" help="clientConfig.scopes" onChange={set("scopes")} />
         <div className="form-field">

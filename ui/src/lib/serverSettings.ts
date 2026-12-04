@@ -18,6 +18,7 @@ export interface SettingsEdit {
   oidcEnabled: boolean;
   rsaSigning: boolean;
   mlDsaSigning: boolean;
+  introspectionEnabled: boolean;
 }
 
 export type ServerSettings = ServerSettingsInput;
@@ -111,6 +112,7 @@ export function settingsChanged(edit: SettingsEdit, server: ServerConfig): boole
     edit.oidcEnabled !== saved.oidcEnabled ||
     edit.rsaSigning !== saved.rsaSigning ||
     edit.mlDsaSigning !== saved.mlDsaSigning ||
+    edit.introspectionEnabled !== saved.introspectionEnabled ||
     (normalizePublicUrl(edit.publicUrl) ?? edit.publicUrl.trim()) !== saved.publicUrl
   );
 }
@@ -129,6 +131,7 @@ export function settingsEditFor(server: ServerConfig): SettingsEdit {
     oidcEnabled: server.oidcEnabled,
     rsaSigning: server.rsaSigning,
     mlDsaSigning: server.mlDsaSigning,
+    introspectionEnabled: server.introspectionEnabled,
   };
 }
 
@@ -146,5 +149,6 @@ export function toServerSettings(edit: SettingsEdit): ServerSettings {
     oidcEnabled: edit.oidcEnabled,
     rsaSigning: edit.rsaSigning,
     mlDsaSigning: edit.mlDsaSigning,
+    introspectionEnabled: edit.introspectionEnabled,
   };
 }

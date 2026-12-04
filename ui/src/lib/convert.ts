@@ -31,6 +31,7 @@ export function parseClientConfig(raw: ClientConfig): ParsedClientConfig {
     serveClientMetadata: raw.serveClientMetadata,
     signingAlg: raw.signingAlg,
     signingAlgsSupported: raw.signingAlgsSupported,
+    introspectionUrl: raw.introspectionUrl,
   };
 }
 
@@ -58,5 +59,6 @@ export function toClientConfigInput(fields: ClientConfigFields): ClientConfigInp
     serveClientMetadata: fields.serveClientMetadata,
     signingAlg: fields.signingAlg,
     signingAlgsSupported: fields.signingAlgsSupported,
+    introspectionUrl: fields.introspectionUrl,
   };
 }

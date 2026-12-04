@@ -60,8 +60,8 @@ pub fn config_properties() -> Value {
         "useServerClientId": {
             "type": "integer", "minimum": 1,
             "description": "Id of a client of a local server (clients[].id from list_servers). Copies its client_id and secret \
-                            inside the app, sets registrationMode to preregistered, and fills issuer, authorization and token \
-                            URLs you did not give, if they are empty. Do not combine with clientId, clientSecret or registrationMode",
+                            inside the app, sets registrationMode to preregistered, and fills issuer, authorization, token \
+                            and introspection URLs you did not give, if they are empty. Do not combine with clientId, clientSecret or registrationMode",
         },
         "scopes": text("Scopes separated by spaces"),
         "registrationMode": { "type": "string", "enum": REGISTRATION_MODES, "description": "How the client_id is obtained" },
@@ -114,6 +114,7 @@ pub fn settings_properties() -> Value {
         "dynamicClientRegistration": flag("Serve /register"),
         "allowHttpClientIdUrls": flag("Accept http client ID URLs on localhost"),
         "mcpEnabled": flag("Serve the /mcp test endpoint"),
+        "tokenIntrospection": flag("Serve /introspect (RFC 7662)"),
         "openidConnect": flag("Act as an OpenID Provider: discovery, /jwks, ID tokens and asymmetrically signed tokens; off signs with HS256"),
         "rs256Signing": flag("With OpenID Connect, publish an RS256 key; the default for clients that name no algorithm"),
         "mlDsa65Signing": flag("With OpenID Connect, publish an ML-DSA-65 (post-quantum) key for clients whose id_token_signed_response_alg names it"),
@@ -348,6 +349,7 @@ impl<'a> Args<'a> {
             oidc_enabled: self.flag("openidConnect")?,
             rsa_signing: self.flag("rs256Signing")?,
             ml_dsa_signing: self.flag("mlDsa65Signing")?,
+            introspection_enabled: self.flag("tokenIntrospection")?,
         };
         Ok(Change::UpdateServer { id, patch })
     }

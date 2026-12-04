@@ -325,7 +325,7 @@ fn initialize_and_tools_list_describe_a_read_only_server() {
 
     let tools = app.rpc("tools/list", json!({}))["tools"].as_array().unwrap().clone();
     let names: Vec<_> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["list_servers", "list_client_configs", "get_client_config", "list_results", "get_result", "explain_field"]);
+    assert_eq!(names, ["list_servers", "list_client_configs", "get_client_config", "inspect_token", "list_results", "get_result", "explain_field"]);
     for tool in &tools {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
@@ -336,7 +336,7 @@ fn initialize_and_tools_list_describe_a_read_only_server() {
 #[test]
 fn bad_arguments_are_errors_the_model_can_fix() {
     let app = App::started();
-    for tool in ["list_servers", "list_client_configs", "get_client_config", "list_results", "get_result", "explain_field"] {
+    for tool in ["list_servers", "list_client_configs", "get_client_config", "inspect_token", "list_results", "get_result", "explain_field"] {
         assert!(app.error(tool, json!({ "extra": 1 })).contains("Allowed"), "{tool}");
         assert_eq!(app.error(tool, json!([])), "arguments must be an object");
     }
@@ -595,6 +595,7 @@ fn no_planted_secret_appears_in_any_output() {
         authorization_endpoint: String::new(),
         token_endpoint: String::new(),
         registration_endpoint: String::new(),
+        introspection_endpoint: String::new(),
         client_id_metadata_document_supported: false,
         token_endpoint_auth_methods_supported: String::new(),
         scopes_supported: String::new(),
@@ -637,6 +638,9 @@ fn every_output(app: &App) -> String {
     let mut lists = vec![add("list_results", json!({}))];
     for config in configs["clientConfigs"].as_array().unwrap() {
         add("get_client_config", json!({ "configId": config["id"] }));
+        if config["hasAccessToken"] == true {
+            add("inspect_token", json!({ "configId": config["id"] }));
+        }
         lists.push(add("list_results", json!({ "configId": config["id"] })));
     }
     for list in lists {
@@ -898,4 +902,74 @@ fn reading_servers_while_they_start_and_stop_does_not_deadlock() {
         app.ok("list_servers", json!({}));
     }
     toggling.join().unwrap();
+}
+
+fn jwt(header: &Value, claims: &Value, signature: &str) -> String {
+    use base64::Engine;
+    let part = |value: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string());
+    format!("{}.{}.{signature}", part(header), part(claims))
+}
+
+#[test]
+fn inspect_token_shows_how_a_token_is_used_but_not_who_it_is_about() {
+    let app = App::started();
+    app.sql(
+        "INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret, resource_url)
+         VALUES ('c', 'https://idp.test', '', '', 'the-client', 'PLANTEDclientsecret', 'https://api.test');",
+    );
+    assert!(app.error("inspect_token", json!({ "configId": 1 })).contains("no access token"));
+    let header = json!({ "alg": "RS256", "kid": "key-1", "typ": "at+jwt", "x5u": "https://PLANTEDheader.test" });
+    let claims = json!({
+        "iss": "https://idp.test", "aud": "https://api.test", "exp": 2000000000, "scope": "read write",
+        "client_id": "the-client", "jti": "PLANTEDclientsecret", "sub": "PLANTEDsubject01", "email": "PLANTEDperson@example.com",
+        "preferred_username": "PLANTEDsubject01", "acme_department": "PLANTEDcustom01", "creator": "the-client",
+    });
+    let token = jwt(&header, &claims, "PLANTEDsignature01");
+    app.ctx.access_tokens.set(1, token.clone());
+
+    let answer = app.ok("inspect_token", json!({ "configId": 1 }));
+    assert_eq!((&answer["format"], &answer["verified"]), (&json!("jwt"), &json!(false)));
+    assert!(answer["notice"].as_str().unwrap().contains("placeholder"));
+    let shown_header = &answer["untrustedHeader"];
+    assert_eq!((&shown_header["alg"], &shown_header["kid"], &shown_header["typ"]), (&json!("RS256"), &json!("key-1"), &json!("at+jwt")));
+    assert_eq!(shown_header["x5u"]["type"], "string");
+    let shown = &answer["untrustedClaims"];
+    for name in ["iss", "aud", "exp", "scope", "client_id"] {
+        assert_eq!(shown[name], claims[name], "{name}");
+    }
+    assert_eq!(shown["jti"], "[REDACTED]", "a shown claim that equals a secret is still hidden");
+    assert_eq!(shown["sub"], json!({ "placeholder": shown["sub"]["placeholder"], "type": "string", "length": 16 }));
+    assert_eq!(shown["sub"]["placeholder"], shown["preferred_username"]["placeholder"]);
+    assert_eq!(shown["creator"]["sameAs"], "the configuration's client ID");
+    let text = answer.to_string();
+    assert!(!text.contains("PLANTED") && !text.contains(&token), "{text}");
+    assert!(!every_output(&app).contains("PLANTED"));
+
+    for (token, format) in [("PLANTEDopaque0001".to_string(), "opaque"), (format!("{}.a.b.c.d", token.split('.').next().unwrap()), "encrypted_jwt")] {
+        app.ctx.access_tokens.set(1, token);
+        let answer = app.ok("inspect_token", json!({ "configId": 1 }));
+        assert_eq!(answer["format"], format);
+        assert!(answer["next"].as_str().unwrap().contains("introspect_token"));
+        assert!(!answer.to_string().contains("PLANTED"));
+    }
+}
+
+#[test]
+fn introspection_results_hide_identifying_claims_in_both_modes() {
+    let app = App::started();
+    app.sql(
+        "INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret)
+         VALUES ('c', '', '', '', 'the-client', '');",
+    );
+    let body = r#"{"active":true,"client_id":"the-client","sub":"the-client","username":"PLANTEDuser01","scope":"read","acme":{"PLANTEDkey":1}}"#;
+    app.add_result(Some(1), OperationKind::Introspect, |r| r.response(&response(200, body)));
+    for mode in [AccessMode::ReadOnly, AccessMode::FullControl] {
+        app.control.set_access_mode(mode).unwrap();
+        let answer = app.ok("get_result", json!({ "resultId": 1 }));
+        let shown: Value = serde_json::from_str(answer["untrustedContent"]["body"]["text"].as_str().unwrap()).unwrap();
+        assert_eq!((&shown["active"], &shown["client_id"], &shown["scope"]), (&json!(true), &json!("the-client"), &json!("read")));
+        assert_eq!(shown["sub"]["sameAs"], "the configuration's client ID");
+        assert_eq!((&shown["username"]["type"], &shown["username"]["length"]), (&json!("string"), &json!(13)));
+        assert!(!answer.to_string().contains("PLANTED"), "{answer}");
+    }
 }

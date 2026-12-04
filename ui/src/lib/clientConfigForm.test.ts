@@ -54,6 +54,7 @@ const sampleConfig: ParsedClientConfig = {
   serveClientMetadata: true,
   signingAlg: "",
   signingAlgsSupported: "",
+  introspectionUrl: "https://auth.example.com/introspect",
 };
 
 describe("ClientConfigForm", () => {
@@ -81,6 +82,7 @@ describe("ClientConfigForm", () => {
         serveClientMetadata: sampleConfig.serveClientMetadata,
         signingAlg: "",
         signingAlgsSupported: "",
+        introspectionUrl: sampleConfig.introspectionUrl,
       });
     });
 
@@ -118,6 +120,7 @@ describe("ClientConfigForm", () => {
         tokenUrl: "http://localhost:9501/token",
         clientId: "cid",
         clientSecret: "csecret",
+        introspectionUrl: "http://localhost:9501/introspect",
       });
       expect(model).toEqual({
         ...initClientConfigForm(),
@@ -127,6 +130,7 @@ describe("ClientConfigForm", () => {
         tokenUrl: "http://localhost:9501/token",
         clientId: "cid",
         clientSecret: "csecret",
+        introspectionUrl: "http://localhost:9501/introspect",
       });
     });
 
@@ -173,6 +177,7 @@ describe("metadata pull", () => {
     scopesSupported: "openid",
     challengeScope: "",
     jwksUri: "",
+    introspectionEndpoint: "",
     idTokenSigningAlgValuesSupported: "",
     trace: [],
   };
@@ -213,6 +218,20 @@ describe("metadata pull", () => {
     expect(applyMetadata({ ...form, scopes: "mine" }, withChallenge).scopes).toBe("mine");
     expect(applyMetadata(form, withChallenge).scopes).toBe("mcp:read");
     expect(applyMetadata(form, metadata).scopes).toBe("");
+  });
+
+  test("an advertised introspection endpoint replaces the URL; none keeps the typed one", () => {
+    const typed = { ...form, introspectionUrl: "http://typed/introspect" };
+    expect(applyMetadata(typed, { ...metadata, introspectionEndpoint: "http://issuer/introspect" }).introspectionUrl).toBe(
+      "http://issuer/introspect",
+    );
+    expect(applyMetadata(typed, metadata).introspectionUrl).toBe("http://typed/introspect");
+  });
+
+  test("validation refuses an introspection URL that is not http(s)", () => {
+    const valid = { ...form, name: "n", tokenUrl: "http://issuer/token" };
+    expect(validateClientConfigForm({ ...valid, introspectionUrl: "ftp://x" }).introspectionUrl).toBeDefined();
+    expect(validateClientConfigForm({ ...valid, introspectionUrl: "" }).introspectionUrl).toBeUndefined();
   });
 
   test("mergeMetadata applies to a saved config too", () => {

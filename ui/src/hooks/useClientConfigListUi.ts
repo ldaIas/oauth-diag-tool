@@ -61,6 +61,7 @@ export type TokenVerifyState =
 export type ExpandableSection =
   | "results"
   | "resource"
+  | "introspect"
   | "probe"
   | "params"
   | "tokenParams"
@@ -104,6 +105,7 @@ export interface ClientConfigListUi {
   previousTokenResponse(configId: number): AuthResponse | null;
   metadataState(configId: number): MetadataState;
   resourceState(configId: number): ResourceState;
+  introspectState(configId: number): ResourceState;
   probeState(configId: number): ProbeState;
   verifyState(configId: number): VerifyState;
   tokenVerifyState(configId: number): TokenVerifyState;
@@ -118,6 +120,8 @@ export interface ClientConfigListUi {
   cancelAuthorize(configId: number): void;
   fetchMetadata(configId: number, source: MetadataSource): Promise<void>;
   callResource(configId: number, accessToken: string): Promise<void>;
+  /** Asks the config's introspection endpoint about the access token. */
+  introspect(configId: number, accessToken: string): Promise<void>;
   probeMcp(configId: number, accessToken: string): Promise<void>;
   verifyDocument(configId: number): Promise<void>;
   /** Verifies the access token and, when the response has one, the ID token against the issuer's JWKS. */
@@ -127,6 +131,7 @@ export interface ClientConfigListUi {
 const NO_EXPANDED: Record<ExpandableSection, ReadonlySet<number>> = {
   results: new Set(),
   resource: new Set(),
+  introspect: new Set(),
   probe: new Set(),
   params: new Set(),
   tokenParams: new Set(),
@@ -153,6 +158,7 @@ export function useClientConfigListUi(): ClientConfigListUi {
   const [tokenResponses, setTokenResponses] = useState<Readonly<Record<number, IssuedToken>>>({});
   const [metadataStates, setMetadataStates] = useState<Readonly<Record<number, MetadataState>>>({});
   const [resourceStates, setResourceStates] = useState<Readonly<Record<number, ResourceState>>>({});
+  const [introspectStates, setIntrospectStates] = useState<Readonly<Record<number, ResourceState>>>({});
   const [probeStates, setProbeStates] = useState<Readonly<Record<number, ProbeState>>>({});
   const [verifyStates, setVerifyStates] = useState<Readonly<Record<number, VerifyState>>>({});
   const [tokenVerifyStates, setTokenVerifyStates] = useState<Readonly<Record<number, TokenVerifyState>>>({});
@@ -177,6 +183,10 @@ export function useClientConfigListUi(): ClientConfigListUi {
 
   function setResourceState(configId: number, state: ResourceState) {
     setResourceStates((prev) => ({ ...prev, [configId]: state }));
+  }
+
+  function setIntrospectState(configId: number, state: ResourceState) {
+    setIntrospectStates((prev) => ({ ...prev, [configId]: state }));
   }
 
   function setProbeState(configId: number, state: ProbeState) {
@@ -213,6 +223,7 @@ export function useClientConfigListUi(): ClientConfigListUi {
       setTokenResponses((prev) => ({ ...prev, [configId]: { response: outcome.response, clearings } }));
       // These results describe the previous token.
       setResourceState(configId, IDLE);
+      setIntrospectState(configId, IDLE);
       setProbeState(configId, IDLE);
       setTokenVerifyState(configId, IDLE);
     }
@@ -239,6 +250,10 @@ export function useClientConfigListUi(): ClientConfigListUi {
       case "callResource":
         setResourceState(configId, { kind: "loading" });
         expand("resource", configId);
+        break;
+      case "introspect":
+        setIntrospectState(configId, { kind: "loading" });
+        expand("introspect", configId);
         break;
       case "probeMcp":
         setProbeState(configId, { kind: "loading" });
@@ -277,6 +292,9 @@ export function useClientConfigListUi(): ClientConfigListUi {
         break;
       case "callResource":
         setResourceState(configId, outcome.kind === "response" ? outcomeToState(toAuthOutcome({ status: "ok", data: outcome.response })) : endedState(outcome));
+        break;
+      case "introspect":
+        setIntrospectState(configId, outcome.kind === "response" ? outcomeToState(toAuthOutcome({ status: "ok", data: outcome.response })) : endedState(outcome));
         break;
       case "probeMcp":
         setProbeState(configId, outcome.kind === "probe" ? { kind: "done", report: outcome.report } : endedState(outcome));
@@ -336,6 +354,7 @@ export function useClientConfigListUi(): ClientConfigListUi {
     },
     metadataState: (configId) => metadataStates[configId] ?? IDLE,
     resourceState: (configId) => resourceStates[configId] ?? IDLE,
+    introspectState: (configId) => introspectStates[configId] ?? IDLE,
     probeState: (configId) => probeStates[configId] ?? IDLE,
     verifyState: (configId) => verifyStates[configId] ?? IDLE,
     tokenVerifyState: (configId) => tokenVerifyStates[configId] ?? IDLE,
@@ -373,6 +392,11 @@ export function useClientConfigListUi(): ClientConfigListUi {
       setResourceState(configId, { kind: "loading" });
       expand("resource", configId);
       setResourceState(configId, outcomeToState(await api.callResource(configId, accessToken)));
+    },
+    async introspect(configId, accessToken) {
+      setIntrospectState(configId, { kind: "loading" });
+      expand("introspect", configId);
+      setIntrospectState(configId, outcomeToState(await api.introspectToken(configId, accessToken)));
     },
     async probeMcp(configId, accessToken) {
       setProbeState(configId, { kind: "loading" });

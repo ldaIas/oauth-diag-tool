@@ -151,7 +151,7 @@ pub fn of(entry: &Entry) -> Facts {
             *identity = None;
         }
     }
-    facts.presented = ["code", "refresh_token"].iter().filter_map(|name| pick(&pairs, name)).collect();
+    facts.presented = ["code", "refresh_token", "token"].iter().filter_map(|name| pick(&pairs, name)).collect();
     facts.presented.extend(authorization.and_then(bearer));
 
     let mut request_secrets: Vec<String> = in_pairs(&pairs).collect();

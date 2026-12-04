@@ -69,6 +69,7 @@ describe("toMetadataOutcome", () => {
       scopesSupported: "openid",
       challengeScope: "",
       jwksUri: "",
+      introspectionEndpoint: "",
       idTokenSigningAlgValuesSupported: "",
       trace: [{ url: "http://localhost:9500/.well-known/oauth-authorization-server", status: 200, outcome: "found" }],
     };

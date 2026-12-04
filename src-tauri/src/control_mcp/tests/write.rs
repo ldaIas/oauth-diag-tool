@@ -550,6 +550,7 @@ fn a_login_an_ai_tool_made_changes_freely_until_the_user_edits_it_or_it_holds_to
         token_for_mcp: saved.token_for_mcp,
         signing_alg: saved.signing_alg,
         signing_algs_supported: saved.signing_algs_supported,
+        introspection_url: saved.introspection_url,
     };
     actions::update_client_config(&app.ctx, id, &edited).unwrap();
     app.update_waits(id, json!({ "tokenUrl": "https://c.test/t" }));

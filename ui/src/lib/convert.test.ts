@@ -30,6 +30,7 @@ const sampleConfig: ParsedClientConfig = {
   serveClientMetadata: true,
   signingAlg: "",
   signingAlgsSupported: "",
+  introspectionUrl: "",
 };
 
 /** The input payload omits id and refreshToken, so supply them to rebuild a full row. */
@@ -61,6 +62,7 @@ const emptyRow: ClientConfig = {
   serveClientMetadata: false,
   signingAlg: "",
   signingAlgsSupported: "",
+  introspectionUrl: "",
 };
 
 describe("parseClientConfig / toClientConfigInput", () => {

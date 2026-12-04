@@ -33,6 +33,7 @@ export const commands = {
 	registerClient: (registrationEndpoint: string, clientName: string, scopes: string, tokenAuthMethod: TokenAuthMethod, signingAlg: string) => typedError<AuthResponse, string>(__TAURI_INVOKE("register_client", { registrationEndpoint, clientName, scopes, tokenAuthMethod, signingAlg })),
 	verifyClientDocument: (id: number) => typedError<CheckResult[], string>(__TAURI_INVOKE("verify_client_document", { id })),
 	verifyToken: (id: number, token: string) => typedError<CheckResult[], string>(__TAURI_INVOKE("verify_token", { id, token })),
+	introspectToken: (id: number, accessToken: string) => typedError<AuthResponse, string>(__TAURI_INVOKE("introspect_token", { id, accessToken })),
 	getControlMcpStatus: () => typedError<ControlMcpStatus, string>(__TAURI_INVOKE("get_control_mcp_status")),
 	setControlMcpEnabled: (enabled: boolean) => typedError<ControlMcpChange_Serialize, string>(__TAURI_INVOKE("set_control_mcp_enabled", { enabled })),
 	setControlMcpPort: (port: number) => typedError<ControlMcpStatus, string>(__TAURI_INVOKE("set_control_mcp_port", { port })),
@@ -173,6 +174,8 @@ export type ClientConfig = {
 	signingAlg: string,
 	/**  Space-separated `id_token_signing_alg_values_supported` from discovery. */
 	signingAlgsSupported: string,
+	/**  The RFC 7662 endpoint the Introspect button sends tokens to; empty for none. */
+	introspectionUrl: string,
 };
 
 /**  Field payload shared by the create and update client-config commands. */
@@ -204,6 +207,8 @@ export type ClientConfigInput = {
 	signingAlg: string,
 	/**  Space-separated `id_token_signing_alg_values_supported` from discovery. */
 	signingAlgsSupported: string,
+	/**  The RFC 7662 endpoint the Introspect button sends tokens to; empty for none. */
+	introspectionUrl: string,
 };
 
 /**  Emitted each time a client metadata document is fetched (cache hits do not emit). */
@@ -301,7 +306,7 @@ export type EntryKind = "clientRequest" |
 /**  An operation failed without a request that shows why. */
 "failure";
 
-export type FlowKind = "authorize" | "refresh" | "resource" | "mcpProbe" | "verifyDocument" | "verifyToken" | "discovery" | "registration" | 
+export type FlowKind = "authorize" | "refresh" | "resource" | "mcpProbe" | "verifyDocument" | "verifyToken" | "introspect" | "discovery" | "registration" | 
 /**  Requests to one of the app's servers that belong to no operation of the app. */
 "inbound";
 
@@ -547,7 +552,7 @@ export type ResourceAccessInfo_Serialize = {
 /**  What kind of endpoint discovery starts from, which decides how it is probed. */
 export type ResourceKind = "resource" | "mcp";
 
-export type RunKind = "login" | "refresh" | "callResource" | "probeMcp" | "verifyDocument" | "verifyToken" | "discover";
+export type RunKind = "login" | "refresh" | "callResource" | "probeMcp" | "verifyDocument" | "verifyToken" | "introspect" | "discover";
 
 /**  Emitted when a client registers through `/register` so the UI can reload its client list. */
 export type ServerClientsChanged = {
@@ -593,6 +598,8 @@ export type ServerConfig_Deserialize = {
 	rsaSigning: boolean,
 	/**  Publish an ML-DSA-65 key and sign with it (OpenID Connect only) */
 	mlDsaSigning: boolean,
+	/**  Serve `POST /introspect` (RFC 7662) */
+	introspectionEnabled: boolean,
 	/**  The keys a running OpenID Provider publishes; empty otherwise */
 	signingKeys: PublishedKey_Deserialize[],
 };
@@ -634,6 +641,8 @@ export type ServerConfig_Serialize = {
 	rsaSigning: boolean,
 	/**  Publish an ML-DSA-65 key and sign with it (OpenID Connect only) */
 	mlDsaSigning: boolean,
+	/**  Serve `POST /introspect` (RFC 7662) */
+	introspectionEnabled: boolean,
 	/**  The keys a running OpenID Provider publishes; empty otherwise */
 	signingKeys: PublishedKey_Serialize[],
 };
@@ -649,6 +658,8 @@ export type ServerMetadataResponse = {
 	tokenEndpoint: string,
 	/**  The RFC 7591 dynamic client registration endpoint; empty when the server advertises none. */
 	registrationEndpoint: string,
+	/**  The RFC 7662 token introspection endpoint; empty when the server advertises none. */
+	introspectionEndpoint: string,
 	/**  Whether the server advertises support for Client ID Metadata Documents. */
 	clientIdMetadataDocumentSupported: boolean,
 	/**  Space-separated client authentication methods the token endpoint accepts. */
@@ -685,6 +696,8 @@ export type ServerSettingsInput = {
 	 */
 	rsaSigning: boolean,
 	mlDsaSigning: boolean,
+	/**  Serve `POST /introspect` (RFC 7662) */
+	introspectionEnabled: boolean,
 };
 
 export type ServerUser = {

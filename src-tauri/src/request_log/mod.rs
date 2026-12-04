@@ -51,6 +51,7 @@ pub enum FlowKind {
     McpProbe,
     VerifyDocument,
     VerifyToken,
+    Introspect,
     Discovery,
     Registration,
     /// Requests to one of the app's servers that belong to no operation of the app.
