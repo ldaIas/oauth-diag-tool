@@ -282,6 +282,7 @@ function OpenIdSection({ server }: { server: ServerConfig }) {
       <div className="resource-hint">{`Signs with ${signingAlgorithms(server).join(" and ")}`}</div>
       <CopyLine label="JWKS" text={urls.jwks} />
       <CopyLine label="Discovery" text={urls.discovery} />
+      <CopyLine label="UserInfo" text={urls.userinfo} />
       <div className="copy-line">
         <span className="detail-label label-with-help">
           Keys

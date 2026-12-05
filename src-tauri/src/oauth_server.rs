@@ -289,10 +289,15 @@ struct AuthorizationServerMetadata {
     subject_types_supported: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     id_token_signing_alg_values_supported: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    userinfo_endpoint: Option<String>,
+    /// The scopes the server treats specially. It accepts any other scope too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scopes_supported: Option<Vec<String>>,
 }
 
-/// RFC 9728 protected resource metadata for one of this server's resources. The server
-/// advertises no `scopes_supported` in its own metadata, so none is listed here either.
+/// RFC 9728 protected resource metadata for one of this server's resources. No
+/// `scopes_supported`: the resources accept tokens with any scope.
 #[derive(Serialize)]
 struct ProtectedResourceMetadata {
     resource: String,
@@ -319,6 +324,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/.well-known/oauth-authorization-server", get(authorization_server_metadata))
         .route("/.well-known/openid-configuration", get(openid_configuration))
         .route("/jwks", get(jwks_endpoint))
+        .route("/userinfo", get(userinfo_endpoint).post(userinfo_endpoint))
         .route("/.well-known/oauth-protected-resource/resource", get(sample_resource_metadata))
         .route("/.well-known/oauth-protected-resource/mcp", get(mcp_resource_metadata))
         // MCP clients fall back to the root form when the path-insertion form is absent, so
@@ -472,6 +478,8 @@ fn build_metadata(
         subject_types_supported: openid.map(|_| vec!["public".to_string()]),
         id_token_signing_alg_values_supported: openid
             .map(|keys| keys.algorithms().iter().map(|alg| alg.name().to_string()).collect()),
+        userinfo_endpoint: openid.map(|_| format!("{}/userinfo", issuer_url)),
+        scopes_supported: openid.map(|_| vec!["openid".to_string(), "offline_access".to_string()]),
     }
 }
 
@@ -1859,6 +1867,48 @@ async fn resource_endpoint(State(state): State<ServerState>, headers: HeaderMap)
     };
     emit_resource_access(&state, ProtectedResource::Sample, &claims.sub, 200, None, claims.username.as_deref());
     (StatusCode::OK, Json(authenticated_body(&state, &claims))).into_response()
+}
+
+/// OpenID Connect Core §5.3. Takes any access token this server issued with the `openid`
+/// scope, from the `Authorization` header only. `sub` is the one the ID token carries.
+async fn userinfo_endpoint(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    if state.keys.openid().is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // RFC 6750 §3: no error code when no Bearer credentials were presented.
+    let refuse = |status: StatusCode, error: Option<&str>, description: &str| {
+        let mut challenge = "Bearer realm=\"oauth-diag\"".to_string();
+        if let Some(error) = error {
+            challenge.push_str(&format!(", error={}", quote_challenge_value(error)));
+        }
+        let mut response = json_error(status, error.unwrap_or("invalid_request"), description);
+        if let Ok(value) = HeaderValue::from_str(&challenge) {
+            response.headers_mut().insert(axum::http::header::WWW_AUTHENTICATE, value);
+        }
+        response
+    };
+    let Some(token) = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(bearer_token) else {
+        return refuse(StatusCode::UNAUTHORIZED, None, "Send the access token as an Authorization: Bearer header");
+    };
+    let claims = match verify_access_token(&state.keys, token, Utc::now().timestamp()) {
+        Ok(claims) => claims,
+        Err(description) => return refuse(StatusCode::UNAUTHORIZED, Some("invalid_token"), &description),
+    };
+    if !has_scope(&claims.scope, "openid") {
+        return refuse(StatusCode::FORBIDDEN, Some("insufficient_scope"), "The access token was not issued for the openid scope");
+    }
+    let user_data = claims.username.as_deref().and_then(|username| {
+        let conn = state.db.lock().ok()?;
+        auth_server::lookup_user_data(&conn, state.server_id, username).ok().flatten()
+    });
+    let mut body = serde_json::json!({ "sub": claims.username.as_deref().unwrap_or(&claims.client_id) });
+    if let Some(username) = &claims.username {
+        body["preferred_username"] = serde_json::json!(username);
+    }
+    if let Some(user_data) = user_data {
+        body["user_data"] = serde_json::json!(user_data);
+    }
+    (StatusCode::OK, [(axum::http::header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 fn mcp_json_response(status: StatusCode, body: &serde_json::Value) -> Response {
@@ -3708,8 +3758,11 @@ pub(crate) mod tests {
         let ts = start(|_| {}).await;
         assert_eq!(fetch(&ts, "/.well-known/openid-configuration").await.0, StatusCode::NOT_FOUND);
         assert_eq!(fetch(&ts, "/jwks").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(fetch(&ts, "/userinfo").await.0, StatusCode::NOT_FOUND);
         let (_, metadata) = fetch(&ts, "/.well-known/oauth-authorization-server").await;
-        assert!(metadata.get("jwks_uri").is_none());
+        for name in ["jwks_uri", "userinfo_endpoint", "scopes_supported"] {
+            assert!(metadata.get(name).is_none(), "{name}");
+        }
 
         let (_, registered) = register_public(&ts, None).await;
         let response = ts
@@ -3742,6 +3795,8 @@ pub(crate) mod tests {
         assert_eq!(discovery["jwks_uri"], format!("{}/jwks", ts.base));
         assert_eq!(discovery["subject_types_supported"], serde_json::json!(["public"]));
         assert_eq!(discovery["id_token_signing_alg_values_supported"], serde_json::json!(["RS256", "ML-DSA-65"]));
+        assert_eq!(discovery["userinfo_endpoint"], format!("{}/userinfo", ts.base));
+        assert_eq!(discovery["scopes_supported"], serde_json::json!(["openid", "offline_access"]));
         let (_, metadata) = fetch(&ts, "/.well-known/oauth-authorization-server").await;
         assert_eq!(metadata, discovery);
 
@@ -4385,4 +4440,87 @@ pub(crate) mod tests {
         assert_eq!(ts.state.cimd_cache.get("https://c0.example/doc"), None);
         assert!(ts.state.cimd_cache.get(&format!("https://c{}.example/doc", limits::MAX_CIMD_CACHE_ENTRIES)).is_some());
     }
+
+    #[test]
+    fn openid_discovery_urls_follow_the_public_url() {
+        let keys = crate::jws::test_keys::both();
+        let json = serde_json::to_value(build_metadata("https://t.example", "https://t.example/token", false, false, false, Some(&keys))).unwrap();
+        assert_eq!(json["jwks_uri"], "https://t.example/jwks");
+        assert_eq!(json["userinfo_endpoint"], "https://t.example/userinfo");
+    }
+
+    async fn userinfo(ts: &TestServer, token: Option<&str>, post: bool) -> (StatusCode, String, serde_json::Value) {
+        let url = format!("{}/userinfo", ts.base);
+        let mut request = if post { ts.http.post(url) } else { ts.http.get(url) };
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.unwrap();
+        let challenge = response.headers().get("www-authenticate").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        (response.status(), challenge, response.json().await.unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn userinfo_answers_for_an_openid_access_token() {
+        let ts = start(openid_server(true, false)).await;
+        let (_, registered) = register_public(&ts, None).await;
+        let client_id = registered["client_id"].as_str().unwrap();
+        let body = openid_login(&ts, client_id, "openid", "").await;
+        let token = body["access_token"].as_str().unwrap();
+        let sub = jwt_part(body["id_token"].as_str().unwrap(), 1)["sub"].clone();
+        for post in [false, true] {
+            let (status, _, info) = userinfo(&ts, Some(token), post).await;
+            assert_eq!(status, StatusCode::OK, "{info}");
+            assert_eq!(info, serde_json::json!({ "sub": sub }));
+        }
+
+        let (status, challenge, _) = userinfo(&ts, None, false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(challenge.starts_with("Bearer") && !challenge.contains("error="), "{challenge}");
+        let (status, challenge, _) = userinfo(&ts, Some("not.a.token"), false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(challenge.contains("error=\"invalid_token\""), "{challenge}");
+        let (status, challenge, _) = userinfo(&ts, Some(body["id_token"].as_str().unwrap()), false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "an ID token is no access token: {challenge}");
+
+        let without = openid_login(&ts, client_id, "read", "").await;
+        let (status, challenge, _) = userinfo(&ts, Some(without["access_token"].as_str().unwrap()), false).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(challenge.contains("error=\"insufficient_scope\""), "{challenge}");
+    }
+
+    #[tokio::test]
+    async fn userinfo_names_the_signed_in_user_and_their_data() {
+        let ts = start(|state| {
+            openid_server(true, false)(state);
+            state.user_based = true;
+        })
+        .await;
+        let (_, registered) = register_public(&ts, None).await;
+        let client_id = registered["client_id"].as_str().unwrap();
+        let response = ts
+            .http
+            .post(format!("{}/authorize", ts.base))
+            .form(&[
+                ("client_id", client_id),
+                ("redirect_uri", REDIRECT),
+                ("scope", "openid"),
+                ("code_challenge", challenge().as_str()),
+                ("code_challenge_method", "S256"),
+                ("action", "register"),
+                ("username", "alice"),
+                ("password", "pw"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        let code = location(&response)["code"].clone();
+        let (_, body) = ts
+            .token(&[("grant_type", "authorization_code"), ("code", &code), ("client_id", client_id), ("code_verifier", VERIFIER)])
+            .await;
+        let (status, _, info) = userinfo(&ts, body["access_token"].as_str(), false).await;
+        assert_eq!(status, StatusCode::OK, "{info}");
+        assert_eq!(info, serde_json::json!({ "sub": "alice", "preferred_username": "alice", "user_data": "example data for user alice" }));
+    }
 }
+
