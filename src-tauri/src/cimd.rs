@@ -91,6 +91,11 @@ pub struct ClientMetadata {
     pub client_uri: Option<String>,
     /// Checked by the server when it signs a token: an unavailable algorithm falls back to its default.
     pub id_token_signed_response_alg: Option<String>,
+    /// `token_endpoint_auth_method` is `private_key_jwt`: the client authenticates with a
+    /// client assertion checked against `jwks` or the JWKS at `jwks_uri`, exactly one of which is set.
+    pub private_key_jwt: bool,
+    pub jwks: Option<Value>,
+    pub jwks_uri: Option<String>,
 }
 
 impl ClientMetadata {
@@ -152,28 +157,27 @@ pub fn parse_metadata_as(client_id_url: &str, doc: &Value, reveal: bool) -> Resu
 
     let redirect_uris = parse_redirect_uris(object.get("redirect_uris"))?;
 
-    match object.get("token_endpoint_auth_method") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(method)) if method == "none" => {}
+    let private_key_jwt = match object.get("token_endpoint_auth_method") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(method)) if method == "none" => false,
+        Some(Value::String(method)) if method == crate::client_assertion::PRIVATE_KEY_JWT => true,
         Some(Value::String(_)) if !reveal => {
-            return Err("token_endpoint_auth_method must be absent or \"none\"".to_string());
-        }
-        Some(Value::String(method)) if method == "private_key_jwt" => {
-            return Err(
-                "token_endpoint_auth_method \"private_key_jwt\" is not supported by this server; use \"none\""
-                    .to_string(),
-            );
+            return Err("token_endpoint_auth_method must be absent, \"none\" or \"private_key_jwt\"".to_string());
         }
         Some(Value::String(method)) if method.starts_with("client_secret_") => {
             return Err(format!(
-                "token_endpoint_auth_method \"{}\" is not allowed in a client metadata document because it would need a shared secret; use \"none\"",
+                "token_endpoint_auth_method \"{}\" is not allowed in a client metadata document because it would need a shared secret; use \"none\" or \"private_key_jwt\"",
                 method
             ));
         }
         Some(Value::String(method)) => {
-            return Err(format!("Unsupported token_endpoint_auth_method \"{}\"; use \"none\"", method));
+            return Err(format!("Unsupported token_endpoint_auth_method \"{}\"; use \"none\" or \"private_key_jwt\"", method));
         }
         Some(_) => return Err("token_endpoint_auth_method must be a string".to_string()),
+    };
+    let (jwks, jwks_uri) = parse_keys(object)?;
+    if private_key_jwt && jwks.is_none() && jwks_uri.is_none() {
+        return Err("token_endpoint_auth_method \"private_key_jwt\" needs the client's public keys: the document must have jwks or jwks_uri".to_string());
     }
 
     for forbidden in ["client_secret", "client_secret_expires_at"] {
@@ -192,7 +196,30 @@ pub fn parse_metadata_as(client_id_url: &str, doc: &Value, reveal: bool) -> Resu
         logo_uri: text("logo_uri"),
         client_uri: text("client_uri"),
         id_token_signed_response_alg: text("id_token_signed_response_alg"),
+        private_key_jwt,
+        jwks,
+        jwks_uri,
     })
+}
+
+/// Where `jwks_uri` may point is checked when it is fetched, under the server's settings.
+fn parse_keys(object: &serde_json::Map<String, Value>) -> Result<(Option<Value>, Option<String>), String> {
+    let jwks = match object.get("jwks") {
+        None | Some(Value::Null) => None,
+        Some(jwks) => {
+            crate::client_assertion::validate_jwks(jwks).map_err(|e| format!("jwks in the document: {}", e))?;
+            Some(jwks.clone())
+        }
+    };
+    let jwks_uri = match object.get("jwks_uri") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(uri)) => Some(uri.clone()),
+        Some(_) => return Err("jwks_uri must be a string".to_string()),
+    };
+    if jwks.is_some() && jwks_uri.is_some() {
+        return Err("The document has both jwks and jwks_uri; it must have only one".to_string());
+    }
+    Ok((jwks, jwks_uri))
 }
 
 fn parse_redirect_uris(value: Option<&Value>) -> Result<Vec<String>, String> {
@@ -395,10 +422,10 @@ impl Restriction {
             resolver
                 .lookup(name, port)
                 .await
-                .map_err(|why| format!("{host} could not be looked up, so no client metadata document can be fetched from it: {why}"))?
+                .map_err(|why| format!("{host} could not be looked up, so no client metadata document or JWKS can be fetched from it: {why}"))?
         };
         if ips.is_empty() {
-            return Err(format!("{host} has no address, so no client metadata document can be fetched from it"));
+            return Err(format!("{host} has no address, so no client metadata document or JWKS can be fetched from it"));
         }
         check_reach(url, &ips, &self.allowed_hosts)?;
         Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
@@ -412,7 +439,7 @@ fn check_reach(url: &Url, ips: &[IpAddr], allowed_hosts: &[String]) -> Result<()
         let place = match reach_of(*ip) {
             None => {
                 return Err(format!(
-                    "{host} is, or resolves to, a link-local, cloud metadata or reserved address. Because this server has a public URL set, client metadata documents are never fetched from these, even from a host on the allowed client ID hosts list"
+                    "{host} is, or resolves to, a link-local, cloud metadata or reserved address. Because this server has a public URL set, client metadata documents and JWKS are never fetched from these, even from a host on the allowed client ID hosts list"
                 ));
             }
             Some(Reach::Public) => continue,
@@ -421,7 +448,7 @@ fn check_reach(url: &Url, ips: &[IpAddr], allowed_hosts: &[String]) -> Result<()
         };
         if !is_listed(allowed_hosts, url) {
             return Err(format!(
-                "{host} is, or resolves to, an address on {place}. Because this server has a public URL set, only this app's own client metadata document and hosts on the server's allowed client ID hosts list are fetched from there"
+                "{host} is, or resolves to, an address on {place}. Because this server has a public URL set, only this app's own client metadata document and hosts on the server's allowed client ID hosts list are fetched from there, for documents and JWKS alike"
             ));
         }
     }
@@ -495,8 +522,20 @@ pub fn normalize_allowed_hosts(entries: &[String]) -> Result<Vec<String>, String
 }
 
 pub async fn fetch_document(client: &crate::net::Client, url: &Url) -> Result<FetchedDocument, String> {
+    fetch_json_object(client, url, MAX_DOCUMENT_BYTES, "document", None).await
+}
+
+/// Fetches a JSON object the way documents are fetched: no redirects, at most `max_bytes`, and a
+/// time to keep it from `Cache-Control`. `what` names it in errors.
+pub async fn fetch_json_object(
+    client: &crate::net::Client,
+    url: &Url,
+    max_bytes: usize,
+    what: &str,
+    purpose: Option<crate::request_log::Purpose>,
+) -> Result<FetchedDocument, String> {
     let mut response = client
-        .send(|client| client.get(url.clone()).header(reqwest::header::ACCEPT, "application/json"))
+        .send_for(purpose, |client| client.get(url.clone()).header(reqwest::header::ACCEPT, "application/json"))
         .await
         .map_err(|e| {
             if e.is_timeout() {
@@ -511,8 +550,8 @@ pub async fn fetch_document(client: &crate::net::Client, url: &Url) -> Result<Fe
     let status = response.status();
     if status.is_redirection() {
         return Err(format!(
-            "{} responded with HTTP {}, a redirect; redirects are not followed, so the document must be served at the client_id URL itself",
-            url, status.as_u16()
+            "{} responded with HTTP {}, a redirect; redirects are not followed, so the {} must be served at that URL itself",
+            url, status.as_u16(), what
         ));
     }
     if !status.is_success() {
@@ -525,8 +564,8 @@ pub async fn fetch_document(client: &crate::net::Client, url: &Url) -> Result<Fe
             .get(reqwest::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
     );
-    let too_large = || format!("The document at {} is larger than {} bytes", url, MAX_DOCUMENT_BYTES);
-    if response.content_length().is_some_and(|len| len > MAX_DOCUMENT_BYTES as u64) {
+    let too_large = || format!("The {} at {} is larger than {} bytes", what, url, max_bytes);
+    if response.content_length().is_some_and(|len| len > max_bytes as u64) {
         response.refuse_body(&too_large());
         return Err(too_large());
     }
@@ -535,19 +574,19 @@ pub async fn fetch_document(client: &crate::net::Client, url: &Url) -> Result<Fe
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| format!("Reading the document from {} failed: {}", url, e))?
+        .map_err(|e| format!("Reading the {} from {} failed: {}", what, url, e))?
     {
         body.extend_from_slice(&chunk);
-        if body.len() > MAX_DOCUMENT_BYTES {
+        if body.len() > max_bytes {
             response.refuse_body(&too_large());
             return Err(too_large());
         }
     }
 
     let doc: Value = serde_json::from_slice(&body)
-        .map_err(|e| format!("The document at {} is not valid JSON: {}", url, e))?;
+        .map_err(|e| format!("The {} at {} is not valid JSON: {}", what, url, e))?;
     if !doc.is_object() {
-        return Err(format!("The document at {} is not a JSON object", url));
+        return Err(format!("The {} at {} is not a JSON object", what, url));
     }
     Ok(FetchedDocument { doc, ttl })
 }
@@ -715,10 +754,42 @@ mod tests {
         }
     }
 
+    fn with_all(pairs: &[(&str, Value)]) -> Value {
+        let mut doc = doc();
+        for (key, value) in pairs {
+            doc[*key] = value.clone();
+        }
+        doc
+    }
+
     #[test]
-    fn rejects_private_key_jwt_as_unsupported() {
+    fn private_key_jwt_documents_carry_their_keys() {
+        let jwks = json!({ "keys": [{ "kty": "AKP", "alg": "ML-DSA-65", "pub": "x" }] });
+        let by_value = with_all(&[("token_endpoint_auth_method", json!("private_key_jwt")), ("jwks", jwks.clone())]);
+        let metadata = validate_metadata(URL, &by_value, None).unwrap();
+        assert!(metadata.private_key_jwt);
+        assert_eq!(metadata.jwks, Some(jwks));
+
+        let by_uri = with_all(&[
+            ("token_endpoint_auth_method", json!("private_key_jwt")),
+            ("jwks_uri", json!("https://app.example.com/jwks")),
+        ]);
+        assert_eq!(validate_metadata(URL, &by_uri, None).unwrap().jwks_uri.as_deref(), Some("https://app.example.com/jwks"));
+        assert!(!validate_metadata(URL, &doc(), None).unwrap().private_key_jwt);
+    }
+
+    #[test]
+    fn private_key_jwt_documents_need_exactly_one_source_of_keys() {
         let err = validate_metadata(URL, &with("token_endpoint_auth_method", json!("private_key_jwt")), None).unwrap_err();
-        assert!(err.contains("not supported by this server"), "{err}");
+        assert!(err.contains("must have jwks or jwks_uri"), "{err}");
+        let both = with_all(&[
+            ("token_endpoint_auth_method", json!("private_key_jwt")),
+            ("jwks", json!({ "keys": [{ "kty": "EC" }] })),
+            ("jwks_uri", json!("https://app.example.com/jwks")),
+        ]);
+        assert!(validate_metadata(URL, &both, None).unwrap_err().contains("only one"));
+        assert!(validate_metadata(URL, &with("jwks", json!({ "keys": [] })), None).unwrap_err().contains("no keys"));
+        assert!(validate_metadata(URL, &with("jwks_uri", json!(1)), None).unwrap_err().contains("must be a string"));
     }
 
     #[test]
@@ -961,10 +1032,9 @@ mod tests {
             with("client_id", json!(secret)),
             with("token_endpoint_auth_method", json!(secret)),
             with("token_endpoint_auth_method", json!("client_secret_basic")),
-            with("token_endpoint_auth_method", json!("private_key_jwt")),
         ] {
             let hidden = validate_metadata_as(URL, &doc, None, false).unwrap_err();
-            assert!(!hidden.contains(secret) && !hidden.contains("client_secret_basic") && !hidden.contains("private_key_jwt"), "{hidden}");
+            assert!(!hidden.contains(secret) && !hidden.contains("client_secret_basic"), "{hidden}");
         }
         let hidden = validate_metadata_as(URL, &with("redirect_uris", json!([secret])), Some("http://x.test/cb"), false).unwrap_err();
         assert!(!hidden.contains(secret) && hidden.contains("http://x.test/cb"), "{hidden}");

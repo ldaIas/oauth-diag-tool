@@ -7,11 +7,13 @@
 
 use serde_json::Value;
 
+use crate::client_assertion::{self, CLIENT_SECRET_JWT, PRIVATE_KEY_JWT};
 use crate::limits;
 
 pub const AUTH_METHOD_NONE: &str = "none";
 pub const AUTH_METHOD_POST: &str = "client_secret_post";
 pub const AUTH_METHOD_BASIC: &str = "client_secret_basic";
+const AUTH_METHODS: [&str; 5] = [AUTH_METHOD_NONE, AUTH_METHOD_POST, AUTH_METHOD_BASIC, CLIENT_SECRET_JWT, PRIVATE_KEY_JWT];
 
 const SUPPORTED_GRANT_TYPES: [&str; 3] = ["authorization_code", "refresh_token", "client_credentials"];
 const MAX_CLIENT_NAME_CHARS: usize = 200;
@@ -27,11 +29,19 @@ pub struct ClientRegistration {
     pub scope: Option<String>,
     /// OpenID Connect Dynamic Client Registration; the server checks it against its keys.
     pub id_token_signed_response_alg: Option<String>,
+    /// The client's public keys, for `private_key_jwt`; at most one of `jwks` and `jwks_uri`.
+    pub jwks: Option<Value>,
+    pub jwks_uri: Option<String>,
 }
 
 impl ClientRegistration {
     pub fn is_public(&self) -> bool {
         self.token_endpoint_auth_method == AUTH_METHOD_NONE
+    }
+
+    /// Whether the client gets a secret: every method but `none` and `private_key_jwt`.
+    pub fn issues_secret(&self) -> bool {
+        !self.is_public() && self.token_endpoint_auth_method != PRIVATE_KEY_JWT
     }
 }
 
@@ -82,15 +92,12 @@ pub fn validate_registration(body: &Value) -> Result<ClientRegistration, Registr
 
     let token_endpoint_auth_method = match object.get("token_endpoint_auth_method") {
         None | Some(Value::Null) => AUTH_METHOD_BASIC.to_string(),
-        Some(Value::String(method))
-            if [AUTH_METHOD_NONE, AUTH_METHOD_POST, AUTH_METHOD_BASIC].contains(&method.as_str()) =>
-        {
-            method.clone()
-        }
+        Some(Value::String(method)) if AUTH_METHODS.contains(&method.as_str()) => method.clone(),
         Some(Value::String(method)) => {
             return Err(invalid_metadata(format!(
-                "Unsupported token_endpoint_auth_method \"{}\"; supported: none, client_secret_post, client_secret_basic",
-                method
+                "Unsupported token_endpoint_auth_method \"{}\"; supported: {}",
+                method,
+                AUTH_METHODS.join(", ")
             )));
         }
         Some(_) => return Err(invalid_metadata("token_endpoint_auth_method must be a string")),
@@ -153,6 +160,13 @@ pub fn validate_registration(body: &Value) -> Result<ClientRegistration, Registr
         Some(_) => return Err(invalid_metadata("id_token_signed_response_alg must be a string")),
     };
 
+    let (jwks, jwks_uri) = parse_keys(object)?;
+    if token_endpoint_auth_method == PRIVATE_KEY_JWT && jwks.is_none() && jwks_uri.is_none() {
+        return Err(invalid_metadata(
+            "token_endpoint_auth_method \"private_key_jwt\" needs the client's public keys: send jwks or jwks_uri",
+        ));
+    }
+
     Ok(ClientRegistration {
         client_name,
         redirect_uris,
@@ -161,7 +175,33 @@ pub fn validate_registration(body: &Value) -> Result<ClientRegistration, Registr
         token_endpoint_auth_method,
         scope,
         id_token_signed_response_alg,
+        jwks,
+        jwks_uri,
     })
+}
+
+/// RFC 7591 section 2: `jwks` and `jwks_uri` must not both be present.
+fn parse_keys(object: &serde_json::Map<String, Value>) -> Result<(Option<Value>, Option<String>), RegistrationError> {
+    let jwks = match object.get("jwks") {
+        None | Some(Value::Null) => None,
+        Some(jwks) => {
+            if jwks.to_string().len() > client_assertion::MAX_JWKS_BYTES {
+                return Err(invalid_metadata(format!("jwks is larger than {} bytes", client_assertion::MAX_JWKS_BYTES)));
+            }
+            client_assertion::validate_jwks(jwks).map_err(invalid_metadata)?;
+            Some(jwks.clone())
+        }
+    };
+    let jwks_uri = match object.get("jwks_uri") {
+        None | Some(Value::Null) => None,
+        // The server fetches it, so the server's own fetch rules decide where it may point.
+        Some(Value::String(uri)) => Some(client_assertion::check_jwks_uri(uri, true).map_err(invalid_metadata)?.to_string()),
+        Some(_) => return Err(invalid_metadata("jwks_uri must be a string")),
+    };
+    if jwks.is_some() && jwks_uri.is_some() {
+        return Err(invalid_metadata("Send either jwks or jwks_uri, not both"));
+    }
+    Ok((jwks, jwks_uri))
 }
 
 fn string_list(value: Option<&Value>, field: &str) -> Result<Option<Vec<String>>, RegistrationError> {
@@ -271,8 +311,51 @@ mod tests {
     }
 
     #[test]
+    fn assertion_methods_are_accepted() {
+        let secret_jwt = validate_registration(&json!({
+            "redirect_uris": ["http://localhost/cb"],
+            "token_endpoint_auth_method": "client_secret_jwt"
+        }))
+        .unwrap();
+        assert!(secret_jwt.issues_secret());
+
+        let jwks = json!({ "keys": [{ "kty": "RSA", "n": "x", "e": "AQAB" }] });
+        let key_jwt = validate_registration(&json!({
+            "grant_types": ["client_credentials"],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "jwks": jwks
+        }))
+        .unwrap();
+        assert!(!key_jwt.issues_secret() && !key_jwt.is_public());
+        assert_eq!(key_jwt.jwks, Some(jwks));
+
+        let by_uri = validate_registration(&json!({
+            "redirect_uris": ["http://localhost/cb"],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "jwks_uri": "https://client.example/jwks"
+        }))
+        .unwrap();
+        assert_eq!(by_uri.jwks_uri.as_deref(), Some("https://client.example/jwks"));
+    }
+
+    #[test]
+    fn private_key_jwt_needs_exactly_one_source_of_keys() {
+        let base = |extra: Value| {
+            let mut body = json!({ "redirect_uris": ["http://localhost/cb"], "token_endpoint_auth_method": "private_key_jwt" });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            body
+        };
+        assert!(error_code(base(json!({}))).1.contains("send jwks or jwks_uri"));
+        let both = base(json!({ "jwks": { "keys": [{ "kty": "EC" }] }, "jwks_uri": "https://c.example/jwks" }));
+        assert!(error_code(both).1.contains("not both"));
+        assert!(error_code(base(json!({ "jwks": { "keys": [] } }))).1.contains("no keys"));
+        assert!(error_code(base(json!({ "jwks_uri": "http://c.example/jwks" }))).1.contains("https"));
+        assert!(error_code(base(json!({ "jwks_uri": 3 }))).1.contains("must be a string"));
+    }
+
+    #[test]
     fn rejects_unsupported_auth_methods() {
-        for method in ["private_key_jwt", "client_secret_jwt", "bogus"] {
+        for method in ["tls_client_auth", "bogus"] {
             let (code, description) = error_code(json!({
                 "redirect_uris": ["http://localhost/cb"],
                 "token_endpoint_auth_method": method

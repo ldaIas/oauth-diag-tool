@@ -11,7 +11,18 @@ import { helpText, type HelpKey } from "../lib/help";
 import { claudeMcpAddCommand, mcpUrl } from "../lib/mcpEndpoint";
 import { nextPort } from "../lib/ports";
 import { matchesSearch } from "../lib/search";
-import { clientIdHost, clientSearchTerms, hasSecret, registrationLabel } from "../lib/serverClients";
+import {
+  clientIdHost,
+  clientSearchTerms,
+  hasSecret,
+  keysChanged,
+  keysDraft,
+  keysInput,
+  keysSummary,
+  registrationLabel,
+  type ClientKeysDraft,
+  type KeySource,
+} from "../lib/serverClients";
 import type { ClientMetadataFetch } from "../lib/serverEvents";
 import { settingsChanged } from "../lib/serverSettings";
 import { clientSigningAlgOptions, keyStatus, openIdUrls, signingAlgorithms } from "../lib/openid";
@@ -220,6 +231,7 @@ function ServerCard({ server, ui, onImportClient }: ServerCardProps) {
                   client={client}
                   algorithms={signingAlgorithms(server)}
                   onSigningAlg={(alg) => void api.setServerClientSigningAlg(client.id, alg)}
+                  onSaveKeys={(jwks, jwksUri) => api.setServerClientKeys(client.id, jwks, jwksUri)}
                   onImport={() => importClient(client)}
                   onDelete={() => void deleteClient(client)}
                 />
@@ -415,6 +427,7 @@ function ClientCard({
   client,
   algorithms,
   onSigningAlg,
+  onSaveKeys,
   onImport,
   onDelete,
 }: {
@@ -422,6 +435,7 @@ function ClientCard({
   /** What the server signs with; empty when it is not an OpenID Provider. */
   algorithms: readonly string[];
   onSigningAlg: (alg: string) => void;
+  onSaveKeys: (jwks: string, jwksUri: string) => Promise<boolean>;
   onImport: () => void;
   onDelete: () => void;
 }) {
@@ -481,8 +495,93 @@ function ClientCard({
             />
           </>
         )}
+        {client.registration === "dynamic" ? (
+          (client.jwks !== "" || client.jwksUri !== "") && (
+            <Detail label="Assertion keys" value={keysSummary(client)} help="server.clientKeys" />
+          )
+        ) : (
+          <ClientKeys client={client} onSave={onSaveKeys} />
+        )}
       </div>
     </div>
+  );
+}
+
+const KEY_SOURCES: readonly { value: KeySource; label: string }[] = [
+  { value: "none", label: "None" },
+  { value: "jwks", label: "JWKS" },
+  { value: "url", label: "JWKS URL" },
+];
+
+/** The public keys a manual client signs its assertions with, and an editor for them. */
+function ClientKeys({ client, onSave }: { client: OAuthClient; onSave: (jwks: string, jwksUri: string) => Promise<boolean> }) {
+  const [draft, setDraft] = useState<ClientKeysDraft | null>(null);
+  const edit = (patch: Partial<ClientKeysDraft>) => setDraft((current) => (current === null ? null : { ...current, ...patch }));
+  const save = async (current: ClientKeysDraft) => {
+    const input = keysInput(current);
+    if (await onSave(input.jwks, input.jwksUri)) {
+      setDraft(null);
+    }
+  };
+  return (
+    <>
+      <div className="server-detail">
+        <FieldLabel className="detail-label" label="Assertion keys" help="server.clientKeys" />
+        <span className="detail-value">{keysSummary(client)}</span>
+        {draft === null && (
+          <button className="btn-import" onClick={() => setDraft(keysDraft(client))}>
+            Edit
+          </button>
+        )}
+      </div>
+      {draft !== null && (
+        <div className="user-form">
+          <UserField label="Keys from" help="server.clientKeySource">
+            <select
+              className="form-input form-select settings-input"
+              value={draft.source}
+              onChange={(e) => edit({ source: e.target.value as KeySource })}
+            >
+              {KEY_SOURCES.map((source) => (
+                <option key={source.value} value={source.value}>
+                  {source.label}
+                </option>
+              ))}
+            </select>
+          </UserField>
+          {draft.source === "jwks" && (
+            <UserField label="JWKS" help="server.clientJwks">
+              <textarea
+                className="form-input settings-input jwks-input"
+                placeholder={'{ "keys": [ ... ] }'}
+                spellCheck={false}
+                value={draft.jwks}
+                onChange={(e) => edit({ jwks: e.target.value })}
+              />
+            </UserField>
+          )}
+          {draft.source === "url" && (
+            <UserField label="JWKS URL" help="server.clientJwksUri">
+              <input
+                className="form-input settings-input"
+                type="text"
+                placeholder="https://client.example/jwks.json"
+                value={draft.jwksUri}
+                onChange={(e) => edit({ jwksUri: e.target.value })}
+              />
+            </UserField>
+          )}
+          <div className="settings-actions user-form-actions">
+            <button className="btn-import" onClick={() => setDraft(null)}>
+              Cancel
+            </button>
+            <button className="btn-save-settings" disabled={!keysChanged(draft, client)} onClick={() => void save(draft)}>
+              Save
+            </button>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 

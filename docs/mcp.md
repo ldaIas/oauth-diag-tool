@@ -65,7 +65,7 @@ You choose the mode under **AI tools may** in the settings menu.
 
 **Only look (read-only)** is the default. AI tools can see:
 
-- Servers: names, URLs, settings, whether they run, the number of users, their clients without secrets, and for an OpenID Provider the ids and algorithms of its published public keys.
+- Servers: names, URLs, settings, whether they run, the number of users, their clients without secrets (with whether each has public keys for client assertions, and its JWKS URL), and for an OpenID Provider the ids and algorithms of its published public keys.
 - Client configurations: names, URLs, client IDs, scopes, and which parameters are sent. Extra parameter values are shown only for common harmless names such as `prompt`.
 - The newest results of logins, refreshes, resource calls, introspections, MCP probes, document checks, token checks, discovery and registration. This includes what outside servers answered. Results are gone when the app closes.
 - What a configuration's newest access token says about how it is used (`inspect_token`). The app decodes it locally and sends nothing; see [Token claims](#token-claims).
@@ -110,6 +110,7 @@ At most three requests wait at once, for five minutes each. An approval covers e
 - Approve their own requests, or cancel a login you started.
 - Register a client at an OAuth server.
 - Set a configuration's introspection URL. It comes from you, from pulled metadata, or from copying a local server's client.
+- Set the public keys or JWKS URL of a local server's client.
 - See who a token is about. See [Token claims](#token-claims).
 - Change the access mode, the key or the port of this MCP server.
 - Reach link-local and cloud metadata addresses such as `169.254.169.254`, or the app's own ports for logins and AI tools.

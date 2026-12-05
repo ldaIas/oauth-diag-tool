@@ -99,7 +99,7 @@ pub enum Purpose {
     Challenge,
     ResourceMetadata,
     ServerMetadata,
-    /// A JWK Set fetched to verify a token
+    /// A JWK Set fetched to verify a token or a client assertion
     Jwks,
     McpInitialize,
     McpInitialized,

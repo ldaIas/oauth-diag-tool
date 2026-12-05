@@ -1066,6 +1066,13 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   line-height: 1.4;
 }
 
+.jwks-input {
+  min-height: 120px;
+  resize: vertical;
+  line-height: 1.4;
+  white-space: pre;
+}
+
 .access-token {
   position: relative;
   background: var(--bg-hover);

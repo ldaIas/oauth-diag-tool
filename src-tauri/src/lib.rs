@@ -11,6 +11,7 @@ mod actions;
 mod auth_client;
 mod auth_server;
 mod cimd;
+mod client_assertion;
 mod client_registration;
 mod control_mcp;
 mod db;
@@ -89,6 +90,14 @@ fn add_client_to_server(
 fn set_server_client_signing_alg(ctx: tauri::State<'_, Arc<AppContext>>, id: i64, alg: String) -> Result<(), String> {
     let conn = ctx.db.lock().map_err(|e| e.to_string())?;
     auth_server::set_client_signing_alg(&conn, id, &alg)
+}
+
+/// Sets the public keys a server's client signs its assertions with: a JWKS, or a JWKS URL.
+#[tauri::command]
+#[specta::specta]
+fn set_server_client_keys(ctx: tauri::State<'_, Arc<AppContext>>, id: i64, jwks: String, jwks_uri: String) -> Result<(), String> {
+    let conn = ctx.db.lock().map_err(|e| e.to_string())?;
+    auth_server::set_client_keys(&conn, id, &jwks, &jwks_uri)
 }
 
 #[tauri::command]
@@ -449,6 +458,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             add_client_to_server,
             delete_client,
             set_server_client_signing_alg,
+            set_server_client_keys,
             rotate_server_keys,
             get_client_configs,
             create_client_config,
