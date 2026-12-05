@@ -20,6 +20,14 @@ export function deleteUserMessage(user: ServerUser): string {
   return `Delete user "${user.username}"? This cannot be undone.`;
 }
 
+export function removeClientKeyMessage(config: Pick<ParsedClientConfig, "name">): string {
+  return `Remove the private key of "${config.name}"? Servers that have its public key will no longer accept its client assertions. This cannot be undone.`;
+}
+
+export function replaceClientKeyMessage(config: Pick<ParsedClientConfig, "name">): string {
+  return `Replace the private key of "${config.name}"? Servers that have the current public key will refuse its client assertions until they get the new one. This cannot be undone.`;
+}
+
 export function deleteClientConfigMessage(config: ParsedClientConfig): string {
   return `Delete client configuration "${config.name}"? Its stored refresh token is deleted with it. This cannot be undone.`;
 }

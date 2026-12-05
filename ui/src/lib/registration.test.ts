@@ -8,12 +8,15 @@ import {
   credentialParamNames,
   credentialStyle,
   interpretRegistration,
+  methodLabel,
+  methodOptions,
   refreshParamNames,
   registrationSupport,
   registrationWarnings,
   sendParamNames,
   sendsClientSecret,
   tokenParamNames,
+  usesAssertion,
   type RegistrationSupport,
 } from "./registration";
 
@@ -149,8 +152,13 @@ describe("interpretRegistration", () => {
     });
   });
 
-  test("ignores an auth method it does not model", () => {
+  test("takes an assertion method the server confirmed", () => {
     const result = interpretRegistration(response(201, { client_id: "abc", token_endpoint_auth_method: "private_key_jwt" }));
+    expect(result.kind === "registered" && result.tokenAuthMethod).toBe("private_key_jwt");
+  });
+
+  test("ignores an auth method it does not model", () => {
+    const result = interpretRegistration(response(201, { client_id: "abc", token_endpoint_auth_method: "tls_client_auth" }));
     expect(result.kind === "registered" && result.tokenAuthMethod).toBeNull();
   });
 
@@ -173,5 +181,38 @@ describe("interpretRegistration", () => {
       kind: "rejected",
       message: "invalid_client_metadata",
     });
+  });
+});
+
+describe("client assertions", () => {
+  test("styles mirror the backend for every mode", () => {
+    for (const mode of ["preregistered", "cimd", "dcr"] as const) {
+      expect(credentialStyle(mode, "private_key_jwt")).toBe("keyJwt");
+    }
+    expect(credentialStyle("preregistered", "client_secret_jwt")).toBe("secretJwt");
+    expect(credentialStyle("dcr", "client_secret_jwt")).toBe("secretJwt");
+    expect(credentialStyle("cimd", "client_secret_jwt")).toBe("public");
+  });
+
+  test("assertion styles send the client ID and the assertion, and only client_secret_jwt needs the secret", () => {
+    expect(credentialParamNames("keyJwt")).toEqual(["client_id", "client_assertion"]);
+    expect(usesAssertion("secretJwt") && usesAssertion("keyJwt") && !usesAssertion("post")).toBe(true);
+    expect(sendsClientSecret("secretJwt")).toBe(true);
+    expect(sendsClientSecret("keyJwt")).toBe(false);
+  });
+
+  test("each mode offers the methods it can use", () => {
+    expect(methodOptions("preregistered")).toEqual(["none", "client_secret_jwt", "private_key_jwt"]);
+    expect(methodOptions("cimd")).toEqual(["none", "private_key_jwt"]);
+    expect(methodOptions("dcr")).toContain("client_secret_basic");
+    expect(methodLabel("preregistered", "none")).toContain("secret in the body");
+    expect(methodLabel("cimd", "none")).toContain("public client");
+  });
+
+  test("an assertion method the server does not list is warned about in any mode", () => {
+    const support: RegistrationSupport = { registrationEndpoint: "", clientIdMetadataDocument: true, tokenAuthMethods: ["none"] };
+    expect(registrationWarnings("preregistered", "private_key_jwt", support)).toHaveLength(1);
+    expect(registrationWarnings("preregistered", "none", support)).toEqual([]);
+    expect(registrationWarnings("cimd", "private_key_jwt", support)).toHaveLength(1);
   });
 });

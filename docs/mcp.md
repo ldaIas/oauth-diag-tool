@@ -66,7 +66,7 @@ You choose the mode under **AI tools may** in the settings menu.
 **Only look (read-only)** is the default. AI tools can see:
 
 - Servers: names, URLs, settings, whether they run, the number of users, their clients without secrets (with whether each has public keys for client assertions, and its JWKS URL), and for an OpenID Provider the ids and algorithms of its published public keys.
-- Client configurations: names, URLs, client IDs, scopes, and which parameters are sent. Extra parameter values are shown only for common harmless names such as `prompt`.
+- Client configurations: names, URLs, client IDs, scopes, how they authenticate (with the algorithm of a configuration's private key, never the key), and which parameters are sent. Extra parameter values are shown only for common harmless names such as `prompt`.
 - The newest results of logins, refreshes, resource calls, introspections, MCP probes, document checks, token checks, discovery and registration. This includes what outside servers answered. Results are gone when the app closes.
 - What a configuration's newest access token says about how it is used (`inspect_token`). The app decodes it locally and sends nothing; see [Token claims](#token-claims).
 - The help texts of the app's fields.
@@ -87,7 +87,7 @@ Some requests wait until you decide in the app. The dialog shows what would happ
 
 Changes that wait:
 
-- Sending a saved secret or token to a new URL, or sending it where it was held back before. An AI tool can avoid the wait by clearing the saved values.
+- Sending a saved secret or token to a new URL, or sending it where it was held back before. A configuration's private key counts as a saved secret, because the client assertions it signs prove the client's identity. An AI tool can avoid the wait by clearing the saved values, which removes the private key too.
 - Changing the URLs or grant type of a configuration you sign in with, if you made or edited it.
 - Copying a local server's client secret into a configuration with URLs outside that server.
 - Setting a server's public URL, redirect URL override or allowed client ID hosts, changing anything on a server that has a public URL (rotating its keys included), and starting a server so that its public URL becomes reachable.
@@ -105,12 +105,13 @@ At most three requests wait at once, for five minutes each. An approval covers e
 
 ## What AI tools can never do
 
-- Read client secrets, tokens, authorization codes, passwords, user data or signing keys. Credentials and unknown query values in URLs are hidden too.
+- Read client secrets, tokens, authorization codes, passwords, user data, signing keys or a configuration's private key. Credentials and unknown query values in URLs are hidden too.
 - Delete servers, clients, users, configurations or results. In full control they can clear a configuration's saved secrets and tokens.
 - Approve their own requests, or cancel a login you started.
 - Register a client at an OAuth server.
 - Set a configuration's introspection URL. It comes from you, from pulled metadata, or from copying a local server's client.
 - Set the public keys or JWKS URL of a local server's client.
+- Choose `client_secret_jwt` or `private_key_jwt` for a configuration, change the audience of its client assertions, or generate or import its private key.
 - See who a token is about. See [Token claims](#token-claims).
 - Change the access mode, the key or the port of this MCP server.
 - Reach link-local and cloud metadata addresses such as `169.254.169.254`, or the app's own ports for logins and AI tools.

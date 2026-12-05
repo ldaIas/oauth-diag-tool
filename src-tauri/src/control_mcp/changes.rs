@@ -35,7 +35,7 @@ use crate::auth_client::{self, ClientConfig, ClientConfigInput};
 use crate::auth_server::{self, OAuthClient, Registration, ServerConfig, ServerSettingsInput, StoppingServer};
 use crate::cimd::{classify_client_id, ClientIdKind};
 use crate::jws::KeyRing;
-use crate::client_registration::{credential_style, local_document_url, CredentialStyle, RegistrationMode, TokenAuthMethod};
+use crate::client_registration::{credential_style, local_document_url, AssertionAudience, CredentialStyle, RegistrationMode, TokenAuthMethod};
 use crate::redact::is_secret_name;
 use crate::secrets;
 
@@ -127,7 +127,7 @@ pub enum Step {
     RestartServer { id: i64, public_url: String },
     RotateServerKeys { id: i64 },
     AddServerClient { server_id: i64 },
-    SaveConfig { id: Option<i64>, input: Box<ClientConfigInput>, clear_tokens: bool },
+    SaveConfig { id: Option<i64>, input: Box<ClientConfigInput>, clear_tokens: bool, clear_key: bool },
     Run(Box<PlannedRun>),
 }
 
@@ -533,6 +533,10 @@ pub fn saved_values(config: &ClientConfig, has_access_token: bool) -> Vec<SavedV
     if !config.client_secret.is_empty() {
         values.push(saved_value("client secret", "client_secret"));
     }
+    // The key itself is never sent, but the assertions it signs prove the client's identity.
+    if !config.assertion_key_alg.is_empty() {
+        values.push(saved_value("private key (signs client assertions)", "client_assertion"));
+    }
     if !config.refresh_token.is_empty() {
         values.push(saved_value("refresh token", "refresh_token"));
     }
@@ -583,6 +587,10 @@ fn blank_config() -> ClientConfig {
         signing_alg: String::new(),
         signing_algs_supported: String::new(),
         introspection_url: String::new(),
+        assertion_audience: AssertionAudience::Endpoint,
+        assertion_key_alg: String::new(),
+        assertion_jwks: String::new(),
+        assertion_jwks_url: String::new(),
     }
 }
 
@@ -610,6 +618,7 @@ fn into_input(config: ClientConfig) -> ClientConfigInput {
         signing_alg: config.signing_alg,
         signing_algs_supported: config.signing_algs_supported,
         introspection_url: config.introspection_url,
+        assertion_audience: config.assertion_audience,
     }
 }
 
@@ -708,6 +717,7 @@ fn plan_config(ctx: &AppContext, conn: &Connection, existing: Option<ClientConfi
         .into_iter()
         .filter(|value| match value.param.as_str() {
             "client_secret" => !replaced_secret && !next.client_secret.is_empty(),
+            "client_assertion" => !patch.clear_saved_secrets,
             "refresh_token" | "access_token" => !clear_tokens,
             _ => true,
         })
@@ -800,7 +810,12 @@ fn plan_config(ctx: &AppContext, conn: &Connection, existing: Option<ClientConfi
     let access_token = id.and_then(|id| ctx.access_tokens.get(id));
     Ok(Plan {
         fingerprint: fingerprint(&(&saved, access_token, source, user_made))?,
-        step: Step::SaveConfig { id, input: Box::new(into_input(next)), clear_tokens: clear_tokens && id.is_some() },
+        step: Step::SaveConfig {
+            id,
+            input: Box::new(into_input(next)),
+            clear_tokens: clear_tokens && id.is_some(),
+            clear_key: patch.clear_saved_secrets && !saved.assertion_key_alg.is_empty(),
+        },
         prompt: ApprovalPrompt { title, reasons, changes, notes },
         alternative,
         grants: Vec::new(),
@@ -883,6 +898,9 @@ fn validate(saved: &ClientConfig, next: &ClientConfig, patch: &ConfigPatch, new:
     if patch.client_secret.is_some() && style == CredentialStyle::Public {
         return invalid("This configuration is a public client, which sends no clientSecret");
     }
+    if patch.client_secret.is_some() && style == CredentialStyle::KeyJwt {
+        return invalid("This configuration signs client assertions with its private key and sends no clientSecret");
+    }
     let touched = new
         || patch.authorization_url.is_some()
         || patch.token_url.is_some()
@@ -915,11 +933,22 @@ fn validate(saved: &ClientConfig, next: &ClientConfig, patch: &ConfigPatch, new:
     Ok(())
 }
 
+/// Whether token requests of this style carry the client secret, or an assertion signed with it.
+pub fn sends_secret(style: CredentialStyle) -> bool {
+    match style {
+        CredentialStyle::Post | CredentialStyle::Basic | CredentialStyle::SecretJwt => true,
+        CredentialStyle::Public | CredentialStyle::KeyJwt => false,
+    }
+}
+
 /// Whether a kept value could go into a request that left it out so far, at the same URLs.
 fn starts_sending(saved: &ClientConfig, next: &ClientConfig, kept: &[SavedValue]) -> bool {
     let keeps = |param: &str| kept.iter().any(|value| value.param == param);
     let style = |config: &ClientConfig| credential_style(config.registration_mode, config.token_auth_method);
-    if keeps("client_secret") && style(saved) == CredentialStyle::Public && style(next) != CredentialStyle::Public {
+    if keeps("client_secret") && !sends_secret(style(saved)) && sends_secret(style(next)) {
+        return true;
+    }
+    if keeps("client_assertion") && style(saved) != CredentialStyle::KeyJwt && style(next) == CredentialStyle::KeyJwt {
         return true;
     }
     // The grant types read different disabled maps, and only one puts extra parameters into the
@@ -966,6 +995,9 @@ fn changes_of(saved: &ClientConfig, next: &ClientConfig, patch: &ConfigPatch) ->
     ];
     for (label, before, after) in flags {
         add(label, &yes_no(before), &yes_no(after));
+    }
+    if patch.clear_saved_secrets && !saved.assertion_key_alg.is_empty() {
+        add("Private key", "", "removed");
     }
     if patch.client_secret.is_some() {
         add("Client secret", "", "replaced by one the AI tool gave");
@@ -1063,9 +1095,12 @@ fn carry_out(ctx: &AppContext, conn: &Connection, step: Step, app: Option<tauri:
             ctx.tool_made_configs.lock().map_err(|e| internal(e.to_string()))?.insert(id);
             done(Target::Config { id, tokens_cleared: false })
         }
-        Step::SaveConfig { id: Some(id), input, clear_tokens } => {
+        Step::SaveConfig { id: Some(id), input, clear_tokens, clear_key } => {
             let tx = conn.unchecked_transaction().map_err(|e| internal(e.to_string()))?;
             auth_client::update(&tx, id, &input).map_err(internal)?;
+            if clear_key {
+                auth_client::set_assertion_key(&tx, id, "").map_err(internal)?;
+            }
             if clear_tokens {
                 auth_client::save_refresh_token(&tx, id, "").map_err(internal)?;
             }

@@ -142,6 +142,10 @@ pub struct ClientConfigView {
     scopes_supported: String,
     /// How token requests authenticate, whatever the saved method says in modes that ignore it.
     token_auth_method: &'static str,
+    /// The algorithm of the private key that signs `private_key_jwt` assertions; empty for none
+    private_key_alg: String,
+    /// What client assertions name as their `aud`: `endpoint` or `issuer`
+    assertion_audience: &'static str,
     serves_client_metadata_document: bool,
     extra_params: BTreeMap<String, String>,
     /// Parameters the user unchecked, which are therefore not sent.
@@ -344,6 +348,8 @@ impl Viewer {
             scopes: self.text(&config.scopes),
             scopes_supported: self.text(&config.scopes_supported),
             token_auth_method: effective_auth_method(config.registration_mode, config.token_auth_method),
+            private_key_alg: self.text(&config.assertion_key_alg),
+            assertion_audience: config.assertion_audience.as_str(),
             serves_client_metadata_document: config.serve_client_metadata,
             extra_params: self.params(&config.extra_params),
             disabled_params: DisabledParams {
@@ -486,6 +492,8 @@ fn effective_auth_method(mode: RegistrationMode, method: TokenAuthMethod) -> &'s
         CredentialStyle::Public => "none",
         CredentialStyle::Post => "client_secret_post",
         CredentialStyle::Basic => "client_secret_basic",
+        CredentialStyle::SecretJwt => "client_secret_jwt",
+        CredentialStyle::KeyJwt => "private_key_jwt",
     }
 }
 

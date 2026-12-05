@@ -466,7 +466,8 @@ impl Planner<'_> {
                 return login && (on || (code && !first.contains(&value.param)));
             }
             match value.param.as_str() {
-                "client_secret" => style != CredentialStyle::Public && ((sends_client && on) || introspects),
+                "client_secret" => changes::sends_secret(style) && ((sends_client && on) || introspects),
+                "client_assertion" => style == CredentialStyle::KeyJwt && ((sends_client && on) || introspects),
                 "refresh_token" => matches!(operation, Operation::Refresh { .. }) && on,
                 "access_token" => matches!(operation, Operation::CallResource { .. } | Operation::ProbeMcp { .. } | Operation::Introspect { .. }),
                 "client_id" => sends_client || introspects,

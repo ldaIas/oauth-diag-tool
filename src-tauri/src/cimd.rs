@@ -333,8 +333,9 @@ pub fn http_client() -> reqwest::Client {
 pub const MAX_ALLOWED_HOSTS: usize = 32;
 const MAX_ALLOWED_HOST_LEN: usize = 260;
 
-/// The path of the document this app serves for its own client configs on its callback port.
-const OWN_DOCUMENT_PREFIX: &str = "/client-metadata/";
+/// The paths of the documents and public keys this app serves for its own client configs on its
+/// callback port.
+const OWN_DOCUMENT_PREFIXES: [&str; 2] = ["/client-metadata/", "/client-jwks/"];
 
 /// Where the server may fetch client metadata documents from. A server with a public URL can be
 /// reached by anyone who has the tunnel address, so the client ID URL is untrusted input that
@@ -398,7 +399,7 @@ impl FetchPolicy {
 
 impl Restriction {
     fn is_own_document(&self, url: &Url) -> bool {
-        let id = url.path().strip_prefix(OWN_DOCUMENT_PREFIX).unwrap_or_default();
+        let id = OWN_DOCUMENT_PREFIXES.iter().find_map(|prefix| url.path().strip_prefix(prefix)).unwrap_or_default();
         url.scheme() == "http"
             && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
             && url.port() == Some(self.own_port)
@@ -957,7 +958,7 @@ mod tests {
     #[test]
     fn the_apps_own_document_is_always_fetched_from_loopback() {
         let policy = restricted(&[]);
-        for raw in ["http://127.0.0.1:5757/client-metadata/1", "http://localhost:5757/client-metadata/42"] {
+        for raw in ["http://127.0.0.1:5757/client-metadata/1", "http://localhost:5757/client-metadata/42", "http://127.0.0.1:5757/client-jwks/7"] {
             assert_eq!(pin(&policy, raw).unwrap(), vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5757)], "{raw}");
         }
         for raw in [
@@ -965,6 +966,8 @@ mod tests {
             "http://127.0.0.1:5757/client-metadata/",
             "http://127.0.0.1:5757/client-metadata/1/x",
             "http://127.0.0.1:5757/client-metadata/x",
+            "http://127.0.0.1:5757/client-jwks/x",
+            "http://127.0.0.1:5757/client-jwks/1/x",
             "http://127.0.0.1:5757/client-metadata/1?a=b",
             "http://127.0.0.1:5757/callback",
             "http://127.0.0.2:5757/client-metadata/1",

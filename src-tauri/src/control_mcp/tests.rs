@@ -543,8 +543,8 @@ fn no_planted_secret_appears_in_any_output() {
         conn.execute(
             "INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes,
                 grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, refresh_token,
-                disabled_refresh_params, resource_url, mcp_url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                disabled_refresh_params, resource_url, mcp_url, assertion_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             rusqlite::params![
                 format!("config secret={}", p()),
                 secret_url(&p(), &p(), &p()),
@@ -562,6 +562,7 @@ fn no_planted_secret_appears_in_any_output() {
                 disabled(),
                 secret_url(&p(), &p(), &p()),
                 secret_url(&p(), &p(), &p()),
+                p(),
             ],
         )
         .unwrap();

@@ -13,6 +13,11 @@ export const commands = {
 	setServerClientSigningAlg: (id: number, alg: string) => typedError<null, string>(__TAURI_INVOKE("set_server_client_signing_alg", { id, alg })),
 	/**  Sets the public keys a server's client signs its assertions with: a JWKS, or a JWKS URL. */
 	setServerClientKeys: (id: number, jwks: string, jwksUri: string) => typedError<null, string>(__TAURI_INVOKE("set_server_client_keys", { id, jwks, jwksUri })),
+	/**  Generates a new key for a config's `private_key_jwt`: `algorithm` is RS256 or ML-DSA-65. */
+	generateClientKey: (id: number, algorithm: string) => typedError<null, string>(__TAURI_INVOKE("generate_client_key", { id, algorithm })),
+	/**  Saves a PEM private key (RSA or ML-DSA-65) for a config's `private_key_jwt`. */
+	importClientKey: (id: number, pem: string) => typedError<null, string>(__TAURI_INVOKE("import_client_key", { id, pem })),
+	removeClientKey: (id: number) => typedError<null, string>(__TAURI_INVOKE("remove_client_key", { id })),
 	rotateServerKeys: (id: number) => typedError<null, string>(__TAURI_INVOKE("rotate_server_keys", { id })),
 	getClientConfigs: () => typedError<ClientConfig[], string>(__TAURI_INVOKE("get_client_configs")),
 	createClientConfig: (config: ClientConfigInput) => typedError<null, string>(__TAURI_INVOKE("create_client_config", { config })),
@@ -32,7 +37,7 @@ export const commands = {
 	fetchServerMetadata: (issuerUrl: string, resourceUrl: string, resourceKind: ResourceKind) => typedError<ServerMetadataResponse, DiscoveryFailure>(__TAURI_INVOKE("fetch_server_metadata", { issuerUrl, resourceUrl, resourceKind })),
 	callResource: (id: number, accessToken: string) => typedError<AuthResponse, string>(__TAURI_INVOKE("call_resource", { id, accessToken })),
 	probeMcp: (id: number, accessToken: string) => typedError<ProbeReport, string>(__TAURI_INVOKE("probe_mcp", { id, accessToken })),
-	registerClient: (registrationEndpoint: string, clientName: string, scopes: string, tokenAuthMethod: TokenAuthMethod, signingAlg: string) => typedError<AuthResponse, string>(__TAURI_INVOKE("register_client", { registrationEndpoint, clientName, scopes, tokenAuthMethod, signingAlg })),
+	registerClient: (registrationEndpoint: string, clientName: string, scopes: string, tokenAuthMethod: TokenAuthMethod, signingAlg: string, jwks: string) => typedError<AuthResponse, string>(__TAURI_INVOKE("register_client", { registrationEndpoint, clientName, scopes, tokenAuthMethod, signingAlg, jwks })),
 	verifyClientDocument: (id: number) => typedError<CheckResult[], string>(__TAURI_INVOKE("verify_client_document", { id })),
 	verifyToken: (id: number, token: string) => typedError<CheckResult[], string>(__TAURI_INVOKE("verify_token", { id, token })),
 	introspectToken: (id: number, accessToken: string) => typedError<AuthResponse, string>(__TAURI_INVOKE("introspect_token", { id, accessToken })),
@@ -134,6 +139,13 @@ export type ApprovalPrompt_Serialize = {
 	notes: string[],
 };
 
+/**  What a client assertion names as its `aud`. */
+export type AssertionAudience = 
+/**  The URL the request is sent to: the token or introspection endpoint */
+"endpoint" | 
+/**  The config's issuer URL */
+"issuer";
+
 export type AuthResponse = {
 	statusCode: number,
 	headers: ([string, string])[],
@@ -178,6 +190,14 @@ export type ClientConfig = {
 	signingAlgsSupported: string,
 	/**  The RFC 7662 endpoint the Introspect button sends tokens to; empty for none. */
 	introspectionUrl: string,
+	/**  What client assertions name as their `aud`. */
+	assertionAudience: AssertionAudience,
+	/**  The algorithm of the key `private_key_jwt` signs with; empty when the config has no key. */
+	assertionKeyAlg: string,
+	/**  The public half of that key as a JWK Set (compact JSON); empty when there is no key. */
+	assertionJwks: string,
+	/**  Where the callback listener serves that JWK Set while it is up; empty when there is no key. */
+	assertionJwksUrl: string,
 };
 
 /**  Field payload shared by the create and update client-config commands. */
@@ -211,6 +231,8 @@ export type ClientConfigInput = {
 	signingAlgsSupported: string,
 	/**  The RFC 7662 endpoint the Introspect button sends tokens to; empty for none. */
 	introspectionUrl: string,
+	/**  What client assertions name as their `aud`. */
+	assertionAudience: AssertionAudience,
 };
 
 /**  Emitted each time a client metadata document is fetched (cache hits do not emit). */
@@ -737,8 +759,11 @@ export type Starter = "user" | "tool";
 
 export type SubjectKind = "server" | "clientConfig";
 
-/**  The `token_endpoint_auth_method` a DCR client registers with. */
-export type TokenAuthMethod = "none" | "client_secret_basic" | "client_secret_post";
+/**
+ *  The `token_endpoint_auth_method` a DCR client registers with. Preregistered and CIMD
+ *  configs use it only to choose a client assertion.
+ */
+export type TokenAuthMethod = "none" | "client_secret_basic" | "client_secret_post" | "client_secret_jwt" | "private_key_jwt";
 
 /**  How a run ended, as the window shows it. Raw, because the window is the user's. */
 export type ToolRunOutcome = { kind: "response"; response: AuthResponse } | { kind: "probe"; report: ProbeReport } | { kind: "checks"; checks: CheckResult[] } | { kind: "failed"; error: string } | { kind: "cancelled" };

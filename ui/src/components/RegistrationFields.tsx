@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useRef, useState } from "react";
-import type { RegistrationMode, TokenAuthMethod } from "../bindings";
+import type { AssertionAudience, RegistrationMode } from "../bindings";
 import type { AuthState } from "../hooks/useClientConfigListUi";
 import {
   applyRegistration,
@@ -15,7 +15,15 @@ import {
   type ClientConfigFormModel,
 } from "../lib/clientConfigForm";
 import { clientIdUrlWarnings, localClientMetadataUrl } from "../lib/clientMetadataDocument";
-import { advertisedMethods, interpretRegistration, registrationWarnings, sendsClientSecret } from "../lib/registration";
+import {
+  advertisedMethods,
+  interpretRegistration,
+  methodLabel,
+  methodOptions,
+  registrationWarnings,
+  sendsClientSecret,
+  usesAssertion,
+} from "../lib/registration";
 import { helpText } from "../lib/help";
 import { useAppState } from "../state";
 import { AuthResponseView } from "./AuthResults";
@@ -29,14 +37,13 @@ const MODE_LABELS: Readonly<Record<RegistrationMode, string>> = {
   dcr: "Dynamic Client Registration",
 };
 
-const METHOD_LABELS: Readonly<Record<TokenAuthMethod, string>> = {
-  none: "none (public client)",
-  client_secret_basic: "client_secret_basic",
-  client_secret_post: "client_secret_post",
+const AUDIENCE_LABELS: Readonly<Record<AssertionAudience, string>> = {
+  endpoint: "The endpoint URL (token or introspection)",
+  issuer: "The issuer URL",
 };
 
 const MODES = Object.keys(MODE_LABELS) as RegistrationMode[];
-const METHODS = Object.keys(METHOD_LABELS) as TokenAuthMethod[];
+const AUDIENCES = Object.keys(AUDIENCE_LABELS) as AssertionAudience[];
 
 interface RegistrationFieldsProps {
   model: ClientConfigFormModel;
@@ -72,6 +79,7 @@ export function RegistrationFields({ model, clientIdError, onChange }: Registrat
       model.scopes,
       model.tokenAuthMethod,
       model.signingAlg,
+      model.assertionJwks,
     );
     if (outcome.kind === "failure") {
       setRegisterState({ kind: "error", error: outcome.error });
@@ -114,6 +122,45 @@ export function RegistrationFields({ model, clientIdError, onChange }: Registrat
           </span>
         ))}
       </div>
+      <div className="form-field">
+        <FieldLabel className="form-label" label="Token Endpoint Auth Method" help="clientConfig.tokenAuthMethod" />
+        <select
+          className="form-input form-select"
+          value={model.tokenAuthMethod}
+          onChange={(e) =>
+            onChange({ ...model, tokenAuthMethod: methodOptions(model.registrationMode).find((method) => method === e.target.value) ?? "none" })
+          }
+        >
+          {methodOptions(model.registrationMode).map((method) => (
+            <option key={method} value={method}>
+              {methodLabel(model.registrationMode, method)}
+            </option>
+          ))}
+        </select>
+        {style === "keyJwt" && model.assertionJwks === "" && (
+          <span className="registration-note">
+            {model.editingId === null
+              ? "Save the configuration, then generate or import its private key on its card."
+              : "This configuration has no private key yet: generate or import one on its card."}
+          </span>
+        )}
+      </div>
+      {usesAssertion(style) && (
+        <div className="form-field">
+          <FieldLabel className="form-label" label="Assertion Audience (aud)" help="clientConfig.assertionAudience" />
+          <select
+            className="form-input form-select"
+            value={model.assertionAudience}
+            onChange={(e) => onChange({ ...model, assertionAudience: AUDIENCES.find((aud) => aud === e.target.value) ?? "endpoint" })}
+          >
+            {AUDIENCES.map((aud) => (
+              <option key={aud} value={aud}>
+                {AUDIENCE_LABELS[aud]}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       {model.registrationMode !== "preregistered" && (
         <div className="form-field">
           <FieldLabel className="form-label" label="ID Token Signing Alg" help="clientConfig.signingAlg" />
@@ -181,6 +228,7 @@ export function RegistrationFields({ model, clientIdError, onChange }: Registrat
                 redirectUri: callbackUrl,
                 scopes: model.scopes,
                 signingAlg: model.signingAlg,
+                jwks: style === "keyJwt" ? model.assertionJwks : "",
               }}
             />
           )}
@@ -188,20 +236,6 @@ export function RegistrationFields({ model, clientIdError, onChange }: Registrat
       )}
       {model.registrationMode === "dcr" && (
         <>
-          <div className="form-field">
-            <FieldLabel className="form-label" label="Token Endpoint Auth Method" help="clientConfig.tokenAuthMethod" />
-            <select
-              className="form-input form-select"
-              value={model.tokenAuthMethod}
-              onChange={(e) => onChange({ ...model, tokenAuthMethod: METHODS.find((method) => method === e.target.value) ?? "none" })}
-            >
-              {METHODS.map((method) => (
-                <option key={method} value={method}>
-                  {METHOD_LABELS[method]}
-                </option>
-              ))}
-            </select>
-          </div>
           <div className="form-field form-field-checkbox">
             <button
               type="button"
@@ -244,7 +278,13 @@ export function RegistrationFields({ model, clientIdError, onChange }: Registrat
       ) : (
         <div className="form-field">
           <FieldLabel className="form-label" label="Client Secret" help="clientConfig.clientSecret" />
-          <input className="form-input form-input-readonly" type="text" value="" placeholder="Public client: no secret is sent" disabled />
+          <input
+            className="form-input form-input-readonly"
+            type="text"
+            value=""
+            placeholder={style === "keyJwt" ? "Signs with its private key: no secret is sent" : "Public client: no secret is sent"}
+            disabled
+          />
         </div>
       )}
     </>

@@ -55,6 +55,10 @@ const sampleConfig: ParsedClientConfig = {
   signingAlg: "",
   signingAlgsSupported: "",
   introspectionUrl: "https://auth.example.com/introspect",
+  assertionAudience: "endpoint",
+  assertionKeyAlg: "",
+  assertionJwks: "",
+  assertionJwksUrl: "",
 };
 
 describe("ClientConfigForm", () => {
@@ -83,6 +87,7 @@ describe("ClientConfigForm", () => {
         signingAlg: "",
         signingAlgsSupported: "",
         introspectionUrl: sampleConfig.introspectionUrl,
+        assertionAudience: sampleConfig.assertionAudience,
       });
     });
 
@@ -412,5 +417,14 @@ describe("signingAlgOptions", () => {
     expect(signingAlgOptions({ signingAlg: "", signingAlgsSupported: "RS256  ML-DSA-65" })).toEqual(["RS256", "ML-DSA-65"]);
     expect(signingAlgOptions({ signingAlg: "ES256", signingAlgsSupported: "RS256" })).toEqual(["RS256", "ES256"]);
     expect(signingAlgOptions({ signingAlg: "", signingAlgsSupported: "" })).toEqual([]);
+  });
+});
+
+describe("withRegistrationMode and auth methods", () => {
+  test("a method the new mode does not offer falls back to none", () => {
+    const form = { ...initClientConfigForm(), tokenAuthMethod: "client_secret_jwt" as const };
+    expect(withRegistrationMode(form, "cimd", null).tokenAuthMethod).toBe("none");
+    const keyed = { ...initClientConfigForm(), tokenAuthMethod: "private_key_jwt" as const };
+    expect(withRegistrationMode(keyed, "cimd", null).tokenAuthMethod).toBe("private_key_jwt");
   });
 });

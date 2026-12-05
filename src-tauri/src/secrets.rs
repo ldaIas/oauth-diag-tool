@@ -80,7 +80,7 @@ pub fn stored(conn: &Connection) -> rusqlite::Result<Vec<String>> {
         Ok(())
     };
     let whole = |value: &str| vec![value.to_string()];
-    read("SELECT client_secret, refresh_token FROM oauth_client_configs", &whole)?;
+    read("SELECT client_secret, refresh_token, assertion_key FROM oauth_client_configs", &whole)?;
     read("SELECT client_secret FROM auth_server_clients", &whole)?;
     read("SELECT password, user_data FROM server_users", &whole)?;
     read("SELECT extra_params FROM oauth_client_configs", &in_extra_params)?;

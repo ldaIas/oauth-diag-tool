@@ -6,14 +6,22 @@
       "name": "My Client",
       "redirectUri": "http://localhost:5757/callback",
       "scopes": " openid offline_access ",
-      "signingAlg": ""
+      "signingAlg": "",
+      "jwks": ""
     },
     "expected": {
       "client_id": "http://127.0.0.1:5757/client-metadata/3",
       "client_name": "My Client",
-      "redirect_uris": ["http://localhost:5757/callback"],
-      "grant_types": ["authorization_code", "refresh_token"],
-      "response_types": ["code"],
+      "redirect_uris": [
+        "http://localhost:5757/callback"
+      ],
+      "grant_types": [
+        "authorization_code",
+        "refresh_token"
+      ],
+      "response_types": [
+        "code"
+      ],
       "token_endpoint_auth_method": "none",
       "scope": "openid offline_access"
     }
@@ -25,16 +33,60 @@
       "name": "Plain",
       "redirectUri": "http://localhost:5757/callback",
       "scopes": "   ",
-      "signingAlg": "ML-DSA-65"
+      "signingAlg": "ML-DSA-65",
+      "jwks": ""
     },
     "expected": {
       "client_id": "https://client.example.com/oauth/metadata.json",
       "client_name": "Plain",
-      "redirect_uris": ["http://localhost:5757/callback"],
-      "grant_types": ["authorization_code", "refresh_token"],
-      "response_types": ["code"],
+      "redirect_uris": [
+        "http://localhost:5757/callback"
+      ],
+      "grant_types": [
+        "authorization_code",
+        "refresh_token"
+      ],
+      "response_types": [
+        "code"
+      ],
       "token_endpoint_auth_method": "none",
       "id_token_signed_response_alg": "ML-DSA-65"
+    }
+  },
+  {
+    "name": "private_key_jwt",
+    "input": {
+      "clientId": "http://127.0.0.1:5757/client-metadata/8",
+      "name": "Keyed",
+      "redirectUri": "http://localhost:5757/callback",
+      "scopes": "",
+      "signingAlg": "",
+      "jwks": "{\"keys\":[{\"kty\":\"AKP\",\"alg\":\"ML-DSA-65\",\"kid\":\"k1\",\"pub\":\"AAEC\"}]}"
+    },
+    "expected": {
+      "client_id": "http://127.0.0.1:5757/client-metadata/8",
+      "client_name": "Keyed",
+      "redirect_uris": [
+        "http://localhost:5757/callback"
+      ],
+      "grant_types": [
+        "authorization_code",
+        "refresh_token"
+      ],
+      "response_types": [
+        "code"
+      ],
+      "token_endpoint_auth_method": "private_key_jwt",
+      "jwks": {
+        "keys": [
+          {
+            "kty": "AKP",
+            "alg": "ML-DSA-65",
+            "kid": "k1",
+            "pub": "AAEC"
+          }
+        ]
+      }
     }
   }
 ]

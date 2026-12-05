@@ -21,8 +21,9 @@ use axum::{
 };
 
 use crate::client_registration::{
-    self, ClientCredentials, CredentialStyle, RegistrationMode, TokenAuthMethod,
+    self, AssertionAudience, AssertionSigner, ClientCredentials, CredentialStyle, RegistrationMode, TokenAuthMethod,
 };
+use crate::jws::ClientKey;
 use crate::net::{self, Net, Redirects};
 use crate::oauth_server::html_escape;
 use crate::request_log::{self, BrowserEnding, CallbackProblem, FlowHandle};
@@ -95,6 +96,14 @@ pub struct ClientConfig {
     pub signing_algs_supported: String,
     /// The RFC 7662 endpoint the Introspect button sends tokens to; empty for none.
     pub introspection_url: String,
+    /// What client assertions name as their `aud`.
+    pub assertion_audience: AssertionAudience,
+    /// The algorithm of the key `private_key_jwt` signs with; empty when the config has no key.
+    pub assertion_key_alg: String,
+    /// The public half of that key as a JWK Set (compact JSON); empty when there is no key.
+    pub assertion_jwks: String,
+    /// Where the callback listener serves that JWK Set while it is up; empty when there is no key.
+    pub assertion_jwks_url: String,
 }
 
 /// Field payload shared by the create and update client-config commands.
@@ -130,6 +139,8 @@ pub struct ClientConfigInput {
     pub signing_algs_supported: String,
     /// The RFC 7662 endpoint the Introspect button sends tokens to; empty for none.
     pub introspection_url: String,
+    /// What client assertions name as their `aud`.
+    pub assertion_audience: AssertionAudience,
 }
 
 /// A client config resolved from the database with its JSON blobs parsed.
@@ -158,6 +169,10 @@ pub struct ResolvedClientConfig {
     pub signing_alg: String,
     /// Empty when the config has no introspection endpoint.
     pub introspection_url: String,
+    pub issuer_url: String,
+    /// The PKCS#8 PEM `private_key_jwt` signs with; empty for none.
+    pub assertion_key: String,
+    pub assertion_audience: AssertionAudience,
 }
 
 impl ResolvedClientConfig {
@@ -174,13 +189,73 @@ impl ResolvedClientConfig {
     pub fn credential_style(&self) -> CredentialStyle {
         client_registration::credential_style(self.registration_mode, self.token_auth_method)
     }
+
+    /// The config's key for `private_key_jwt`, when it has one.
+    pub fn client_key(&self) -> Result<Option<ClientKey>, String> {
+        if self.assertion_key.is_empty() {
+            return Ok(None);
+        }
+        ClientKey::from_pem(&self.assertion_key).map(Some).map_err(|e| format!("The configuration's private key cannot be used: {}", e))
+    }
+
+    /// The credentials of a request to `endpoint_url`. Assertion styles sign a new assertion
+    /// for each request.
+    pub fn credentials(&self, endpoint_url: &str, disabled: &HashSet<String>) -> Result<ClientCredentials, String> {
+        let style = self.credential_style();
+        let mut credentials = client_registration::client_credentials(style, &self.client_id, &self.client_secret, disabled);
+        let key = match style {
+            CredentialStyle::KeyJwt => Some(self.client_key()?.ok_or_else(|| {
+                "private_key_jwt signs with this configuration's private key, but it has none: generate or import one on its card".to_string()
+            })?),
+            CredentialStyle::SecretJwt => None,
+            CredentialStyle::Public | CredentialStyle::Post | CredentialStyle::Basic => return Ok(credentials),
+        };
+        let signer = match &key {
+            Some(key) => AssertionSigner::Key(key),
+            None => AssertionSigner::Secret(&self.client_secret),
+        };
+        let audience = match self.assertion_audience {
+            AssertionAudience::Endpoint => endpoint_url.trim(),
+            AssertionAudience::Issuer => match self.issuer_url.trim() {
+                "" => return Err("The client assertion's audience is the issuer, but this configuration has no issuer URL".to_string()),
+                issuer => issuer,
+            },
+        };
+        let assertion = client_registration::client_assertion(signer, &self.client_id, audience, chrono::Utc::now().timestamp())?;
+        client_registration::add_assertion(&mut credentials, assertion, disabled);
+        Ok(credentials)
+    }
 }
 
-/// The metadata document the callback listener serves for one config.
+/// The key a stored PEM holds, as the UI shows it: its algorithm and public JWK Set.
+fn key_summary(pem: &str) -> (String, String) {
+    match ClientKey::from_pem(pem) {
+        Ok(key) => (key.algorithm().name().to_string(), key.jwks().to_string()),
+        Err(_) if pem.is_empty() => (String::new(), String::new()),
+        Err(_) => ("unreadable".to_string(), String::new()),
+    }
+}
+
+/// Saves a key for `private_key_jwt`; an empty PEM removes it.
+pub fn set_assertion_key(conn: &Connection, id: i64, pem: &str) -> Result<(), String> {
+    log::info!("set_assertion_key: id={}, removed={}", id, pem.is_empty());
+    let changed = conn
+        .execute("UPDATE oauth_client_configs SET assertion_key = ?1 WHERE id = ?2", rusqlite::params![pem, id])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err(format!("There is no client configuration with id {}", id));
+    }
+    Ok(())
+}
+
+/// What the callback listener serves for one config: its metadata document and its public key.
 #[derive(Clone)]
 struct LocalDocument {
     config_id: i64,
-    body: String,
+    /// Only for a CIMD config that serves its document here
+    document: Option<String>,
+    /// Only for a `private_key_jwt` config with a key
+    jwks: Option<String>,
 }
 
 /// A token endpoint request: form body plus an optional Basic authorization header.
@@ -372,7 +447,7 @@ struct CallbackState {
 pub fn get_all(conn: &Connection) -> Result<Vec<ClientConfig>, String> {
     log::info!("get_client_configs called");
     let mut stmt = conn
-        .prepare("SELECT id, name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, refresh_token, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, signing_algs_supported, introspection_url FROM oauth_client_configs")
+        .prepare("SELECT id, name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, refresh_token, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, signing_algs_supported, introspection_url, assertion_audience, assertion_key FROM oauth_client_configs")
         .map_err(|e| {
             log::error!("failed to prepare query: {}", e);
             e.to_string()
@@ -404,11 +479,28 @@ pub fn get_all(conn: &Connection) -> Result<Vec<ClientConfig>, String> {
                 signing_alg: row.get(21)?,
                 signing_algs_supported: row.get(22)?,
                 introspection_url: row.get(23)?,
+                assertion_audience: AssertionAudience::from_db(&row.get::<_, String>(24)?),
+                assertion_key_alg: String::new(),
+                assertion_jwks: row.get(25)?,
+                assertion_jwks_url: String::new(),
             })
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
+    let configs = configs
+        .into_iter()
+        .map(|mut config| {
+            // The private key stays in the backend; the UI gets what it can show and copy.
+            let (alg, jwks) = key_summary(&config.assertion_jwks);
+            if !jwks.is_empty() {
+                config.assertion_jwks_url = client_registration::local_jwks_url(config.id);
+            }
+            config.assertion_key_alg = alg;
+            config.assertion_jwks = jwks;
+            config
+        })
+        .collect::<Vec<_>>();
     log::info!("get_client_configs returning {} configs", configs.len());
     Ok(configs)
 }
@@ -434,8 +526,8 @@ pub fn create(conn: &Connection, config: &ClientConfigInput) -> Result<i64, Stri
     log::info!("create_client_config: name={}", name);
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, signing_algs_supported, introspection_url) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
-        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, config.client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp, config.signing_alg.trim(), config.signing_algs_supported, config.introspection_url.trim()],
+        "INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret, scopes, grant_type, extra_params, disabled_params, disabled_token_params, scopes_supported, disabled_refresh_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, signing_algs_supported, introspection_url, assertion_audience) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, config.client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp, config.signing_alg.trim(), config.signing_algs_supported, config.introspection_url.trim(), config.assertion_audience.as_str()],
     )
     .map_err(|e| {
         log::error!("failed to insert client config: {}", e);
@@ -461,8 +553,8 @@ pub fn update(conn: &Connection, id: i64, config: &ClientConfigInput) -> Result<
     let local_id = local_client_id(id, config);
     let client_id = local_id.as_deref().unwrap_or(&config.client_id);
     conn.execute(
-        "UPDATE oauth_client_configs SET name = ?1, issuer_url = ?2, authorization_url = ?3, token_url = ?4, client_id = ?5, client_secret = ?6, scopes = ?7, grant_type = ?8, extra_params = ?9, disabled_params = ?10, disabled_token_params = ?11, scopes_supported = ?12, disabled_refresh_params = ?13, resource_url = ?14, registration_mode = ?15, token_auth_method = ?16, serve_client_metadata = ?17, mcp_url = ?18, token_for_mcp = ?19, signing_alg = ?20, signing_algs_supported = ?21, introspection_url = ?22 WHERE id = ?23",
-        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp, config.signing_alg.trim(), config.signing_algs_supported, config.introspection_url.trim(), id],
+        "UPDATE oauth_client_configs SET name = ?1, issuer_url = ?2, authorization_url = ?3, token_url = ?4, client_id = ?5, client_secret = ?6, scopes = ?7, grant_type = ?8, extra_params = ?9, disabled_params = ?10, disabled_token_params = ?11, scopes_supported = ?12, disabled_refresh_params = ?13, resource_url = ?14, registration_mode = ?15, token_auth_method = ?16, serve_client_metadata = ?17, mcp_url = ?18, token_for_mcp = ?19, signing_alg = ?20, signing_algs_supported = ?21, introspection_url = ?22, assertion_audience = ?23 WHERE id = ?24",
+        rusqlite::params![name, config.issuer_url, config.authorization_url, config.token_url, client_id, config.client_secret, config.scopes, config.grant_type, config.extra_params, config.disabled_params, config.disabled_token_params, config.scopes_supported, config.disabled_refresh_params, config.resource_url, config.registration_mode.as_str(), config.token_auth_method.as_str(), config.serve_client_metadata, config.mcp_url, config.token_for_mcp, config.signing_alg.trim(), config.signing_algs_supported, config.introspection_url.trim(), config.assertion_audience.as_str(), id],
     )
     .map_err(|e| {
         log::error!("failed to update client config: {}", e);
@@ -514,9 +606,9 @@ pub fn issuer_url(conn: &Connection, id: i64) -> Result<String, String> {
 }
 
 pub fn lookup_config(conn: &Connection, id: i64) -> Result<ResolvedClientConfig, String> {
-    let (name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params_str, disabled_params_str, disabled_token_params_str, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, introspection_url) = conn
+    let (name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params_str, disabled_params_str, disabled_token_params_str, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, introspection_url, issuer_url, assertion_key, assertion_audience) = conn
         .query_row(
-            "SELECT name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params, disabled_params, disabled_token_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, introspection_url FROM oauth_client_configs WHERE id = ?1",
+            "SELECT name, grant_type, authorization_url, token_url, client_id, client_secret, scopes, extra_params, disabled_params, disabled_token_params, resource_url, registration_mode, token_auth_method, serve_client_metadata, mcp_url, token_for_mcp, signing_alg, introspection_url, issuer_url, assertion_key, assertion_audience FROM oauth_client_configs WHERE id = ?1",
             rusqlite::params![id],
             |row| {
                 Ok((
@@ -538,6 +630,9 @@ pub fn lookup_config(conn: &Connection, id: i64) -> Result<ResolvedClientConfig,
                     row.get::<_, bool>(15)?,
                     row.get::<_, String>(16)?,
                     row.get::<_, String>(17)?,
+                    row.get::<_, String>(18)?,
+                    row.get::<_, String>(19)?,
+                    row.get::<_, String>(20)?,
                 ))
             },
         )
@@ -569,6 +664,9 @@ pub fn lookup_config(conn: &Connection, id: i64) -> Result<ResolvedClientConfig,
         token_for_mcp,
         signing_alg,
         introspection_url,
+        issuer_url,
+        assertion_key,
+        assertion_audience: AssertionAudience::from_db(&assertion_audience),
     })
 }
 
@@ -594,9 +692,8 @@ pub fn refresh_resource_param(config: &ResolvedClientConfig, disabled: &HashSet<
 }
 
 pub async fn authorize_client_credentials(net: &Net, config: ResolvedClientConfig) -> Result<AuthResponse, String> {
-    let style = config.credential_style();
     let disabled = &config.disabled_params;
-    let credentials = client_registration::client_credentials(style, &config.client_id, &config.client_secret, disabled);
+    let credentials = config.credentials(&config.token_url, disabled)?;
     let mut params = vec![
         ("grant_type".to_string(), "client_credentials".to_string()),
     ];
@@ -685,10 +782,9 @@ pub fn code_exchange_request(
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
-) -> TokenRequest {
+) -> Result<TokenRequest, String> {
     let disabled = &config.disabled_token_params;
-    let ClientCredentials { body, basic } =
-        client_registration::client_credentials(config.credential_style(), &config.client_id, &config.client_secret, disabled);
+    let ClientCredentials { body, basic } = config.credentials(&config.token_url, disabled)?;
     let mut params = vec![
         ("grant_type".to_string(), "authorization_code".to_string()),
         ("code".to_string(), code.to_string()),
@@ -708,7 +804,7 @@ pub fn code_exchange_request(
             params.push((k.clone(), v.clone()));
         }
     }
-    TokenRequest { params, basic }
+    Ok(TokenRequest { params, basic })
 }
 
 fn generate_pkce() -> (String, String) {
@@ -907,11 +1003,13 @@ pub async fn authorize_code_flow(
             on_phase(LoginPhase::Exchanging);
             // The listener stays up through the exchange: the authorization server may re-fetch
             // the client metadata document while it handles the token request.
-            let request = code_exchange_request(&config, &code, &redirect_uri, &code_verifier);
-            tokio::select! {
-                biased;
-                _ = &mut cancelled => Err(LoginError::Cancelled),
-                response = post_token_request(net, &config.token_url, &request) => response.map_err(LoginError::Failed),
+            match code_exchange_request(&config, &code, &redirect_uri, &code_verifier) {
+                Ok(request) => tokio::select! {
+                    biased;
+                    _ = &mut cancelled => Err(LoginError::Cancelled),
+                    response = post_token_request(net, &config.token_url, &request) => response.map_err(LoginError::Failed),
+                },
+                Err(error) => Err(LoginError::Failed(error)),
             }
         }
         Err(error) => Err(error),
@@ -920,13 +1018,34 @@ pub async fn authorize_code_flow(
     result
 }
 
-/// The document to serve, only for a CIMD config that opted in to serving it locally.
+/// The public keys a config's metadata document or registration declares: Some for a
+/// `private_key_jwt` config, which must then have a key.
+pub fn document_jwks(config: &ResolvedClientConfig) -> Result<Option<serde_json::Value>, String> {
+    if config.credential_style() != CredentialStyle::KeyJwt {
+        return Ok(None);
+    }
+    match config.client_key()? {
+        Some(key) => Ok(Some(key.jwks())),
+        None => Err("private_key_jwt needs this configuration's key: generate or import one on its card".to_string()),
+    }
+}
+
+/// What to serve for a config: the document of a CIMD config that opted in to serving it
+/// locally, and the public key of a `private_key_jwt` config. None when there is neither.
 fn local_client_document(config: &ResolvedClientConfig) -> Option<LocalDocument> {
-    if config.registration_mode != RegistrationMode::Cimd || !config.serve_client_metadata {
+    let jwks = document_jwks(config).ok().flatten();
+    let document = (config.registration_mode == RegistrationMode::Cimd && config.serve_client_metadata).then(|| {
+        let doc = client_registration::client_metadata_document(&config.client_id, &config.name, &callback_url(), &config.scopes, &config.signing_alg);
+        match &jwks {
+            Some(jwks) => client_registration::with_private_key_jwt(doc, jwks),
+            None => doc,
+        }
+        .to_string()
+    });
+    if document.is_none() && jwks.is_none() {
         return None;
     }
-    let doc = client_registration::client_metadata_document(&config.client_id, &config.name, &callback_url(), &config.scopes, &config.signing_alg);
-    Some(LocalDocument { config_id: config.id, body: doc.to_string() })
+    Some(LocalDocument { config_id: config.id, document, jwks: jwks.map(|jwks| jwks.to_string()) })
 }
 
 fn callback_router(state: CallbackState) -> AxumRouter {
@@ -941,24 +1060,36 @@ fn callback_router(state: CallbackState) -> AxumRouter {
 fn document_router(document: Option<LocalDocument>) -> AxumRouter {
     AxumRouter::new()
         .route("/client-metadata/:id", axum_get(client_metadata_handler))
+        .route("/client-jwks/:id", axum_get(client_jwks_handler))
         .with_state(document)
+}
+
+fn json_no_store(body: String) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            // Both follow the config, so a server must not reuse a stale copy.
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn client_metadata_handler(
     AxumState(document): AxumState<Option<LocalDocument>>,
     Path(id): Path<i64>,
 ) -> Response {
-    match document {
-        Some(doc) if doc.config_id == id => (
-            [
-                (header::CONTENT_TYPE, "application/json"),
-                // The document follows the config, so a server must not reuse a stale copy.
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            doc.body,
-        )
-            .into_response(),
-        _ => StatusCode::NOT_FOUND.into_response(),
+    match document.filter(|doc| doc.config_id == id).and_then(|doc| doc.document) {
+        Some(body) => json_no_store(body),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn client_jwks_handler(AxumState(document): AxumState<Option<LocalDocument>>, Path(id): Path<i64>) -> Response {
+    match document.filter(|doc| doc.config_id == id).and_then(|doc| doc.jwks) {
+        Some(body) => json_no_store(body),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -1080,12 +1211,7 @@ pub async fn refresh_token_flow(
     if !disabled_params.contains("refresh_token") {
         params.push(("refresh_token".to_string(), refresh_token))
     }
-    let credentials = client_registration::client_credentials(
-        config.credential_style(),
-        &config.client_id,
-        &config.client_secret,
-        &disabled_params,
-    );
+    let credentials = config.credentials(&config.token_url, &disabled_params)?;
     params.extend(credentials.body);
     if !config.scopes.is_empty() && !disabled_params.contains("scope") {
         params.push(("scope".to_string(), config.scopes.clone()));
@@ -1114,9 +1240,14 @@ async fn post_to_with_local_document(
     let Some(document) = local_client_document(config) else {
         return post.await;
     };
-    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", CALLBACK_PORT))
-        .await
-        .map_err(|e| format!("Could not serve the client metadata document on port {} (is an authorization running?): {}", CALLBACK_PORT, e))?;
+    let listener = match tokio::net::TcpListener::bind(format!("127.0.0.1:{}", CALLBACK_PORT)).await {
+        Ok(listener) => listener,
+        // A server that has the public key itself does not need it served.
+        Err(_) if document.document.is_none() => return post.await,
+        Err(e) => {
+            return Err(format!("Could not serve the client metadata document on port {} (is an authorization running?): {}", CALLBACK_PORT, e));
+        }
+    };
     while_serving_document(listener, document, net.flow().cloned(), post).await
 }
 
@@ -1148,12 +1279,7 @@ pub async fn introspect_token(net: &Net, config: &ResolvedClientConfig, token: &
     if url.is_empty() {
         return Err("This configuration has no introspection URL. Pull the server's metadata or enter one.".to_string());
     }
-    let credentials = client_registration::client_credentials(
-        config.credential_style(),
-        &config.client_id,
-        &config.client_secret,
-        &HashSet::new(),
-    );
+    let credentials = config.credentials(url, &HashSet::new())?;
     let mut params = vec![
         ("token".to_string(), token.to_string()),
         ("token_type_hint".to_string(), "access_token".to_string()),
@@ -1387,6 +1513,7 @@ mod tests {
             signing_alg: "ML-DSA-65".to_string(),
             signing_algs_supported: "RS256 ML-DSA-65".to_string(),
             introspection_url: "http://localhost:9500/introspect".to_string(),
+            assertion_audience: AssertionAudience::Endpoint,
         }
     }
 
@@ -1648,6 +1775,9 @@ mod tests {
             token_for_mcp: false,
             signing_alg: String::new(),
             introspection_url: String::new(),
+            issuer_url: String::new(),
+            assertion_key: String::new(),
+            assertion_audience: AssertionAudience::Endpoint,
         }
     }
 
@@ -1698,7 +1828,7 @@ mod tests {
 
     #[test]
     fn code_exchange_for_a_preregistered_client_sends_id_and_secret_in_the_body() {
-        let request = code_exchange_request(&exchange_config(RegistrationMode::Preregistered, TokenAuthMethod::None), "c", "http://r", "v");
+        let request = code_exchange_request(&exchange_config(RegistrationMode::Preregistered, TokenAuthMethod::None), "c", "http://r", "v").unwrap();
         assert!(request.params.contains(&("client_id".to_string(), "the-id".to_string())));
         assert!(request.params.contains(&("client_secret".to_string(), "the-secret".to_string())));
         assert!(request.params.contains(&("code_verifier".to_string(), "v".to_string())));
@@ -1707,7 +1837,7 @@ mod tests {
 
     #[test]
     fn code_exchange_for_a_cimd_client_sends_the_id_and_never_the_secret() {
-        let request = code_exchange_request(&exchange_config(RegistrationMode::Cimd, TokenAuthMethod::None), "c", "http://r", "v");
+        let request = code_exchange_request(&exchange_config(RegistrationMode::Cimd, TokenAuthMethod::None), "c", "http://r", "v").unwrap();
         assert!(request.params.contains(&("client_id".to_string(), "the-id".to_string())));
         assert!(!has_param(&request, "client_secret"));
         assert_eq!(request.basic, None);
@@ -1718,13 +1848,13 @@ mod tests {
     fn code_exchange_can_still_send_a_secret_as_a_deliberate_extra_param() {
         let mut config = exchange_config(RegistrationMode::Cimd, TokenAuthMethod::None);
         config.extra_params = extras(&[("client_secret", "odd")]);
-        let request = code_exchange_request(&config, "c", "http://r", "v");
+        let request = code_exchange_request(&config, "c", "http://r", "v").unwrap();
         assert!(request.params.contains(&("client_secret".to_string(), "odd".to_string())));
     }
 
     #[test]
     fn code_exchange_for_a_basic_dcr_client_uses_the_authorization_header() {
-        let request = code_exchange_request(&exchange_config(RegistrationMode::Dcr, TokenAuthMethod::ClientSecretBasic), "c", "http://r", "v");
+        let request = code_exchange_request(&exchange_config(RegistrationMode::Dcr, TokenAuthMethod::ClientSecretBasic), "c", "http://r", "v").unwrap();
         assert!(!has_param(&request, "client_id"));
         assert!(!has_param(&request, "client_secret"));
         assert_eq!(request.basic, Some(("the-id".to_string(), "the-secret".to_string())));
@@ -1734,7 +1864,7 @@ mod tests {
     fn code_exchange_honors_unchecked_token_params() {
         let mut config = exchange_config(RegistrationMode::Preregistered, TokenAuthMethod::None);
         config.disabled_token_params = disabled(&["code_verifier", "redirect_uri"]);
-        let request = code_exchange_request(&config, "c", "http://r", "v");
+        let request = code_exchange_request(&config, "c", "http://r", "v").unwrap();
         assert!(!has_param(&request, "code_verifier"));
         assert!(!has_param(&request, "redirect_uri"));
     }
@@ -1781,11 +1911,35 @@ mod tests {
         assert!(local_client_document(&other_mode).is_none());
 
         let doc = local_client_document(&cimd_config(true)).unwrap();
-        let body: serde_json::Value = serde_json::from_str(&doc.body).unwrap();
+        let body: serde_json::Value = serde_json::from_str(doc.document.as_deref().unwrap()).unwrap();
+        assert!(doc.jwks.is_none());
         assert_eq!(body["client_id"], "http://127.0.0.1:5757/client-metadata/5");
         assert_eq!(body["client_name"], "Doc Client");
         assert_eq!(body["redirect_uris"][0], callback_url());
         assert_eq!(body["scope"], "openid");
+    }
+
+    #[tokio::test]
+    async fn a_private_key_jwt_config_serves_its_public_key_and_declares_it_in_its_document() {
+        let key = ClientKey::generate(crate::jws::Algorithm::MlDsa65).unwrap();
+        let mut keyed = cimd_config(true);
+        keyed.token_auth_method = TokenAuthMethod::PrivateKeyJwt;
+        keyed.assertion_key = key.to_pem().unwrap();
+        let base = serve_callback_router(local_client_document(&keyed)).await;
+
+        let jwks: serde_json::Value = reqwest::get(format!("{base}/client-jwks/5")).await.unwrap().json().await.unwrap();
+        assert_eq!(jwks, key.jwks());
+        assert!(jwks.to_string().find("\"d\"").is_none(), "only the public key");
+        let doc: serde_json::Value = reqwest::get(format!("{base}/client-metadata/5")).await.unwrap().json().await.unwrap();
+        assert_eq!((doc["token_endpoint_auth_method"].as_str(), &doc["jwks"]), (Some("private_key_jwt"), &key.jwks()));
+        assert_eq!(reqwest::get(format!("{base}/client-jwks/6")).await.unwrap().status(), 404);
+
+        // Without a document of its own, a keyed config still serves its key.
+        keyed.registration_mode = RegistrationMode::Preregistered;
+        let served = local_client_document(&keyed).unwrap();
+        assert!(served.document.is_none() && served.jwks.is_some());
+        keyed.assertion_key = String::new();
+        assert!(local_client_document(&keyed).is_none());
     }
 
     async fn serve_callback_router(client_document: Option<LocalDocument>) -> String {

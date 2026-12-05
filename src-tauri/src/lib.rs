@@ -299,8 +299,33 @@ async fn register_client(
     scopes: String,
     token_auth_method: client_registration::TokenAuthMethod,
     signing_alg: String,
+    jwks: String,
 ) -> Result<auth_client::AuthResponse, String> {
-    actions::register_client(&ctx, &registration_endpoint, &client_name, &scopes, token_auth_method, &signing_alg).await
+    actions::register_client(&ctx, &registration_endpoint, &client_name, &scopes, token_auth_method, &signing_alg, &jwks).await
+}
+
+/// Generates a new key for a config's `private_key_jwt`: `algorithm` is RS256 or ML-DSA-65.
+#[tauri::command]
+#[specta::specta]
+async fn generate_client_key(ctx: tauri::State<'_, Arc<AppContext>>, id: i64, algorithm: String) -> Result<(), String> {
+    let ctx = Arc::clone(&ctx);
+    // Generating an RSA key takes a moment; it runs off the async runtime.
+    tauri::async_runtime::spawn_blocking(move || actions::set_client_key(&ctx, id, actions::ClientKeySource::Generate(&algorithm)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Saves a PEM private key (RSA or ML-DSA-65) for a config's `private_key_jwt`.
+#[tauri::command]
+#[specta::specta]
+fn import_client_key(ctx: tauri::State<'_, Arc<AppContext>>, id: i64, pem: String) -> Result<(), String> {
+    actions::set_client_key(&ctx, id, actions::ClientKeySource::Import(&pem))
+}
+
+#[tauri::command]
+#[specta::specta]
+fn remove_client_key(ctx: tauri::State<'_, Arc<AppContext>>, id: i64) -> Result<(), String> {
+    actions::set_client_key(&ctx, id, actions::ClientKeySource::Remove)
 }
 
 #[tauri::command]
@@ -459,6 +484,9 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             delete_client,
             set_server_client_signing_alg,
             set_server_client_keys,
+            generate_client_key,
+            import_client_key,
+            remove_client_key,
             rotate_server_keys,
             get_client_configs,
             create_client_config,

@@ -41,13 +41,16 @@ impl RegistrationMode {
     }
 }
 
-/// The `token_endpoint_auth_method` a DCR client registers with.
+/// The `token_endpoint_auth_method` a DCR client registers with. Preregistered and CIMD
+/// configs use it only to choose a client assertion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenAuthMethod {
     None,
     ClientSecretBasic,
     ClientSecretPost,
+    ClientSecretJwt,
+    PrivateKeyJwt,
 }
 
 impl TokenAuthMethod {
@@ -56,6 +59,8 @@ impl TokenAuthMethod {
             TokenAuthMethod::None => "none",
             TokenAuthMethod::ClientSecretBasic => "client_secret_basic",
             TokenAuthMethod::ClientSecretPost => "client_secret_post",
+            TokenAuthMethod::ClientSecretJwt => "client_secret_jwt",
+            TokenAuthMethod::PrivateKeyJwt => "private_key_jwt",
         }
     }
 
@@ -63,7 +68,35 @@ impl TokenAuthMethod {
         match value {
             "client_secret_basic" => TokenAuthMethod::ClientSecretBasic,
             "client_secret_post" => TokenAuthMethod::ClientSecretPost,
+            "client_secret_jwt" => TokenAuthMethod::ClientSecretJwt,
+            "private_key_jwt" => TokenAuthMethod::PrivateKeyJwt,
             _ => TokenAuthMethod::None,
+        }
+    }
+}
+
+/// What a client assertion names as its `aud`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum AssertionAudience {
+    /// The URL the request is sent to: the token or introspection endpoint
+    Endpoint,
+    /// The config's issuer URL
+    Issuer,
+}
+
+impl AssertionAudience {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssertionAudience::Endpoint => "endpoint",
+            AssertionAudience::Issuer => "issuer",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "issuer" => AssertionAudience::Issuer,
+            _ => AssertionAudience::Endpoint,
         }
     }
 }
@@ -77,18 +110,72 @@ pub enum CredentialStyle {
     Post,
     /// `client_secret` in an `Authorization: Basic` header.
     Basic,
+    /// `client_id` and a `client_secret_jwt` assertion signed with the secret.
+    SecretJwt,
+    /// `client_id` and a `private_key_jwt` assertion signed with the config's key.
+    KeyJwt,
 }
 
-/// Preregistered configs keep sending the typed-in secret in the body. CIMD clients are
-/// always public, and a DCR client follows the method it registered with.
+/// Preregistered configs send the typed-in secret in the body unless they chose an assertion.
+/// CIMD clients are public unless they sign with their key, since a document carries no
+/// secret, and a DCR client follows the method it registered with.
 pub fn credential_style(mode: RegistrationMode, method: TokenAuthMethod) -> CredentialStyle {
     match (mode, method) {
-        (RegistrationMode::Preregistered, _) => CredentialStyle::Post,
+        (_, TokenAuthMethod::PrivateKeyJwt) => CredentialStyle::KeyJwt,
         (RegistrationMode::Cimd, _) => CredentialStyle::Public,
+        (_, TokenAuthMethod::ClientSecretJwt) => CredentialStyle::SecretJwt,
+        (RegistrationMode::Preregistered, _) => CredentialStyle::Post,
         (RegistrationMode::Dcr, TokenAuthMethod::None) => CredentialStyle::Public,
         (RegistrationMode::Dcr, TokenAuthMethod::ClientSecretBasic) => CredentialStyle::Basic,
         (RegistrationMode::Dcr, TokenAuthMethod::ClientSecretPost) => CredentialStyle::Post,
     }
+}
+
+pub const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+/// Long enough for a slow request, short enough that a captured assertion is soon useless.
+const ASSERTION_LIFETIME_SECS: i64 = 60;
+
+/// What a client assertion is signed with.
+pub enum AssertionSigner<'a> {
+    Secret(&'a str),
+    Key(&'a crate::jws::ClientKey),
+}
+
+/// A fresh RFC 7523 client assertion: `iss` and `sub` are the client ID, a new `jti` each time.
+pub fn client_assertion(signer: AssertionSigner<'_>, client_id: &str, audience: &str, now: i64) -> Result<String, String> {
+    let claims = json!({
+        "iss": client_id,
+        "sub": client_id,
+        "aud": audience,
+        "iat": now,
+        "exp": now + ASSERTION_LIFETIME_SECS,
+        "jti": uuid::Uuid::new_v4().to_string(),
+    });
+    match signer {
+        AssertionSigner::Key(key) => Ok(key.sign(&claims)),
+        AssertionSigner::Secret(secret) => {
+            if secret.is_empty() {
+                return Err("client_secret_jwt signs the assertion with the client secret, but this configuration has none".to_string());
+            }
+            use base64::Engine;
+            let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+            let input = format!("{}.{}", b64(br#"{"alg":"HS256","typ":"JWT"}"#), b64(claims.to_string().as_bytes()));
+            let key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes());
+            let signature = jsonwebtoken::crypto::sign(input.as_bytes(), &key, jsonwebtoken::Algorithm::HS256)
+                .map_err(|e| format!("Could not sign the client assertion: {}", e))?;
+            Ok(format!("{}.{}", input, signature))
+        }
+    }
+}
+
+/// Adds a signed assertion to credentials built for an assertion style. An unchecked
+/// `client_assertion` leaves both parameters out.
+pub fn add_assertion(credentials: &mut ClientCredentials, assertion: String, disabled: &HashSet<String>) {
+    if disabled.contains("client_assertion") {
+        return;
+    }
+    credentials.body.push(("client_assertion_type".to_string(), ASSERTION_TYPE.to_string()));
+    credentials.body.push(("client_assertion".to_string(), assertion));
 }
 
 /// The credentials a token request carries, after the user's unchecked params are applied.
@@ -108,7 +195,8 @@ pub fn client_credentials(
     let mut credentials = ClientCredentials::default();
     let sends = |name: &str| !disabled.contains(name);
     match style {
-        CredentialStyle::Public => {
+        // The assertion itself is added by `add_assertion`, which needs a signer.
+        CredentialStyle::Public | CredentialStyle::SecretJwt | CredentialStyle::KeyJwt => {
             if sends("client_id") {
                 credentials.body.push(("client_id".to_string(), client_id.to_string()));
             }
@@ -153,6 +241,14 @@ pub fn client_metadata_document(client_id: &str, client_name: &str, redirect_uri
     doc
 }
 
+/// Declares `private_key_jwt` with the client's public keys in a metadata document or an
+/// RFC 7591 registration request.
+pub fn with_private_key_jwt(mut body: Value, jwks: &Value) -> Value {
+    body["token_endpoint_auth_method"] = json!(TokenAuthMethod::PrivateKeyJwt.as_str());
+    body["jwks"] = jwks.clone();
+    body
+}
+
 pub fn local_document_path(config_id: i64) -> String {
     format!("/client-metadata/{}", config_id)
 }
@@ -160,6 +256,11 @@ pub fn local_document_path(config_id: i64) -> String {
 /// 127.0.0.1 rather than localhost so the URL passes the loopback-only http rule everywhere.
 pub fn local_document_url(config_id: i64) -> String {
     format!("http://127.0.0.1:{}{}", auth_client::CALLBACK_PORT, local_document_path(config_id))
+}
+
+/// Where the callback listener serves a config's public key while it is up.
+pub fn local_jwks_url(config_id: i64) -> String {
+    format!("http://127.0.0.1:{}/client-jwks/{}", auth_client::CALLBACK_PORT, config_id)
 }
 
 /// The RFC 7591 registration request body for this client.
@@ -220,6 +321,8 @@ pub struct DocumentSubject<'a> {
     pub scopes: &'a str,
     pub signing_alg: &'a str,
     pub serve_locally: bool,
+    /// The public keys a `private_key_jwt` document declares; None for a public client.
+    pub jwks: Option<Value>,
 }
 
 /// True when the document at the client ID is the one the callback listener serves for this config.
@@ -259,7 +362,11 @@ pub async fn verify_client_document(net: &Net, subject: &DocumentSubject<'_>) ->
 
     let doc = if served_by_this_app(subject) {
         checks.push(pass("Checked the document generated from this configuration; this app serves it on the callback port during authorization"));
-        client_metadata_document(subject.client_id, subject.client_name, &callback_url, subject.scopes, subject.signing_alg)
+        let doc = client_metadata_document(subject.client_id, subject.client_name, &callback_url, subject.scopes, subject.signing_alg);
+        match &subject.jwks {
+            Some(jwks) => with_private_key_jwt(doc, jwks),
+            None => doc,
+        }
     } else {
         let client = net.client(url.as_str(), Redirects::None, cimd::FETCH_TIMEOUT).await;
         let fetched = match client {
@@ -299,8 +406,17 @@ mod tests {
         for mode in [RegistrationMode::Preregistered, RegistrationMode::Cimd, RegistrationMode::Dcr] {
             assert_eq!(RegistrationMode::from_db(mode.as_str()), mode);
         }
-        for method in [TokenAuthMethod::None, TokenAuthMethod::ClientSecretBasic, TokenAuthMethod::ClientSecretPost] {
+        for method in [
+            TokenAuthMethod::None,
+            TokenAuthMethod::ClientSecretBasic,
+            TokenAuthMethod::ClientSecretPost,
+            TokenAuthMethod::ClientSecretJwt,
+            TokenAuthMethod::PrivateKeyJwt,
+        ] {
             assert_eq!(TokenAuthMethod::from_db(method.as_str()), method);
+        }
+        for audience in [AssertionAudience::Endpoint, AssertionAudience::Issuer] {
+            assert_eq!(AssertionAudience::from_db(audience.as_str()), audience);
         }
         assert_eq!(RegistrationMode::from_db("garbage"), RegistrationMode::Preregistered);
         assert_eq!(TokenAuthMethod::from_db("garbage"), TokenAuthMethod::None);
@@ -315,6 +431,56 @@ mod tests {
         assert_eq!(style(RegistrationMode::Dcr, TokenAuthMethod::None), Public);
         assert_eq!(style(RegistrationMode::Dcr, TokenAuthMethod::ClientSecretBasic), Basic);
         assert_eq!(style(RegistrationMode::Dcr, TokenAuthMethod::ClientSecretPost), Post);
+        for mode in [RegistrationMode::Preregistered, RegistrationMode::Cimd, RegistrationMode::Dcr] {
+            assert_eq!(style(mode, TokenAuthMethod::PrivateKeyJwt), KeyJwt);
+        }
+        assert_eq!(style(RegistrationMode::Preregistered, TokenAuthMethod::ClientSecretJwt), SecretJwt);
+        assert_eq!(style(RegistrationMode::Dcr, TokenAuthMethod::ClientSecretJwt), SecretJwt);
+        assert_eq!(style(RegistrationMode::Cimd, TokenAuthMethod::ClientSecretJwt), Public, "a document has no secret");
+        assert_eq!(style(RegistrationMode::Preregistered, TokenAuthMethod::ClientSecretBasic), Post);
+    }
+
+    #[test]
+    fn assertion_styles_send_the_client_id_and_the_assertion() {
+        for style in [CredentialStyle::SecretJwt, CredentialStyle::KeyJwt] {
+            let mut creds = client_credentials(style, "id", "secret", &disabled(&[]));
+            add_assertion(&mut creds, "a.b.c".to_string(), &disabled(&[]));
+            let expected = pairs(&[("client_id", "id"), ("client_assertion_type", ASSERTION_TYPE), ("client_assertion", "a.b.c")]);
+            assert_eq!(creds, ClientCredentials { body: expected, basic: None });
+        }
+        let mut creds = client_credentials(CredentialStyle::KeyJwt, "id", "", &disabled(&["client_id", "client_assertion"]));
+        add_assertion(&mut creds, "a.b.c".to_string(), &disabled(&["client_id", "client_assertion"]));
+        assert_eq!(creds, ClientCredentials::default());
+    }
+
+    #[test]
+    fn assertions_pass_the_servers_checks() {
+        use crate::client_assertion as server;
+        let now = chrono::Utc::now().timestamp();
+        let key = crate::jws::ClientKey::generate(crate::jws::Algorithm::MlDsa65).unwrap();
+        let signed = client_assertion(AssertionSigner::Key(&key), "c1", "https://as.example/token", now).unwrap();
+        let parsed = server::from_params(&pairs(&[("client_assertion", &signed), ("client_assertion_type", ASSERTION_TYPE)])).unwrap().unwrap();
+        assert!(server::verify_with_jwks(&parsed, &key.jwks()).is_ok());
+        assert_eq!(server::check_claims(&parsed, &["https://as.example/token"], now), Ok(()));
+
+        let shared = client_assertion(AssertionSigner::Secret("s3cret"), "c1", "https://as.example", now).unwrap();
+        let parsed = server::from_params(&pairs(&[("client_assertion", &shared), ("client_assertion_type", ASSERTION_TYPE)])).unwrap().unwrap();
+        assert_eq!(server::verify_with_secret(&parsed, "s3cret"), Ok(()));
+        assert_eq!(server::check_claims(&parsed, &["https://as.example"], now), Ok(()));
+
+        let again = client_assertion(AssertionSigner::Secret("s3cret"), "c1", "https://as.example", now).unwrap();
+        assert_ne!(again, shared, "each assertion has its own jti");
+        assert!(client_assertion(AssertionSigner::Secret(""), "c1", "a", now).unwrap_err().contains("has none"));
+    }
+
+    #[test]
+    fn private_key_jwt_documents_and_registrations_carry_the_jwks() {
+        let jwks = json!({ "keys": [{ "kty": "AKP", "alg": "ML-DSA-65", "pub": "x" }] });
+        let doc = with_private_key_jwt(client_metadata_document(&local_document_url(1), "c", "r", "", ""), &jwks);
+        assert_eq!((doc["token_endpoint_auth_method"].as_str(), &doc["jwks"]), (Some("private_key_jwt"), &jwks));
+        let request = with_private_key_jwt(registration_request("c", "r", TokenAuthMethod::PrivateKeyJwt, "", ""), &jwks);
+        assert_eq!(request["jwks"], jwks);
+        assert_eq!(local_jwks_url(3), "http://127.0.0.1:5757/client-jwks/3");
     }
 
     #[test]
@@ -376,6 +542,10 @@ mod tests {
             let input = &case["input"];
             let text = |key: &str| input[key].as_str().unwrap().to_string();
             let doc = client_metadata_document(&text("clientId"), &text("name"), &text("redirectUri"), &text("scopes"), &text("signingAlg"));
+            let doc = match text("jwks").as_str() {
+                "" => doc,
+                jwks => with_private_key_jwt(doc, &serde_json::from_str(jwks).unwrap()),
+            };
             assert_eq!(doc, case["expected"], "case {}", case["name"]);
         }
     }
@@ -460,7 +630,7 @@ mod tests {
     }
 
     fn subject(client_id: &str) -> DocumentSubject<'_> {
-        DocumentSubject { config_id: 1, client_id, client_name: "Mock", scopes: "", signing_alg: "", serve_locally: false }
+        DocumentSubject { config_id: 1, client_id, client_name: "Mock", scopes: "", signing_alg: "", serve_locally: false, jwks: None }
     }
 
     #[tokio::test]
@@ -517,7 +687,7 @@ mod tests {
     #[tokio::test]
     async fn verify_checks_the_generated_document_for_the_local_url_without_http() {
         let url = local_document_url(9);
-        let local = DocumentSubject { config_id: 9, client_id: &url, client_name: "Local", scopes: "a b", signing_alg: "", serve_locally: true };
+        let local = DocumentSubject { config_id: 9, client_id: &url, client_name: "Local", scopes: "a b", signing_alg: "", serve_locally: true, jwks: None };
         let checks = verify_client_document(&Net::default(), &local).await;
         assert!(checks.iter().all(|c| c.passed), "{checks:?}");
         assert!(checks[1].message.contains("generated"));
@@ -526,7 +696,7 @@ mod tests {
     #[test]
     fn the_local_url_is_only_served_by_this_app_when_serving_is_on() {
         let url = local_document_url(9);
-        let off = DocumentSubject { config_id: 9, client_id: &url, client_name: "Local", scopes: "", signing_alg: "", serve_locally: false };
+        let off = DocumentSubject { config_id: 9, client_id: &url, client_name: "Local", scopes: "", signing_alg: "", serve_locally: false, jwks: None };
         assert!(!served_by_this_app(&off));
         assert!(served_by_this_app(&DocumentSubject { serve_locally: true, ..off }));
     }

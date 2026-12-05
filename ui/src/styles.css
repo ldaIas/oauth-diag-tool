@@ -1066,6 +1066,20 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   line-height: 1.4;
 }
 
+.client-key-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 14px 10px;
+}
+
+.client-key-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
 .jwks-input {
   min-height: 120px;
   resize: vertical;

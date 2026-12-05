@@ -14,17 +14,24 @@ describe("clientMetadataDocument", () => {
   });
 
   test("omits scope when none are set", () => {
-    const doc = clientMetadataDocument({ clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "", signingAlg: "" });
+    const doc = clientMetadataDocument({ clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "", signingAlg: "", jwks: "" });
     expect("scope" in doc).toBe(false);
   });
 
-  test("always declares a public client", () => {
-    const doc = clientMetadataDocument({ clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "a", signingAlg: "" });
+  test("declares a public client when it has no keys", () => {
+    const doc = clientMetadataDocument({ clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "a", signingAlg: "", jwks: "" });
     expect(doc["token_endpoint_auth_method"]).toBe("none");
   });
 
+  test("declares private_key_jwt with the keys it is given", () => {
+    const jwks = '{"keys":[{"kty":"RSA","n":"x","e":"AQAB"}]}';
+    const doc = clientMetadataDocument({ clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "", signingAlg: "", jwks });
+    expect(doc["token_endpoint_auth_method"]).toBe("private_key_jwt");
+    expect(doc["jwks"]).toEqual(JSON.parse(jwks));
+  });
+
   test("formats as indented JSON that parses back to the document", () => {
-    const subject = { clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "a b", signingAlg: "" };
+    const subject = { clientId: "https://c.test/m", name: "n", redirectUri: "http://r", scopes: "a b", signingAlg: "", jwks: "" };
     const text = formatClientMetadataDocument(subject);
     expect(text).toContain('\n  "client_id": "https://c.test/m"');
     expect(JSON.parse(text)).toEqual(clientMetadataDocument(subject));

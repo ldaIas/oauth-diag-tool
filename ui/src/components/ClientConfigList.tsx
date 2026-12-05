@@ -7,7 +7,8 @@ import { deleteClientConfigMessage } from "../lib/deleteMessages";
 import { helpText } from "../lib/help";
 import { metadataSourceFor, tokenResourceUrl } from "../lib/clientConfigForm";
 import { sectionParams, sortedEntries } from "../lib/params";
-import { credentialStyle, refreshParamNames, sendParamNames, sendsClientSecret, tokenParamNames } from "../lib/registration";
+import { credentialStyle, refreshParamNames, sendParamNames, sendsClientSecret, tokenParamNames, usesAssertion } from "../lib/registration";
+import { ClientKeySection } from "./ClientKeySection";
 import { matchesSearch } from "../lib/search";
 import { toolRunText } from "../lib/toolRuns";
 import type { ParsedClientConfig } from "../lib/types";
@@ -231,8 +232,11 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
         <Detail label="Client ID" value={config.clientId} help="clientConfig.clientId" />
         <Detail label="Registration" value={config.registrationMode} help="clientConfig.registrationMode" />
         {sendsClientSecret(style) && <Detail label="Secret" value={config.clientSecret} help="clientConfig.clientSecret" />}
-        {config.registrationMode === "dcr" && (
+        {(config.registrationMode === "dcr" || config.tokenAuthMethod !== "none") && (
           <Detail label="Auth Method" value={config.tokenAuthMethod} help="clientConfig.tokenAuthMethod" />
+        )}
+        {usesAssertion(style) && (
+          <Detail label="Assertion aud" value={config.assertionAudience === "issuer" ? "issuer URL" : "endpoint URL"} help="clientConfig.assertionAudience" />
         )}
         {config.signingAlg !== "" && <Detail label="Signing Alg" value={config.signingAlg} help="clientConfig.signingAlg" />}
         {isAuthCode && callbackUrl !== "" && (
@@ -246,6 +250,7 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
           <Detail label="Scopes Supported" value={config.scopesSupported} help="clientConfig.scopesSupported" />
         )}
       </div>
+      {(style === "keyJwt" || config.assertionKeyAlg !== "") && <ClientKeySection config={config} />}
       {isAuthCode ? (
         <div>
           {section("Authorize Parameters", helpText("paramSection.authorize"), "params", "disabledParams", paramNames(AUTHORIZE_PARAMS))}
@@ -274,6 +279,7 @@ function ConfigCard({ config, ui, onEdit }: ConfigCardProps) {
                     redirectUri: callbackUrl,
                     scopes: config.scopes,
                     signingAlg: config.signingAlg,
+                    jwks: style === "keyJwt" ? config.assertionJwks : "",
                   }}
                 />
               </div>

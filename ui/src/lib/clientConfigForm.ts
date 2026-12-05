@@ -1,9 +1,9 @@
 // Copyright 2026 Sam Sovereign
 // SPDX-License-Identifier: Apache-2.0
 
-import type { RegistrationMode, ResourceKind, ServerMetadataResponse, TokenAuthMethod } from "../bindings";
+import type { AssertionAudience, RegistrationMode, ResourceKind, ServerMetadataResponse, TokenAuthMethod } from "../bindings";
 import { sortedEntries } from "./params";
-import { credentialStyle, registrationSupport, type CredentialStyle, type RegistrationResult, type RegistrationSupport } from "./registration";
+import { credentialStyle, methodOptions, registrationSupport, type CredentialStyle, type RegistrationResult, type RegistrationSupport } from "./registration";
 import type { ClientConfigFields, ParsedClientConfig } from "./types";
 import { isHttpUrl } from "./urls";
 
@@ -39,6 +39,9 @@ export interface ClientConfigFormModel {
   signingAlg: string;
   signingAlgsSupported: string;
   introspectionUrl: string;
+  assertionAudience: AssertionAudience;
+  /** The saved key's public JWK Set, for the document preview and registration; empty without one. */
+  assertionJwks: string;
   /** What the last metadata fetch said about registration; null until metadata has been pulled in this form. */
   registration: RegistrationSupport | null;
   useServerMetadata: boolean;
@@ -107,6 +110,8 @@ export function initClientConfigForm(): ClientConfigFormModel {
     signingAlg: "",
     signingAlgsSupported: "",
     introspectionUrl: "",
+    assertionAudience: "endpoint",
+    assertionJwks: "",
     registration: null,
     useServerMetadata: false,
     pulledFrom: null,
@@ -152,6 +157,8 @@ export function initFromEdit(config: ParsedClientConfig): ClientConfigFormModel 
     signingAlg: config.signingAlg,
     signingAlgsSupported: config.signingAlgsSupported,
     introspectionUrl: config.introspectionUrl,
+    assertionAudience: config.assertionAudience,
+    assertionJwks: config.assertionJwks,
     registration: null,
     useServerMetadata: false,
     pulledFrom: null,
@@ -326,6 +333,8 @@ export function withRegistrationMode(form: ClientConfigFormModel, mode: Registra
   return {
     ...form,
     registrationMode: mode,
+    // A method the new mode does not offer, such as client_secret_jwt for CIMD, falls back.
+    tokenAuthMethod: methodOptions(mode).includes(form.tokenAuthMethod) ? form.tokenAuthMethod : "none",
     serveClientMetadata: mode === "cimd",
     clientId: form.clientId === localUrl ? "" : form.clientId,
   };
@@ -375,6 +384,7 @@ export function toConfigInput(form: ClientConfigFormModel): ClientConfigFields {
     signingAlg: form.signingAlg.trim(),
     signingAlgsSupported: form.signingAlgsSupported,
     introspectionUrl: form.introspectionUrl.trim(),
+    assertionAudience: form.assertionAudience,
   };
 }
 

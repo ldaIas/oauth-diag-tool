@@ -75,7 +75,13 @@ export interface Api {
     scopes: string,
     method: TokenAuthMethod,
     signingAlg: string,
+    /** The config's public JWK Set, sent when `method` is private_key_jwt. */
+    jwks: string,
   ): Promise<AuthOutcome>;
+  /** Replaces the config's key for private_key_jwt with a new RS256 or ML-DSA-65 key. */
+  generateClientKey(id: number, algorithm: string): Promise<boolean>;
+  importClientKey(id: number, pem: string): Promise<boolean>;
+  removeClientKey(id: number): Promise<boolean>;
   /** Fetches or generates the config's client metadata document and checks it. */
   verifyClientDocument(id: number): Promise<VerifyOutcome>;
   /** Checks a token's signature against the JWKS the config's issuer publishes, and its issuer and expiry. */
@@ -222,13 +228,17 @@ export function createApi(callbacks: ApiCallbacks): Api {
     async probeMcp(id, accessToken) {
       return toProbeOutcome(await unreported("probe_mcp", () => commands.probeMcp(id, accessToken)));
     },
-    async registerClient(registrationEndpoint, clientName, scopes, method, signingAlg) {
+    async registerClient(registrationEndpoint, clientName, scopes, method, signingAlg, jwks) {
       return toAuthOutcome(
         await unreported("register_client", () =>
-          commands.registerClient(registrationEndpoint, clientName, scopes, method, signingAlg),
+          commands.registerClient(registrationEndpoint, clientName, scopes, method, signingAlg, jwks),
         ),
       );
     },
+    generateClientKey: (id, algorithm) =>
+      mutate("generate_client_key", () => commands.generateClientKey(id, algorithm), loadClientConfigs),
+    importClientKey: (id, pem) => mutate("import_client_key", () => commands.importClientKey(id, pem), loadClientConfigs),
+    removeClientKey: (id) => mutate("remove_client_key", () => commands.removeClientKey(id), loadClientConfigs),
     async verifyClientDocument(id) {
       return toVerifyOutcome(await unreported("verify_client_document", () => commands.verifyClientDocument(id)));
     },
