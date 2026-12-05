@@ -517,15 +517,16 @@ fn no_planted_secret_appears_in_any_output() {
             let uris = json!([secret_url(&p(), &p(), &p())]).to_string();
             conn.execute(
                 "INSERT INTO auth_server_clients
-                    (client_id, client_secret, auth_server_id, client_name, redirect_uris, token_endpoint_auth_method, registration)
-                 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)",
+                    (client_id, client_secret, auth_server_id, client_name, redirect_uris, token_endpoint_auth_method, registration, jwks_uri)
+                 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)",
                 rusqlite::params![
                     secret_url(&p(), &p(), &p()),
                     p(),
                     format!("client token={}", p()),
                     uris,
                     format!("secret={}", p()),
-                    registration
+                    registration,
+                    secret_url(&p(), &p(), &p())
                 ],
             )
             .unwrap();

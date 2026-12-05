@@ -44,6 +44,8 @@ export interface Api {
   deleteClient(id: number): Promise<boolean>;
   /** Empty `alg` leaves the choice to the server. */
   setServerClientSigningAlg(id: number, alg: string): Promise<boolean>;
+  /** At most one of `jwks` and `jwksUri`; both empty removes the client's keys. */
+  setServerClientKeys(id: number, jwks: string, jwksUri: string): Promise<boolean>;
   /** Replaces a running OpenID Provider's keys; the old ones stay published until their tokens expire. */
   rotateServerKeys(id: number): Promise<boolean>;
   startServer(id: number): Promise<boolean>;
@@ -164,6 +166,8 @@ export function createApi(callbacks: ApiCallbacks): Api {
     deleteClient: (id) => mutate("delete_client", () => commands.deleteClient(id), loadServerConfigs),
     setServerClientSigningAlg: (id, alg) =>
       mutate("set_server_client_signing_alg", () => commands.setServerClientSigningAlg(id, alg), loadServerConfigs),
+    setServerClientKeys: (id, jwks, jwksUri) =>
+      mutate("set_server_client_keys", () => commands.setServerClientKeys(id, jwks, jwksUri), loadServerConfigs),
     rotateServerKeys: (id) => mutate("rotate_server_keys", () => commands.rotateServerKeys(id), loadServerConfigs),
     startServer: (id) => mutate("start_server", () => commands.startServer(id), loadServerConfigs),
     stopServer: (id) => mutate("stop_server", () => commands.stopServer(id), loadServerConfigs),

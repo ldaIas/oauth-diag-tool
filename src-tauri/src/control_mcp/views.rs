@@ -89,6 +89,12 @@ struct ServerClientView {
     has_client_secret: bool,
     token_endpoint_auth_method: String,
     registration: Registration,
+    /// Whether the client registered public keys for client assertions, inline or as a URL
+    has_jwks: bool,
+    /// Where the server fetches a manual client's public keys; a dynamic client's is in
+    /// `untrustedRegistration`
+    #[serde(skip_serializing_if = "String::is_empty")]
+    jwks_uri: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     untrusted_registration: Option<RegistrationView>,
 }
@@ -101,6 +107,8 @@ struct RegistrationView {
     redirect_uris: Vec<String>,
     /// Empty when the client asked for none
     id_token_signed_response_alg: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    jwks_uri: String,
 }
 
 #[derive(Serialize)]
@@ -293,10 +301,13 @@ impl Viewer {
             has_client_secret: !client.client_secret.is_empty(),
             token_endpoint_auth_method: self.text(&client.token_endpoint_auth_method),
             registration: client.registration,
+            has_jwks: !client.jwks.is_empty() || !client.jwks_uri.is_empty(),
+            jwks_uri: if client.registration == Registration::Dynamic { String::new() } else { cut(self.url(&client.jwks_uri), MAX_SUMMARY) },
             untrusted_registration: (client.registration == Registration::Dynamic).then(|| RegistrationView {
                 client_name: cut(self.text(&client.client_name), MAX_SUMMARY),
                 redirect_uris: client.redirect_uris.iter().take(MAX_REDIRECT_URIS).map(|uri| cut(self.url(uri), MAX_SUMMARY)).collect(),
                 id_token_signed_response_alg: cut(self.text(&client.id_token_signed_response_alg), MAX_SUMMARY),
+                jwks_uri: cut(self.url(&client.jwks_uri), MAX_SUMMARY),
             }),
         }
     }

@@ -41,6 +41,8 @@ const SCHEMA: &str = "
         token_endpoint_auth_method TEXT NOT NULL DEFAULT 'client_secret_basic',
         registration TEXT NOT NULL DEFAULT 'manual',
         id_token_signed_response_alg TEXT NOT NULL DEFAULT '',
+        jwks TEXT NOT NULL DEFAULT '',
+        jwks_uri TEXT NOT NULL DEFAULT '',
         FOREIGN KEY (auth_server_id) REFERENCES server_configs(id) ON DELETE CASCADE,
         UNIQUE (auth_server_id, client_id)
     );
@@ -150,6 +152,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
           ALTER TABLE oauth_client_configs ADD COLUMN introspection_url TEXT NOT NULL DEFAULT '';"),
     (23, "ALTER TABLE server_users ADD COLUMN self_registered INTEGER NOT NULL DEFAULT 0;"),
     (24, "ALTER TABLE server_configs ADD COLUMN cimd_allowed_hosts TEXT NOT NULL DEFAULT '[]';"),
+    (25, "ALTER TABLE auth_server_clients ADD COLUMN jwks TEXT NOT NULL DEFAULT '';
+          ALTER TABLE auth_server_clients ADD COLUMN jwks_uri TEXT NOT NULL DEFAULT '';"),
 ];
 
 const LATEST_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -316,7 +320,7 @@ mod tests {
     #[test]
     fn latest_version_reflects_last_migration() {
         // Pins the intentional version-2 gap: last entry decides, not array length.
-        assert_eq!(LATEST_VERSION, 24);
+        assert_eq!(LATEST_VERSION, 25);
     }
 
     #[test]
@@ -620,7 +624,9 @@ mod tests {
     fn upgrade_from_version_twenty_adds_the_openid_settings() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
+            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
+             ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              ALTER TABLE server_users DROP COLUMN self_registered;
              ALTER TABLE server_configs DROP COLUMN introspection_enabled;
              ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;
@@ -653,10 +659,33 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_from_version_twenty_four_gives_existing_clients_no_keys() {
+        let conn = open_test_connection();
+        conn.execute_batch(
+            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
+             UPDATE schema_version SET version = 24 WHERE id = 1;
+             INSERT INTO server_configs (config_name, auth_server_url, token_url)
+             VALUES ('old', 'http://localhost:9500', 'http://localhost:9500/token');
+             INSERT INTO auth_server_clients (client_id, client_secret, auth_server_id) VALUES ('c', 's', 1);",
+        )
+        .unwrap();
+
+        init_connection(&conn).unwrap();
+
+        assert_eq!(schema_version(&conn), LATEST_VERSION);
+        let keys: (String, String) =
+            conn.query_row("SELECT jwks, jwks_uri FROM auth_server_clients", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(keys, (String::new(), String::new()));
+    }
+
+    #[test]
     fn upgrade_from_version_twenty_three_adds_an_empty_allowed_hosts_list() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
+            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
+             ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              UPDATE schema_version SET version = 23 WHERE id = 1;
              INSERT INTO server_configs (config_name, auth_server_url, token_url, public_url)
              VALUES ('old', 'http://localhost:9500', 'http://localhost:9500/token', 'https://t.example');",
@@ -674,7 +703,9 @@ mod tests {
     fn upgrade_from_version_twenty_one_turns_introspection_on() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
+            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
+             ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              ALTER TABLE server_users DROP COLUMN self_registered;
              ALTER TABLE server_configs DROP COLUMN introspection_enabled;
              ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;
@@ -699,7 +730,9 @@ mod tests {
     fn upgrade_from_version_twenty_two_marks_existing_users_as_added_in_the_app() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
+            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
+             ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              ALTER TABLE server_users DROP COLUMN self_registered;
              UPDATE schema_version SET version = 22 WHERE id = 1;
              INSERT INTO server_configs (config_name, auth_server_url, token_url)
@@ -719,7 +752,9 @@ mod tests {
     fn upgrade_from_version_eighteen_adds_the_control_mcp_settings() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
+            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
+             ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              ALTER TABLE server_users DROP COLUMN self_registered;
              ALTER TABLE server_configs DROP COLUMN introspection_enabled;
              ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;
@@ -759,7 +794,9 @@ mod tests {
     fn upgrade_from_version_nineteen_keeps_the_control_mcp_server_read_only() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
+            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
+             ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              ALTER TABLE server_users DROP COLUMN self_registered;
              ALTER TABLE server_configs DROP COLUMN introspection_enabled;
              ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;

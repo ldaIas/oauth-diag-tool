@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::sync::oneshot;
 
 use crate::cimd::{self, ClientIdKind};
+use crate::client_assertion;
 use crate::dcr::ClientRegistration;
 use crate::jws;
 use crate::limits;
@@ -55,7 +56,7 @@ impl Registration {
 pub struct OAuthClient {
     pub id: i64,
     pub client_id: String,
-    /// Empty for public clients (`token_endpoint_auth_method` "none").
+    /// Empty for public clients (`token_endpoint_auth_method` "none") and `private_key_jwt` clients.
     pub client_secret: String,
     pub auth_server_id: i64,
     pub client_name: String,
@@ -65,6 +66,10 @@ pub struct OAuthClient {
     pub registration: Registration,
     /// The algorithm a dynamic client registered for its tokens; empty for the server's default.
     pub id_token_signed_response_alg: String,
+    /// The client's public keys for `private_key_jwt`, as compact JSON; empty for none.
+    pub jwks: String,
+    /// Where the server fetches the client's public keys; empty for none.
+    pub jwks_uri: String,
 }
 
 #[derive(Serialize, specta::Type)]
@@ -318,7 +323,7 @@ pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<Server
         .map_err(|e| e.to_string())?;
 
     let mut client_stmt = conn
-        .prepare("SELECT id, client_id, client_secret, auth_server_id, client_name, redirect_uris, token_endpoint_auth_method, registration, id_token_signed_response_alg FROM auth_server_clients WHERE auth_server_id = ?1 ORDER BY id ASC")
+        .prepare("SELECT id, client_id, client_secret, auth_server_id, client_name, redirect_uris, token_endpoint_auth_method, registration, id_token_signed_response_alg, jwks, jwks_uri FROM auth_server_clients WHERE auth_server_id = ?1 ORDER BY id ASC")
         .map_err(|e| {
             log::error!("failed to prepare client query: {}", e);
             e.to_string()
@@ -367,6 +372,8 @@ pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<Server
                     token_endpoint_auth_method: row.get(6)?,
                     registration: Registration::from_db(&registration),
                     id_token_signed_response_alg: row.get(8)?,
+                    jwks: row.get(9)?,
+                    jwks_uri: row.get(10)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -439,6 +446,27 @@ pub fn set_client_signing_alg(conn: &Connection, id: i64, alg: &str) -> Result<(
     Ok(())
 }
 
+/// Sets the public keys a client signs its assertions with: a JWKS, or a URL the server fetches
+/// one from. At most one of them; both empty removes the keys.
+pub fn set_client_keys(conn: &Connection, id: i64, jwks: &str, jwks_uri: &str) -> Result<(), String> {
+    let jwks = client_assertion::normalize_jwks(jwks)?;
+    let jwks_uri = match jwks_uri.trim() {
+        "" => String::new(),
+        uri => client_assertion::check_jwks_uri(uri, true)?.to_string(),
+    };
+    if !jwks.is_empty() && !jwks_uri.is_empty() {
+        return Err("Give either a JWKS or a JWKS URL, not both".to_string());
+    }
+    log::info!("set_client_keys: id={}, jwks={}, jwks_uri={}", id, !jwks.is_empty(), !jwks_uri.is_empty());
+    let changed = conn
+        .execute("UPDATE auth_server_clients SET jwks = ?1, jwks_uri = ?2 WHERE id = ?3", rusqlite::params![jwks, jwks_uri, id])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err(format!("There is no client with id {}", id));
+    }
+    Ok(())
+}
+
 /// Whether the server holds as many clients registered through `/register` as it keeps.
 /// Clients added in the app do not count. Check it under the same lock as the insert.
 pub fn dynamic_client_limit_reached(conn: &Connection, auth_server_id: i64) -> Result<bool, String> {
@@ -460,19 +488,20 @@ pub struct RegisteredClient {
     pub issued_at: i64,
 }
 
-/// Stores a client registered through `POST /register`. Public clients get no secret.
+/// Stores a client registered through `POST /register`. Public and `private_key_jwt` clients get no secret.
 pub fn add_dynamic_client(
     conn: &Connection,
     auth_server_id: i64,
     registration: &ClientRegistration,
 ) -> Result<RegisteredClient, String> {
     let client_id = random_alphanumeric(24);
-    let client_secret = (!registration.is_public()).then(|| random_alphanumeric(48));
+    let client_secret = registration.issues_secret().then(|| random_alphanumeric(48));
     let redirect_uris = serde_json::to_string(&registration.redirect_uris).map_err(|e| e.to_string())?;
+    let jwks = registration.jwks.as_ref().map(|jwks| jwks.to_string()).unwrap_or_default();
 
     conn.execute(
-        "INSERT INTO auth_server_clients (client_id, client_secret, auth_server_id, client_name, redirect_uris, token_endpoint_auth_method, registration, id_token_signed_response_alg)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO auth_server_clients (client_id, client_secret, auth_server_id, client_name, redirect_uris, token_endpoint_auth_method, registration, id_token_signed_response_alg, jwks, jwks_uri)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         rusqlite::params![
             client_id,
             client_secret.as_deref().unwrap_or(""),
@@ -482,6 +511,8 @@ pub fn add_dynamic_client(
             registration.token_endpoint_auth_method,
             Registration::Dynamic.as_db(),
             registration.id_token_signed_response_alg.as_deref().unwrap_or(""),
+            jwks,
+            registration.jwks_uri.as_deref().unwrap_or(""),
         ],
     )
     .map_err(|e| {
@@ -853,6 +884,8 @@ pub fn start(
         mcp_enabled: applied.mcp_enabled,
         introspection_enabled: applied.introspection_enabled,
         cimd_cache: Default::default(),
+        jwks_cache: Default::default(),
+        assertion_jtis: Default::default(),
         http: crate::cimd::http_client(),
         cimd_fetch: crate::cimd::FetchPolicy::new(&public_url, &applied.cimd_allowed_hosts),
         keys,
@@ -1364,6 +1397,8 @@ mod tests {
             token_endpoint_auth_method: method.to_string(),
             scope: None,
             id_token_signed_response_alg: None,
+            jwks: None,
+            jwks_uri: None,
         }
     }
 
