@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+
+## [0.2.0] - 2026-12-04
 - Name the problem when a 401 challenge's `resource_metadata` is not an absolute http(s) URL, instead of showing "builder error" [PR](https://github.com/ldaIas/oauth-diag-tool/pull/39)
 - Add a settings menu in the header with a light mode switch [PR](https://github.com/ldaIas/oauth-diag-tool/pull/41)
 - Shared client operations, redacted in-memory results and access tokens in the backend, as groundwork for an in-app MCP server [PR](https://github.com/ldaIas/oauth-diag-tool/pull/42)
