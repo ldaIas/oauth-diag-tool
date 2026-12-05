@@ -377,6 +377,27 @@ fn document_fetches_and_cache_hits_belong_to_the_request_that_needed_them() {
 }
 
 #[test]
+fn a_refused_document_fetch_is_an_entry_with_its_reason() {
+    run(
+        |ctx| async move {
+            let (ts, _) = own_server(&ctx, |state| state.cimd_fetch = crate::cimd::FetchPolicy::new("https://tunnel.example", &[])).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}/doc", listener.local_addr().unwrap().port());
+            let doc = test_support::doc_for(&url);
+            tokio::spawn(async move { axum::serve(listener, Router::new().route("/doc", get(move || async move { Json(doc) }))).await });
+            ts.authorize(&url, test_support::REDIRECT, &test_support::challenge()).await;
+            let view = settled(&ctx.request_log, |view| view.entries.len() == 2).await;
+            let kinds: Vec<EntryKind> = view.entries.iter().map(|entry| entry.kind).collect();
+            assert_eq!(kinds, [EntryKind::ServerRequest, EntryKind::DocumentFetch]);
+            let refused = &view.entries[1];
+            assert_eq!(refused.status, None);
+            assert!(refused.error.as_deref().is_some_and(|error| error.contains("public URL set")), "{refused:?}");
+        },
+        |_| {},
+    );
+}
+
+#[test]
 fn failures_are_entries() {
     run(
         |ctx| async move {

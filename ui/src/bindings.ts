@@ -588,6 +588,12 @@ export type ServerConfig_Deserialize = {
 	dcrEnabled: boolean,
 	/**  Allow `http://` client ID URLs on loopback hosts */
 	cimdAllowHttp: boolean,
+	/**
+	 *  Hosts, normalized by `cimd::normalize_allowed_hosts`, that a server with a public URL may
+	 *  fetch client metadata documents from even when they are on this computer or a private
+	 *  network. Without a public URL the list has no effect.
+	 */
+	cimdAllowedHosts: string[],
 	/**  Serve the `/mcp` endpoint and its protected resource metadata */
 	mcpEnabled: boolean,
 	/**  Origin clients reach the server through (a tunnel or proxy); empty when not set */
@@ -631,6 +637,12 @@ export type ServerConfig_Serialize = {
 	dcrEnabled: boolean,
 	/**  Allow `http://` client ID URLs on loopback hosts */
 	cimdAllowHttp: boolean,
+	/**
+	 *  Hosts, normalized by `cimd::normalize_allowed_hosts`, that a server with a public URL may
+	 *  fetch client metadata documents from even when they are on this computer or a private
+	 *  network. Without a public URL the list has no effect.
+	 */
+	cimdAllowedHosts: string[],
 	/**  Serve the `/mcp` endpoint and its protected resource metadata */
 	mcpEnabled: boolean,
 	/**  Origin clients reach the server through (a tunnel or proxy); empty when not set */
@@ -684,6 +696,8 @@ export type ServerSettingsInput = {
 	cimdEnabled: boolean,
 	dcrEnabled: boolean,
 	cimdAllowHttp: boolean,
+	/**  See `ServerConfig::cimd_allowed_hosts`; saved in normalized form */
+	cimdAllowedHosts: string[],
 	/**  Serve the `/mcp` endpoint and its protected resource metadata */
 	mcpEnabled: boolean,
 	/**  An http(s) origin that replaces `http://localhost:<port>` as the issuer; empty when not set */

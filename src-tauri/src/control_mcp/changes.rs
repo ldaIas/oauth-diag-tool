@@ -85,6 +85,7 @@ pub struct SettingsPatch {
     pub cimd_enabled: Option<bool>,
     pub dcr_enabled: Option<bool>,
     pub cimd_allow_http: Option<bool>,
+    pub cimd_allowed_hosts: Option<Vec<String>>,
     pub mcp_enabled: Option<bool>,
     pub public_url: Option<String>,
     pub oidc_enabled: Option<bool>,
@@ -337,6 +338,7 @@ fn plan_update_server(ctx: &AppContext, conn: &Connection, id: i64, patch: &Sett
     let differs = |old: &str, new: &str| old != new || !secrets::in_url(old).is_empty();
     let mut public_changed = false;
     let mut redirect_changed = false;
+    let mut hosts_changed = false;
     if let Some(url) = &patch.public_url {
         public_changed = differs(&saved.public_url, url);
         if public_changed {
@@ -350,6 +352,12 @@ fn plan_update_server(ctx: &AppContext, conn: &Connection, id: i64, patch: &Sett
             changes.push(url_line(&viewer, "Redirect URL override", &saved.redirect_url_override, url));
         }
         next.redirect_url_override = url.clone();
+    }
+    if let Some(hosts) = patch.cimd_allowed_hosts.as_ref().filter(|hosts| **hosts != saved.cimd_allowed_hosts) {
+        let list = |hosts: &[String]| if hosts.is_empty() { "none".to_string() } else { hosts.join(", ") };
+        changes.push(line("Allowed client ID hosts", list(&saved.cimd_allowed_hosts), list(hosts)));
+        hosts_changed = true;
+        next.cimd_allowed_hosts = hosts.clone();
     }
     for (label, field, value) in [
         ("Access token lifetime (seconds)", &mut next.access_token_expiry, patch.access_token_expiry),
@@ -391,6 +399,9 @@ fn plan_update_server(ctx: &AppContext, conn: &Connection, id: i64, patch: &Sett
     if redirect_changed && !next.redirect_url_override.is_empty() {
         reasons.push("The server would send its authorization codes to the redirect URL override.".to_string());
     }
+    if hosts_changed {
+        reasons.push("Hosts on this list can be fetched from when a client ID points to them, including services on this computer or the user's network, once the server has a public URL.".to_string());
+    }
     if exposed && !changes.is_empty() {
         reasons.push("This server has a public URL, so the change reaches people outside this computer.".to_string());
     }
@@ -401,6 +412,11 @@ fn plan_update_server(ctx: &AppContext, conn: &Connection, id: i64, patch: &Sett
             yes_no(next.user_based), yes_no(next.dcr_enabled), yes_no(next.cimd_enabled), yes_no(next.cimd_allow_http), yes_no(next.mcp_enabled),
             yes_no(next.oidc_enabled), yes_no(next.introspection_enabled),
         ));
+        notes.push(if next.cimd_allowed_hosts.is_empty() {
+            "No client ID hosts are allowed beyond public addresses.".to_string()
+        } else {
+            format!("Allowed client ID hosts: {}", next.cimd_allowed_hosts.join(", "))
+        });
         notes.push(if next.redirect_url_override.is_empty() {
             "No redirect URL override is set.".to_string()
         } else {

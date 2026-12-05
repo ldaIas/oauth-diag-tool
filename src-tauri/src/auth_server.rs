@@ -106,6 +106,10 @@ pub struct ServerConfig {
     pub dcr_enabled: bool,
     /// Allow `http://` client ID URLs on loopback hosts
     pub cimd_allow_http: bool,
+    /// Hosts, normalized by `cimd::normalize_allowed_hosts`, that a server with a public URL may
+    /// fetch client metadata documents from even when they are on this computer or a private
+    /// network. Without a public URL the list has no effect.
+    pub cimd_allowed_hosts: Vec<String>,
     /// Serve the `/mcp` endpoint and its protected resource metadata
     pub mcp_enabled: bool,
     /// Origin clients reach the server through (a tunnel or proxy); empty when not set
@@ -132,6 +136,7 @@ impl ServerConfig {
             cimd_enabled: self.cimd_enabled,
             dcr_enabled: self.dcr_enabled,
             cimd_allow_http: self.cimd_allow_http,
+            cimd_allowed_hosts: self.cimd_allowed_hosts.clone(),
             mcp_enabled: self.mcp_enabled,
             public_url: self.public_url.clone(),
             oidc_enabled: self.oidc_enabled,
@@ -153,6 +158,8 @@ pub struct ServerSettingsInput {
     pub cimd_enabled: bool,
     pub dcr_enabled: bool,
     pub cimd_allow_http: bool,
+    /// See `ServerConfig::cimd_allowed_hosts`; saved in normalized form
+    pub cimd_allowed_hosts: Vec<String>,
     /// Serve the `/mcp` endpoint and its protected resource metadata
     pub mcp_enabled: bool,
     /// An http(s) origin that replaces `http://localhost:<port>` as the issuer; empty when not set
@@ -267,7 +274,7 @@ pub fn create(conn: &Connection, config_name: &str, auth_server_url: &str, token
 pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<ServerConfig>, String> {
     log::info!("get_server_configs called");
     let mut stmt = conn
-        .prepare("SELECT id, config_name, auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url, oidc_enabled, rsa_signing, ml_dsa_signing, introspection_enabled FROM server_configs")
+        .prepare("SELECT id, config_name, auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url, oidc_enabled, rsa_signing, ml_dsa_signing, introspection_enabled, cimd_allowed_hosts FROM server_configs")
         .map_err(|e| {
             log::error!("failed to prepare query: {}", e);
             e.to_string()
@@ -302,6 +309,7 @@ pub fn get_all(conn: &Connection, running: &RunningServers) -> Result<Vec<Server
                 rsa_signing: row.get::<_, i64>(14)? != 0,
                 ml_dsa_signing: row.get::<_, i64>(15)? != 0,
                 introspection_enabled: row.get::<_, i64>(16)? != 0,
+                cimd_allowed_hosts: stored_hosts(&row.get::<_, String>(17)?),
                 signing_keys: Vec::new(),
             })
         })
@@ -703,17 +711,23 @@ pub(crate) fn advertised_token_url(token_url: &str, public_url: &str) -> String 
     }
 }
 
+/// The saved list. An unreadable value counts as an empty list, which allows less.
+fn stored_hosts(json: &str) -> Vec<String> {
+    serde_json::from_str(json).unwrap_or_default()
+}
+
 pub fn update_settings(conn: &Connection, id: i64, settings: &ServerSettingsInput) -> Result<(), String> {
     let redirect_url_override = settings.redirect_url_override.trim();
     validate_redirect_override(redirect_url_override)?;
     let public_url = normalize_public_url(&settings.public_url)?;
+    let allowed_hosts = cimd::normalize_allowed_hosts(&settings.cimd_allowed_hosts)?;
     validate_expiry("Access token expiry", settings.access_token_expiry)?;
     validate_expiry("Refresh token expiry", settings.refresh_token_expiry)?;
     if settings.oidc_enabled && !settings.rsa_signing && !settings.ml_dsa_signing {
         return Err("An OpenID Connect server needs at least one signing algorithm: turn on RS256 or ML-DSA-65".to_string());
     }
     log::info!(
-        "update_server_settings: id={}, redirect_override={}, access_expiry={}, refresh_expiry={}, user_based={}, cimd={}, dcr={}, cimd_allow_http={}, mcp={}, public_url={}, oidc={}, rsa={}, ml_dsa={}, introspection={}",
+        "update_server_settings: id={}, redirect_override={}, access_expiry={}, refresh_expiry={}, user_based={}, cimd={}, dcr={}, cimd_allow_http={}, mcp={}, public_url={}, oidc={}, rsa={}, ml_dsa={}, introspection={}, cimd_allowed_hosts={}",
         id,
         redirect_url_override,
         settings.access_token_expiry,
@@ -727,12 +741,13 @@ pub fn update_settings(conn: &Connection, id: i64, settings: &ServerSettingsInpu
         settings.oidc_enabled,
         settings.rsa_signing,
         settings.ml_dsa_signing,
-        settings.introspection_enabled
+        settings.introspection_enabled,
+        allowed_hosts.len()
     );
     conn.execute(
         "UPDATE server_configs SET redirect_url_override = ?1, access_token_expiry = ?2, refresh_token_expiry = ?3, user_based = ?4,
          cimd_enabled = ?5, dcr_enabled = ?6, cimd_allow_http = ?7, mcp_enabled = ?8, public_url = ?9,
-         oidc_enabled = ?10, rsa_signing = ?11, ml_dsa_signing = ?12, introspection_enabled = ?13 WHERE id = ?14",
+         oidc_enabled = ?10, rsa_signing = ?11, ml_dsa_signing = ?12, introspection_enabled = ?13, cimd_allowed_hosts = ?14 WHERE id = ?15",
         rusqlite::params![
             redirect_url_override,
             settings.access_token_expiry,
@@ -747,6 +762,7 @@ pub fn update_settings(conn: &Connection, id: i64, settings: &ServerSettingsInpu
             settings.rsa_signing as i64,
             settings.ml_dsa_signing as i64,
             settings.introspection_enabled as i64,
+            serde_json::to_string(&allowed_hosts).map_err(|e| e.to_string())?,
             id
         ],
     )
@@ -775,7 +791,7 @@ pub fn start(
 
     let (auth_server_url, token_url, applied) = conn
         .query_row(
-            "SELECT auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url, oidc_enabled, rsa_signing, ml_dsa_signing, introspection_enabled FROM server_configs WHERE id = ?1",
+            "SELECT auth_server_url, token_url, redirect_url_override, access_token_expiry, refresh_token_expiry, user_based, cimd_enabled, dcr_enabled, cimd_allow_http, mcp_enabled, public_url, oidc_enabled, rsa_signing, ml_dsa_signing, introspection_enabled, cimd_allowed_hosts FROM server_configs WHERE id = ?1",
             rusqlite::params![id],
             |row| {
                 let flag = |index: usize| row.get::<_, i64>(index).map(|value| value != 0);
@@ -796,6 +812,7 @@ pub fn start(
                         rsa_signing: flag(12)?,
                         ml_dsa_signing: flag(13)?,
                         introspection_enabled: flag(14)?,
+                        cimd_allowed_hosts: stored_hosts(&row.get::<_, String>(15)?),
                     },
                 ))
             },
@@ -837,6 +854,7 @@ pub fn start(
         introspection_enabled: applied.introspection_enabled,
         cimd_cache: Default::default(),
         http: crate::cimd::http_client(),
+        cimd_fetch: crate::cimd::FetchPolicy::new(&public_url, &applied.cimd_allowed_hosts),
         keys,
         app_handle,
         request_log: request_log.clone(),
@@ -999,6 +1017,7 @@ mod tests {
             cimd_enabled: true,
             dcr_enabled: true,
             cimd_allow_http: false,
+            cimd_allowed_hosts: Vec::new(),
             mcp_enabled: false,
             public_url: String::new(),
             oidc_enabled: false,
@@ -1114,6 +1133,56 @@ mod tests {
 
         update_settings(&conn, 1, &stored).unwrap();
         assert!(!get_all(&conn, &running).unwrap().remove(0).restart_required);
+    }
+
+    #[test]
+    fn allowed_client_id_hosts_are_saved_normalized() {
+        let conn = db::open_test_connection();
+        let running = test_runtime();
+        let id = server_with_id(&conn, &running);
+        assert!(get_all(&conn, &running).unwrap()[0].cimd_allowed_hosts.is_empty());
+
+        let mut input = settings("", 3600, 86400, false);
+        input.cimd_allowed_hosts = vec!["Intranet.Example".to_string(), "::1".to_string(), "intranet.example".to_string(), "10.0.0.5:8443".to_string()];
+        update_settings(&conn, id, &input).unwrap();
+        let config = &get_all(&conn, &running).unwrap()[0];
+        assert_eq!(config.cimd_allowed_hosts, ["intranet.example", "[::1]", "10.0.0.5:8443"]);
+        assert_eq!(config.settings().cimd_allowed_hosts, config.cimd_allowed_hosts);
+    }
+
+    #[test]
+    fn invalid_allowed_client_id_hosts_change_nothing() {
+        let conn = db::open_test_connection();
+        let running = test_runtime();
+        let id = server_with_id(&conn, &running);
+        for bad in [vec!["https://x.example".to_string()], vec!["*.example".to_string()], vec![String::new()], (0..33).map(|n| format!("h{n}.example")).collect()] {
+            let mut input = settings("", 7200, 86400, false);
+            input.cimd_allowed_hosts = bad;
+            assert!(update_settings(&conn, id, &input).is_err());
+        }
+        assert_eq!(get_all(&conn, &running).unwrap()[0].access_token_expiry, 3600);
+    }
+
+    #[test]
+    fn running_server_reports_allowed_client_id_hosts_it_has_not_applied() {
+        let conn = db::open_test_connection();
+        create(&conn, "server", "http://localhost:9500", "http://localhost:9500/token").unwrap();
+        let mut running = test_runtime();
+        let stored = get_all(&conn, &running).unwrap().remove(0).settings();
+        insert_running(&mut running, 1, 9500, stored.clone());
+
+        let listed = ServerSettingsInput { cimd_allowed_hosts: vec!["10.0.0.5".to_string()], ..stored.clone() };
+        update_settings(&conn, 1, &listed).unwrap();
+        assert!(get_all(&conn, &running).unwrap().remove(0).restart_required);
+
+        update_settings(&conn, 1, &stored).unwrap();
+        assert!(!get_all(&conn, &running).unwrap().remove(0).restart_required);
+    }
+
+    #[test]
+    fn an_unreadable_saved_list_allows_nothing() {
+        assert_eq!(stored_hosts("not json"), Vec::<String>::new());
+        assert_eq!(stored_hosts("[\"a.example\"]"), ["a.example"]);
     }
 
     #[test]

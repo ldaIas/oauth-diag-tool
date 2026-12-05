@@ -286,6 +286,11 @@ fn arguments_are_checked_strictly() {
         json!({ "refreshTokenExpirySeconds": 1.5 }),
         json!({ "accessTokenExpirySeconds": 999_999_999_999i64 }),
         json!({ "mcpEnabled": 1 }),
+        json!({ "allowedClientIdHosts": "10.0.0.5" }),
+        json!({ "allowedClientIdHosts": [5] }),
+        json!({ "allowedClientIdHosts": ["https://10.0.0.5/"] }),
+        json!({ "allowedClientIdHosts": ["*.corp.test"] }),
+        json!({ "allowedClientIdHosts": ["a.test/b"] }),
     ] {
         let mut args = bad.clone();
         args["serverId"] = 1.into();
@@ -679,6 +684,30 @@ fn server_settings_are_free_locally_and_need_approval_when_exposed() {
     assert_eq!(update(json!({ "publicUrl": "https://t.test", "mcpEnabled": true })), "done", "nothing differs");
     app.sql("UPDATE server_configs SET public_url = '', redirect_url_override = 'https://old.test/'");
     assert_eq!(update(json!({ "redirectUrlOverride": "" })), "done");
+}
+
+#[test]
+fn allowed_client_id_hosts_always_need_approval_and_are_saved_normalized() {
+    let app = App::full();
+    let (id, _) = app.server("s");
+    let update = |hosts: Value| {
+        let mut args = json!({ "serverId": id });
+        args["allowedClientIdHosts"] = hosts;
+        app.ok("update_server", args)["status"].as_str().unwrap().to_string()
+    };
+    assert_eq!(update(json!(["Intranet.Test", "10.0.0.5:8443"])), "waiting_for_approval", "not exposed yet, but the list takes effect with a public URL");
+    let prompt = app.prompt();
+    assert!(prompt.contains("intranet.test, 10.0.0.5:8443") && prompt.contains("Allowed client ID hosts"), "{prompt}");
+    let waiting = app.control.waiting_approvals()[0].id;
+    app.control.approve(waiting).unwrap();
+    let server = app.ok("list_servers", json!({}))["servers"][0].clone();
+    assert_eq!(server["allowedClientIdHosts"], json!(["intranet.test", "10.0.0.5:8443"]));
+
+    assert_eq!(update(json!(["10.0.0.5:8443", "INTRANET.test"])), "waiting_for_approval", "another order is another list");
+    app.deny_all();
+    assert_eq!(update(json!(["intranet.test", "10.0.0.5:8443"])), "done", "the same list changes nothing");
+    assert_eq!(update(json!([])), "waiting_for_approval", "emptying the list counts too");
+    app.deny_all();
 }
 
 #[test]

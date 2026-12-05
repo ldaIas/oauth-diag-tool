@@ -80,6 +80,8 @@ pub struct ServerState {
     pub cimd_cache: DocumentCache,
     /// Client used to fetch metadata documents; does not follow redirects
     pub http: reqwest::Client,
+    /// Which hosts documents may be fetched from; restricted when the server has a public URL
+    pub cimd_fetch: cimd::FetchPolicy,
     /// Tauri app handle for emitting events to the frontend; None where no UI exists (tests)
     pub app_handle: Option<AppHandle>,
     pub request_log: RequestLog,
@@ -562,20 +564,28 @@ async fn load_client_metadata(
     if limits::exceeds(client_id, limits::MAX_CLIENT_ID_CHARS) {
         return Err(limits::too_long("A client ID URL", limits::MAX_CLIENT_ID_CHARS));
     }
-    let client = net::Client::new(state.http.clone(), request_log::current_inbound());
+    let recorder = request_log::current_inbound();
+    let reveal = !state.cimd_fetch.is_restricted();
     if let Some(doc) = state.cimd_cache.get(client_id) {
-        client.recorder().cache_hit(client_id, &doc.to_string());
-        return cimd::validate_metadata(client_id, &doc, redirect_uri);
+        recorder.cache_hit(client_id, &doc.to_string());
+        return cimd::validate_metadata_as(client_id, &doc, redirect_uri, reveal);
     }
 
     let mut parsed: Option<ClientMetadata> = None;
-    let result = match cimd::fetch_document(&client, url).await {
-        Ok(fetched) => cimd::parse_metadata(client_id, &fetched.doc).and_then(|metadata| {
+    let fetched = match state.cimd_fetch.client(&state.http, url).await {
+        Ok(http) => cimd::fetch_document(&net::Client::new(http, recorder), url).await,
+        Err(refusal) => {
+            recorder.refused(url.as_str(), &refusal);
+            Err(refusal)
+        }
+    };
+    let result = match fetched {
+        Ok(fetched) => cimd::parse_metadata_as(client_id, &fetched.doc, reveal).and_then(|metadata| {
             // Cached before the redirect check: the document is fine even if this request is not.
             state.cimd_cache.put(client_id, fetched.doc, fetched.ttl);
             parsed = Some(metadata.clone());
             match redirect_uri {
-                Some(redirect_uri) => metadata.check_redirect_uri(redirect_uri).map(|()| metadata),
+                Some(redirect_uri) => metadata.check_redirect_uri_as(redirect_uri, reveal).map(|()| metadata),
                 None => Ok(metadata),
             }
         }),
@@ -2444,6 +2454,7 @@ pub(crate) mod tests {
                 introspection_enabled: true,
                 cimd_cache: DocumentCache::default(),
                 http: cimd::http_client(),
+                cimd_fetch: cimd::FetchPolicy::default(),
                 app_handle: None,
                 request_log: RequestLog::default(),
             }
@@ -2743,6 +2754,150 @@ pub(crate) mod tests {
         let (status, page) = ts.authorize(&client_id, REDIRECT, "").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(page.contains("code_challenge"), "{page}");
+    }
+
+    /// A server with a public URL whose list of allowed client ID hosts is `listed`.
+    async fn start_exposed(listed: &[&str], own_port: u16) -> TestServer {
+        let listed: Vec<String> = listed.iter().map(|host| host.to_string()).collect();
+        start(|s| s.cimd_fetch = cimd::FetchPolicy::new(PUBLIC_URL, &listed).with_own_port(own_port)).await
+    }
+
+    fn port_of(url: &str) -> u16 {
+        reqwest::Url::parse(url).unwrap().port().unwrap()
+    }
+
+    fn hits_of(hits: &Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_server_with_a_public_url_does_not_fetch_loopback_client_ids() {
+        let (client_id, hits) = serve_doc("/admin", |_| {}).await;
+        let ts = start_exposed(&[], 5757).await;
+
+        let (status, body) = ts.token(&[("grant_type", "client_credentials"), ("client_id", &client_id)]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"], "invalid_client");
+        assert!(body["error_description"].as_str().unwrap().contains("public URL set"), "{body}");
+
+        let (status, page) = ts.authorize(&client_id, REDIRECT, &challenge()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(page.contains("public URL set"), "{page}");
+
+        let introspection = ts
+            .http
+            .post(format!("{}/introspect", ts.base))
+            .form(&[("token", "x"), ("client_id", client_id.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(introspection.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(hits_of(&hits), 0, "nothing may reach the service behind the client ID");
+    }
+
+    #[tokio::test]
+    async fn without_a_public_url_loopback_client_ids_are_fetched_whatever_the_list_says() {
+        let (client_id, hits) = serve_doc("/c.json", |_| {}).await;
+        let ts = start(|s| s.cimd_fetch = cimd::FetchPolicy::new("", &[])).await;
+        let (status, page) = ts.authorize(&client_id, REDIRECT, &challenge()).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(hits_of(&hits), 1);
+
+        let (client_id, hits) = serve_doc("/c.json", |doc| doc["client_id"] = "INTERNAL-SECRET-123".into()).await;
+        let (_, body) = ts.token(&[("grant_type", "client_credentials"), ("client_id", &client_id)]).await;
+        assert!(body["error_description"].as_str().unwrap().contains("INTERNAL-SECRET-123"), "{body}");
+        assert_eq!(hits_of(&hits), 1);
+    }
+
+    #[tokio::test]
+    async fn the_apps_own_document_is_fetched_through_a_public_url() {
+        let (client_id, hits) = serve_doc("/client-metadata/1", |_| {}).await;
+        let ts = start_exposed(&[], port_of(&client_id)).await;
+        let (status, page) = ts.authorize(&client_id, REDIRECT, &challenge()).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(hits_of(&hits), 1);
+
+        // Another document on the same port is not the app's own.
+        let (other, hits) = serve_doc("/client-metadata/1/extra", |_| {}).await;
+        let ts = start_exposed(&[], port_of(&other)).await;
+        let (status, _) = ts.authorize(&other, REDIRECT, &challenge()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(hits_of(&hits), 0);
+    }
+
+    #[tokio::test]
+    async fn a_listed_host_is_fetched_through_a_public_url() {
+        let (client_id, hits) = serve_doc("/c.json", |_| {}).await;
+        let ts = start_exposed(&["127.0.0.1"], 5757).await;
+        let (status, page) = ts.authorize(&client_id, REDIRECT, &challenge()).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let (status, body) = ts.token(&[("grant_type", "client_credentials"), ("client_id", &client_id)]).await;
+        assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("unauthorized_client")), "{body}");
+        assert_eq!(hits_of(&hits), 1, "the second request is served from the cache");
+
+        // A listed port applies to that port only.
+        let (client_id, hits) = serve_doc("/c.json", |_| {}).await;
+        let listed = format!("127.0.0.1:{}", port_of(&client_id) + 1);
+        let ts = start_exposed(&[&listed], 5757).await;
+        let (status, _) = ts.authorize(&client_id, REDIRECT, &challenge()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let listed = format!("localhost:{}", port_of(&client_id));
+        let ts = start_exposed(&[&listed], 5757).await;
+        let (status, _) = ts.authorize(&client_id, REDIRECT, &challenge()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "the host is another name for the same address");
+        assert_eq!(hits_of(&hits), 0);
+    }
+
+    #[tokio::test]
+    async fn listed_link_local_and_metadata_hosts_are_still_refused() {
+        let ts = start_exposed(&["169.254.169.254", "metadata.test", "[fe80::1]"], 5757).await;
+        ts.state.cimd_fetch.resolver.fixed.lock().unwrap().insert("metadata.test".to_string(), vec!["169.254.169.254".parse().unwrap()]);
+        for client_id in ["https://169.254.169.254/latest/c.json", "https://metadata.test/c.json", "https://[fe80::1]/c.json"] {
+            let (status, body) = ts.token(&[("grant_type", "client_credentials"), ("client_id", client_id)]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{client_id}: {body}");
+            let message = body["error_description"].as_str().unwrap();
+            assert!(message.contains("never fetched") && message.contains("public URL set"), "{client_id}: {message}");
+            let (status, page) = ts.authorize(client_id, REDIRECT, &challenge()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(page.contains("never fetched"), "{client_id}: {page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_is_checked_where_it_resolves_to() {
+        let (mock, hits) = start_mock(vec![]).await;
+        let port = port_of(&mock);
+        let client_id = format!("https://rebind.test:{port}/c.json");
+        let ts = start_exposed(&[], 5757).await;
+        ts.state.cimd_fetch.resolver.fixed.lock().unwrap().insert("rebind.test".to_string(), vec!["127.0.0.1".parse().unwrap()]);
+        let (status, body) = ts.token(&[("grant_type", "client_credentials"), ("client_id", &client_id)]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(body["error_description"].as_str().unwrap().contains("this computer"), "{body}");
+        assert_eq!(hits_of(&hits), 0);
+
+        // Listed, the name is connected to at the checked address: the attempt fails in the
+        // TLS handshake against the plain http mock, not in the check.
+        let ts = start_exposed(&["rebind.test"], 5757).await;
+        ts.state.cimd_fetch.resolver.fixed.lock().unwrap().insert("rebind.test".to_string(), vec!["127.0.0.1".parse().unwrap()]);
+        let (_, body) = ts.token(&[("grant_type", "client_credentials"), ("client_id", &client_id)]).await;
+        let message = body["error_description"].as_str().unwrap();
+        assert!(message.contains("Fetching") || message.contains("Could not connect"), "{message}");
+        assert!(!message.contains("public URL set"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_server_with_a_public_url_does_not_repeat_what_a_listed_document_says() {
+        let (client_id, _) = serve_doc("/c.json", |doc| doc["client_id"] = "INTERNAL-SECRET-123".into()).await;
+        let ts = start_exposed(&["127.0.0.1"], 5757).await;
+        let (_, body) = ts.token(&[("grant_type", "client_credentials"), ("client_id", &client_id)]).await;
+        let message = body["error_description"].as_str().unwrap();
+        assert!(message.contains("does not equal the document URL") && !message.contains("INTERNAL-SECRET"), "{message}");
+        let (_, page) = ts.authorize(&client_id, REDIRECT, &challenge()).await;
+        assert!(!page.contains("INTERNAL-SECRET"), "{page}");
+
+        let (client_id, _) = serve_doc("/c.json", |doc| doc["redirect_uris"] = serde_json::json!(["http://internal.test/secret-path"])).await;
+        let (_, page) = ts.authorize(&client_id, REDIRECT, &challenge()).await;
+        assert!(page.contains("is not listed") && !page.contains("secret-path"), "{page}");
     }
 
     #[tokio::test]

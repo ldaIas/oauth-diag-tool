@@ -319,10 +319,18 @@ impl Recorder {
 
     /// A request that was refused before it could be made.
     pub fn refused(&self, url: &str, error: &str) {
-        if let Recorder::Flow(flow) = self {
-            let mut entry = flow.new_entry(EntryKind::ClientRequest, "", url);
-            entry.set_error(error);
-            flow.put(entry);
+        match self {
+            Recorder::Off => {}
+            Recorder::Flow(flow) => {
+                let mut entry = flow.new_entry(EntryKind::ClientRequest, "", url);
+                entry.set_error(error);
+                flow.put(entry);
+            }
+            Recorder::Inbound(children) => {
+                let mut entry = Entry::new(children.next_id(), EntryKind::DocumentFetch, "GET", url);
+                entry.set_error(error);
+                children.push(entry);
+            }
         }
     }
 

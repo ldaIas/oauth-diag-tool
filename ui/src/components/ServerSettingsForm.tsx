@@ -87,6 +87,22 @@ export function ServerSettingsForm({ edit, saved, changed, changedByTool, onRelo
         <span className="detail-label">Allow http client ID URLs on localhost</span>
         <HelpTip text={helpText("serverSettings.cimdAllowHttp")} />
       </label>
+      <div className="settings-field settings-checkbox-nested">
+        <FieldLabel className="detail-label" label="Allowed client ID hosts" help="serverSettings.cimdAllowedHosts" />
+        <textarea
+          className="form-input"
+          rows={3}
+          spellCheck={false}
+          disabled={!edit.cimdEnabled}
+          placeholder={"One host per line, such as intranet.example or 10.0.0.5:8443"}
+          value={edit.cimdAllowedHosts}
+          onChange={(e) => onEdit({ cimdAllowedHosts: e.target.value })}
+        />
+        {errors.allowedHosts !== undefined && <span className="form-error">{errors.allowedHosts}</span>}
+      </div>
+      <div className="settings-hint">
+        With a public URL set, client ID URLs on this computer or a private network are refused unless the host is listed here.
+      </div>
       <label className="settings-checkbox">
         <input type="checkbox" checked={edit.dcrEnabled} onChange={(e) => onEdit({ dcrEnabled: e.target.checked })} />
         <span className="detail-label">Dynamic client registration</span>

@@ -15,6 +15,7 @@ use super::operations::Operation;
 use super::settings::MIN_PORT;
 use super::tools::ToolError;
 use crate::auth_server::{normalize_public_url, MAX_TOKEN_EXPIRY_SECS};
+use crate::cimd::{normalize_allowed_hosts, MAX_ALLOWED_HOSTS};
 use crate::client_registration::{RegistrationMode, TokenAuthMethod};
 use crate::discovery::ResourceKind;
 
@@ -113,6 +114,12 @@ pub fn settings_properties() -> Value {
         "clientIdMetadataDocuments": flag("Accept client IDs that are URLs of a metadata document"),
         "dynamicClientRegistration": flag("Serve /register"),
         "allowHttpClientIdUrls": flag("Accept http client ID URLs on localhost"),
+        "allowedClientIdHosts": {
+            "type": "array",
+            "maxItems": MAX_ALLOWED_HOSTS,
+            "items": { "type": "string", "maxLength": 260 },
+            "description": "Host names or IP addresses, each with an optional :port, that a server with a public URL may fetch client ID metadata documents from even when they are on this computer or a private network; replaces the list. Link-local and metadata addresses are never fetched. No effect without a public URL"
+        },
         "mcpEnabled": flag("Serve the /mcp test endpoint"),
         "tokenIntrospection": flag("Serve /introspect (RFC 7662)"),
         "openidConnect": flag("Act as an OpenID Provider: discovery, /jwks, ID tokens and asymmetrically signed tokens; off signs with HS256"),
@@ -327,6 +334,17 @@ impl<'a> Args<'a> {
         normalize_public_url(&url).map(Some).map_err(ToolError::Arguments)
     }
 
+    fn allowed_hosts(&self) -> Result<Option<Vec<String>>, ToolError> {
+        let Some(value) = self.map.get("allowedClientIdHosts") else {
+            return Ok(None);
+        };
+        let hosts: Vec<String> = value
+            .as_array()
+            .and_then(|items| items.iter().map(|item| item.as_str().map(str::to_string)).collect())
+            .ok_or_else(|| ToolError::Arguments("allowedClientIdHosts must be a list of strings".to_string()))?;
+        normalize_allowed_hosts(&hosts).map(Some).map_err(ToolError::Arguments)
+    }
+
     pub fn server_update(&self) -> Result<Change, ToolError> {
         let id = self.required_id("serverId")?;
         let seconds = |name: &str| match self.map.get(name) {
@@ -344,6 +362,7 @@ impl<'a> Args<'a> {
             cimd_enabled: self.flag("clientIdMetadataDocuments")?,
             dcr_enabled: self.flag("dynamicClientRegistration")?,
             cimd_allow_http: self.flag("allowHttpClientIdUrls")?,
+            cimd_allowed_hosts: self.allowed_hosts()?,
             mcp_enabled: self.flag("mcpEnabled")?,
             public_url: self.public_url()?,
             oidc_enabled: self.flag("openidConnect")?,

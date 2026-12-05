@@ -199,7 +199,7 @@ const WRITE_TOOLS: &[WriteTool] = &[
         name: "update_server",
         title: "Change a local OAuth server's settings",
         description: "Changes the given settings and keeps the others. They apply the next time the server starts (see \
-                      restartRequired). Setting publicUrl or redirectUrlOverride, and any change to a server with a public \
+                      restartRequired). Setting publicUrl, redirectUrlOverride or allowedClientIdHosts, and any change to a server with a public \
                       URL, waits for the user's approval.",
         properties: arguments::settings_properties,
         required: &["serverId"],

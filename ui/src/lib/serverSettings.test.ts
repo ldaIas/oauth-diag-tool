@@ -4,7 +4,10 @@
 import { describe, expect, test } from "vitest";
 import type { ServerConfig } from "../bindings";
 import {
+  normalizeAllowedHost,
+  normalizeAllowedHosts,
   normalizePublicUrl,
+  parseAllowedHosts,
   parseIntOr,
   settingsChanged,
   settingsEditFor,
@@ -31,6 +34,7 @@ const edit: SettingsEdit = {
   cimdEnabled: true,
   dcrEnabled: false,
   cimdAllowHttp: true,
+  cimdAllowedHosts: "",
   mcpEnabled: true,
   publicUrl: "",
   oidcEnabled: true,
@@ -49,6 +53,7 @@ describe("toServerSettings", () => {
       cimdEnabled: true,
       dcrEnabled: false,
       cimdAllowHttp: true,
+      cimdAllowedHosts: [],
       mcpEnabled: true,
       publicUrl: "",
       oidcEnabled: true,
@@ -67,6 +72,7 @@ describe("toServerSettings", () => {
       cimdEnabled: true,
       dcrEnabled: false,
       cimdAllowHttp: true,
+      cimdAllowedHosts: [],
       mcpEnabled: true,
       publicUrl: "",
       oidcEnabled: true,
@@ -87,12 +93,13 @@ describe("settingsEditFor", () => {
       cimdEnabled: false,
       dcrEnabled: true,
       cimdAllowHttp: true,
+      cimdAllowedHosts: [],
       mcpEnabled: true,
       publicUrl: "https://tunnel.example",
       oidcEnabled: false,
       rsaSigning: true,
       mlDsaSigning: false,
-    } as ServerConfig;
+    } as unknown as ServerConfig;
     expect(settingsEditFor(server)).toEqual({
       redirectUrlOverride: "http://x/cb",
       accessTokenExpiry: "10",
@@ -101,6 +108,7 @@ describe("settingsEditFor", () => {
       cimdEnabled: false,
       dcrEnabled: true,
       cimdAllowHttp: true,
+      cimdAllowedHosts: "",
       mcpEnabled: true,
       publicUrl: "https://tunnel.example",
       oidcEnabled: false,
@@ -166,7 +174,7 @@ describe("validateSettings", () => {
 });
 
 describe("settingsChanged", () => {
-  const server = { ...edit, accessTokenExpiry: 60, refreshTokenExpiry: 120 } as unknown as ServerConfig;
+  const server = { ...edit, accessTokenExpiry: 60, refreshTokenExpiry: 120, cimdAllowedHosts: [] } as unknown as ServerConfig;
 
   test("is false for the saved values and equivalent spellings", () => {
     expect(settingsChanged(edit, server)).toBe(false);
@@ -186,5 +194,76 @@ describe("settingsChanged", () => {
     const saved = { ...server, publicUrl: "https://tunnel.example" } as ServerConfig;
     expect(settingsChanged({ ...edit, publicUrl: " HTTPS://tunnel.example/ " }, saved)).toBe(false);
     expect(toServerSettings({ ...edit, publicUrl: " HTTPS://tunnel.example/ " }).publicUrl).toBe("https://tunnel.example");
+  });
+});
+
+describe("allowed client ID hosts", () => {
+  test("entries are separated by lines, commas or spaces", () => {
+    expect(parseAllowedHosts("a.test\nb.test, c.test  d.test\n\n")).toEqual(["a.test", "b.test", "c.test", "d.test"]);
+    expect(parseAllowedHosts("  \n ")).toEqual([]);
+  });
+
+  test("hosts are normalized the way the backend stores them", () => {
+    for (const [entry, expected] of [
+      ["intranet.example", "intranet.example"],
+      ["  Intranet.Example ", "intranet.example"],
+      ["intranet.example.", "intranet.example"],
+      ["10.0.0.5:8443", "10.0.0.5:8443"],
+      ["localhost:3000", "localhost:3000"],
+      ["::1", "[::1]"],
+      ["[::1]", "[::1]"],
+      ["[::1]:3000", "[::1]:3000"],
+      ["FD00::A", "[fd00::a]"],
+      ["0x7f.1", "127.0.0.1"],
+    ] as const) {
+      expect(normalizeAllowedHost(entry), entry).toBe(expected);
+    }
+  });
+
+  test("anything but a host name or address with an optional port is refused", () => {
+    for (const entry of [
+      "",
+      "https://intranet.example",
+      "intranet.example/path",
+      "user@intranet.example",
+      "*.example",
+      "intranet.example:",
+      "intranet.example:0",
+      "intranet.example:65536",
+      "intranet.example:80a",
+      "[::1",
+      "[::1]x",
+      "bücher.example",
+      "a".repeat(261),
+    ]) {
+      expect(normalizeAllowedHost(entry), entry).toBeNull();
+    }
+  });
+
+  test("the list drops duplicates", () => {
+    expect(normalizeAllowedHosts("A.test\na.test ::1 [::1]")).toEqual(["a.test", "[::1]"]);
+  });
+
+  test("a draft with a bad entry or too many entries is invalid", () => {
+    expect(validateSettings({ ...edit, cimdAllowedHosts: "ok.test\nhttps://bad.test" }).allowedHosts).toContain("https://bad.test");
+    expect(validateSettings({ ...edit, cimdAllowedHosts: "ok.test\n10.0.0.5" }).allowedHosts).toBeUndefined();
+    const many = Array.from({ length: 33 }, (_, n) => `h${n}.test`).join("\n");
+    expect(validateSettings({ ...edit, cimdAllowedHosts: many }).allowedHosts).toContain("at most 32");
+  });
+
+  const server = { ...edit, accessTokenExpiry: 60, refreshTokenExpiry: 120, cimdAllowedHosts: ["intranet.test", "10.0.0.5:8443"] } as unknown as ServerConfig;
+
+  test("the saved list round-trips through the draft", () => {
+    const draft = settingsEditFor(server);
+    expect(draft.cimdAllowedHosts).toBe("intranet.test\n10.0.0.5:8443");
+    expect(toServerSettings(draft).cimdAllowedHosts).toEqual(["intranet.test", "10.0.0.5:8443"]);
+    expect(settingsChanged(draft, server)).toBe(false);
+  });
+
+  test("another spelling of the same list is not a change, another host is", () => {
+    const draft = settingsEditFor(server);
+    expect(settingsChanged({ ...draft, cimdAllowedHosts: "INTRANET.test, 10.0.0.5:8443" }, server)).toBe(false);
+    expect(settingsChanged({ ...draft, cimdAllowedHosts: "intranet.test" }, server)).toBe(true);
+    expect(settingsChanged({ ...draft, cimdAllowedHosts: "10.0.0.5:8443\nintranet.test" }, server)).toBe(true);
   });
 });

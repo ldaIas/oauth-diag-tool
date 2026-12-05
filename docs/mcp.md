@@ -90,7 +90,7 @@ Changes that wait:
 - Sending a saved secret or token to a new URL, or sending it where it was held back before. An AI tool can avoid the wait by clearing the saved values.
 - Changing the URLs or grant type of a configuration you sign in with, if you made or edited it.
 - Copying a local server's client secret into a configuration with URLs outside that server.
-- Setting a server's public URL or redirect URL override, changing anything on a server that has a public URL (rotating its keys included), and starting a server so that its public URL becomes reachable.
+- Setting a server's public URL, redirect URL override or allowed client ID hosts, changing anything on a server that has a public URL (rotating its keys included), and starting a server so that its public URL becomes reachable.
 - Creating a server on a port that your saved configurations already send requests to.
 
 Logins and tests that wait:

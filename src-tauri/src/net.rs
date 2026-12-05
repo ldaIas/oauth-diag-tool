@@ -105,10 +105,6 @@ impl Client {
         Self { inner, recorder }
     }
 
-    pub fn recorder(&self) -> &Recorder {
-        &self.recorder
-    }
-
     pub async fn send(&self, build: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder) -> Result<Response, reqwest::Error> {
         self.send_for(None, build).await
     }
@@ -371,7 +367,7 @@ pub struct Resolver {
 }
 
 impl Resolver {
-    async fn lookup(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+    pub(crate) async fn lookup(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
         #[cfg(test)]
         {
             let fixed = self.fixed.lock().unwrap().get(host).cloned();

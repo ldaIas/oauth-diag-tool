@@ -13,6 +13,8 @@ export interface SettingsEdit {
   cimdEnabled: boolean;
   dcrEnabled: boolean;
   cimdAllowHttp: boolean;
+  /** One host per line (commas and spaces also separate); see `normalizeAllowedHost`. */
+  cimdAllowedHosts: string;
   mcpEnabled: boolean;
   publicUrl: string;
   oidcEnabled: boolean;
@@ -33,6 +35,7 @@ export interface SettingsErrors {
   redirectUrlOverride?: string;
   accessTokenExpiry?: string;
   refreshTokenExpiry?: string;
+  allowedHosts?: string;
   signing?: string;
 }
 
@@ -71,6 +74,96 @@ export function normalizePublicUrl(raw: string): string | null {
   }
 }
 
+/** Mirrors the backend limits. */
+const MAX_ALLOWED_HOSTS = 32;
+const MAX_ALLOWED_HOST_LENGTH = 260;
+
+/** The entries of the allowed hosts text, as typed: separated by lines, commas or spaces. */
+export function parseAllowedHosts(raw: string): string[] {
+  return raw.split(/[\s,]+/).filter((entry) => entry !== "");
+}
+
+/**
+ * An allowed client ID host as the backend stores it: a lowercase host name or IP address,
+ * IPv6 in brackets, with an optional ":port". Null for anything else, such as a scheme, path,
+ * wildcard or non-ASCII name.
+ */
+export function normalizeAllowedHost(entry: string): string | null {
+  const raw = entry.trim().toLowerCase();
+  if (raw === "" || raw.length > MAX_ALLOWED_HOST_LENGTH || !/^[a-z0-9._:[\]-]+$/.test(raw)) {
+    return null;
+  }
+  const parsePort = (text: string): number | null => {
+    const port = /^\d+$/.test(text) ? Number(text) : 0;
+    return port >= 1 && port <= 65535 ? port : null;
+  };
+  let host: string;
+  let port: number | null = null;
+  if (raw.startsWith("[")) {
+    const close = raw.indexOf("]");
+    if (close < 0) {
+      return null;
+    }
+    host = raw.slice(0, close + 1);
+    const after = raw.slice(close + 1);
+    if (after !== "") {
+      port = after.startsWith(":") ? parsePort(after.slice(1)) : null;
+      if (port === null) {
+        return null;
+      }
+    }
+  } else {
+    const colons = raw.split(":").length - 1;
+    if (colons === 0) {
+      host = raw;
+    } else if (colons === 1) {
+      const [name = "", text = ""] = raw.split(":");
+      host = name;
+      port = parsePort(text);
+      if (port === null) {
+        return null;
+      }
+    } else {
+      host = `[${raw}]`;
+    }
+  }
+  let canonical: string;
+  try {
+    const url = new URL(`http://${host}/`);
+    if (url.port !== "" || url.pathname !== "/") {
+      return null;
+    }
+    canonical = url.hostname.replace(/\.$/, "");
+  } catch {
+    return null;
+  }
+  if (canonical === "") {
+    return null;
+  }
+  return port === null ? canonical : `${canonical}:${port}`;
+}
+
+/** The normalized list with duplicates dropped; entries that do not normalize stay as typed. */
+export function normalizeAllowedHosts(raw: string): string[] {
+  const hosts: string[] = [];
+  for (const entry of parseAllowedHosts(raw)) {
+    const host = normalizeAllowedHost(entry) ?? entry;
+    if (!hosts.includes(host)) {
+      hosts.push(host);
+    }
+  }
+  return hosts;
+}
+
+function allowedHostsError(raw: string): string | undefined {
+  const entries = parseAllowedHosts(raw);
+  const bad = entries.find((entry) => normalizeAllowedHost(entry) === null);
+  if (bad !== undefined) {
+    return `"${bad.slice(0, 40)}" is not a host name or IP address with an optional port; no schemes, paths or wildcards`;
+  }
+  return normalizeAllowedHosts(raw).length > MAX_ALLOWED_HOSTS ? `List at most ${MAX_ALLOWED_HOSTS} hosts` : undefined;
+}
+
 export function validateSettings(edit: SettingsEdit): SettingsErrors {
   const errors: SettingsErrors = {};
   if (normalizePublicUrl(edit.publicUrl) === null) {
@@ -86,6 +179,10 @@ export function validateSettings(edit: SettingsEdit): SettingsErrors {
   const refresh = expiryError(edit.refreshTokenExpiry);
   if (refresh !== undefined) {
     errors.refreshTokenExpiry = refresh;
+  }
+  const hosts = allowedHostsError(edit.cimdAllowedHosts);
+  if (hosts !== undefined) {
+    errors.allowedHosts = hosts;
   }
   if (edit.oidcEnabled && !edit.rsaSigning && !edit.mlDsaSigning) {
     errors.signing = "Turn on at least one signing algorithm";
@@ -108,6 +205,7 @@ export function settingsChanged(edit: SettingsEdit, server: ServerConfig): boole
     edit.cimdEnabled !== saved.cimdEnabled ||
     edit.dcrEnabled !== saved.dcrEnabled ||
     edit.cimdAllowHttp !== saved.cimdAllowHttp ||
+    normalizeAllowedHosts(edit.cimdAllowedHosts).join("\n") !== normalizeAllowedHosts(saved.cimdAllowedHosts).join("\n") ||
     edit.mcpEnabled !== saved.mcpEnabled ||
     edit.oidcEnabled !== saved.oidcEnabled ||
     edit.rsaSigning !== saved.rsaSigning ||
@@ -126,6 +224,7 @@ export function settingsEditFor(server: ServerConfig): SettingsEdit {
     cimdEnabled: server.cimdEnabled,
     dcrEnabled: server.dcrEnabled,
     cimdAllowHttp: server.cimdAllowHttp,
+    cimdAllowedHosts: server.cimdAllowedHosts.join("\n"),
     mcpEnabled: server.mcpEnabled,
     publicUrl: server.publicUrl,
     oidcEnabled: server.oidcEnabled,
@@ -144,6 +243,7 @@ export function toServerSettings(edit: SettingsEdit): ServerSettings {
     cimdEnabled: edit.cimdEnabled,
     dcrEnabled: edit.dcrEnabled,
     cimdAllowHttp: edit.cimdAllowHttp,
+    cimdAllowedHosts: normalizeAllowedHosts(edit.cimdAllowedHosts),
     mcpEnabled: edit.mcpEnabled,
     publicUrl: normalizePublicUrl(edit.publicUrl) ?? edit.publicUrl.trim(),
     oidcEnabled: edit.oidcEnabled,
