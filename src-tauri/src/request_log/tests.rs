@@ -171,7 +171,7 @@ fn approving(ctx: &mut AppContext) {
             let start = start.to_string();
             tokio::spawn(async move {
                 let page = reqwest::get(start.replace("localhost", "127.0.0.1")).await.unwrap().text().await.unwrap();
-                let url = page.split("window.location.href = '").nth(1).unwrap().split('\'').next().unwrap().to_string();
+                let url = page.split("<a id=\"continue\" href=\"").nth(1).unwrap().split('"').next().unwrap().replace("&amp;", "&");
                 reqwest::get(&url).await.unwrap();
                 let mut form: Vec<(String, String)> = reqwest::Url::parse(&url).unwrap().query_pairs().into_owned().collect();
                 form.push(("action".into(), "approve".into()));

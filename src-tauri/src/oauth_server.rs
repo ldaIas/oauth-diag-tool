@@ -1521,7 +1521,7 @@ fn introspect_refresh_token(state: &ServerState, token: &str, now: i64) -> Optio
     })
 }
 
-fn html_escape(s: &str) -> String {
+pub(crate) fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

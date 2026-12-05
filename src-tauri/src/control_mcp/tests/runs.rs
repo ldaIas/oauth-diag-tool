@@ -114,8 +114,14 @@ fn fetch(method: &str, url: &Url, body: &str) -> Reply {
 /// The address the start page sends the browser to.
 fn authorization_url(start: &str) -> Url {
     let page = fetch("GET", &Url::parse(start).unwrap(), "").body;
-    let (_, rest) = page.split_once("location.href = '").unwrap();
-    Url::parse(rest.split_once('\'').unwrap().0).unwrap()
+    Url::parse(&continue_link(&page)).unwrap()
+}
+
+/// The address in the start page's link, the way a browser reads the attribute.
+fn continue_link(page: &str) -> String {
+    let (_, rest) = page.split_once("<a id=\"continue\" href=\"").unwrap();
+    let escaped = rest.split_once('"').unwrap().0;
+    escaped.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 fn query(url: &Url, name: &str) -> String {
@@ -306,6 +312,50 @@ fn bad_arguments_are_refused() {
     }
     app.error("cancel_login", json!({ "runId": 5 }));
     assert!(app.control.waiting_approvals().is_empty());
+}
+
+#[test]
+fn a_full_login_goes_through_the_locked_down_start_page() {
+    let seen: Arc<Mutex<Vec<Reply>>> = Arc::default();
+    let record = seen.clone();
+    let consenting = consenting_browser();
+    let browser: BrowserOpener = Arc::new(move |start| {
+        // The opener runs on the runtime that serves the page, so the fetch needs its own thread.
+        let (record, start_url) = (record.clone(), start.to_string());
+        std::thread::spawn(move || record.lock().unwrap().push(fetch("GET", &Url::parse(&start_url).unwrap(), "")));
+        consenting(start)
+    });
+    let app = app(browser);
+    let port = free_port();
+    let server = app.ok("create_server", json!({ "name": "idp", "port": port }))["serverId"].clone();
+    let client = app.ok("add_server_client", json!({ "serverId": server }))["serverClientId"].clone();
+    app.ok("start_server", json!({ "serverId": server }));
+    let fields = json!({ "name": "pair", "useServerClientId": client, "grantType": "authorization_code", "scopes": "read" });
+    let id = app.ok("create_client_config", fields)["configId"].as_i64().unwrap();
+
+    let run = app.approve(&app.run("start_login", id));
+    let done = app.until(&run, "done");
+    assert_eq!(done["result"]["succeeded"], true, "{done}");
+    assert!(app.ctx.access_tokens.get(id).is_some());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while seen.lock().unwrap().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pages = seen.lock().unwrap();
+    assert_eq!(pages.len(), 1);
+    let page = &pages[0];
+    assert_eq!(page.status, 200);
+    let policy = page.head.lines().find_map(|line| line.strip_prefix("content-security-policy: ")).unwrap();
+    assert!(policy.starts_with("default-src 'none'") && !policy.contains("unsafe-inline"), "{policy}");
+    let nonce = policy.split("'nonce-").nth(1).unwrap().split('\'').next().unwrap();
+    assert!(nonce.len() >= 32);
+    assert_eq!(page.body.matches("<script").count(), 1);
+    assert!(page.body.contains(&format!("<script nonce=\"{nonce}\">")));
+    assert!(!page.body.contains("location.href = '"));
+    let target = Url::parse(&continue_link(&page.body)).unwrap();
+    assert_eq!((target.port(), target.path()), (Some(port), "/authorize"));
+    assert_eq!(query(&target, "client_id").len(), 24);
 }
 
 #[test]

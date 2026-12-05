@@ -24,6 +24,7 @@ use crate::client_registration::{
     self, ClientCredentials, CredentialStyle, RegistrationMode, TokenAuthMethod,
 };
 use crate::net::{self, Net, Redirects};
+use crate::oauth_server::html_escape;
 use crate::request_log::{self, BrowserEnding, CallbackProblem, FlowHandle};
 
 pub const CALLBACK_PORT: u16 = 5757;
@@ -724,6 +725,15 @@ fn generate_pkce() -> (String, String) {
     (code_verifier, code_challenge)
 }
 
+/// Browsers run `javascript:` and similar URLs instead of opening them, so only web addresses
+/// may be used for a login.
+fn check_web_scheme(raw: &str) -> Result<(), String> {
+    match reqwest::Url::parse(raw) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(()),
+        _ => Err("The authorization URL must be an absolute http or https URL".to_string()),
+    }
+}
+
 /// Whether an authorization URL an AI tool brought up can be opened: absolute http(s), with a
 /// host and no credentials, and only characters that URLs are made of.
 pub fn check_authorization_url(raw: &str) -> Result<(), String> {
@@ -824,6 +834,8 @@ pub async fn authorize_code_flow(
     };
     if started_by == StartedBy::Tool {
         check_authorization_url(&auth_url)?;
+    } else {
+        check_web_scheme(&auth_url)?;
     }
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -950,24 +962,32 @@ async fn client_metadata_handler(
     }
 }
 
-async fn trampoline_handler(
-    AxumState(state): AxumState<CallbackState>,
-) -> Html<String> {
-    let auth_url = &state.auth_url;
-    Html(format!(
+/// The authorization URL can come from a remote server's metadata, so it only ever appears as
+/// an escaped attribute, and the policy blocks any script but the page's own.
+async fn trampoline_handler(AxumState(state): AxumState<CallbackState>) -> Response {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let policy = format!("default-src 'none'; script-src 'nonce-{nonce}'; base-uri 'none'; frame-ancestors 'none'");
+    let page = start_page(&state.auth_url, &nonce);
+    ([(header::CONTENT_SECURITY_POLICY, policy)], Html(page)).into_response()
+}
+
+fn start_page(auth_url: &str, nonce: &str) -> String {
+    let auth_url = html_escape(auth_url);
+    format!(
         r#"<!DOCTYPE html>
 <html>
-<head><title>Starting OAuth flow...</title></head>
+<head><meta charset="utf-8"><title>Starting OAuth flow...</title></head>
 <body>
 <p>Opening authorization flow...</p>
-<script>
+<p><a id="continue" href="{auth_url}">Continue</a></p>
+<script nonce="{nonce}">
 setTimeout(() => {{
-    window.location.href = '{auth_url}';
+    window.location.href = document.getElementById('continue').href;
 }}, 400);
 </script>
 </body>
 </html>"#
-    ))
+    )
 }
 
 async fn callback_handler(
@@ -1769,11 +1789,19 @@ mod tests {
     }
 
     async fn serve_callback_router(client_document: Option<LocalDocument>) -> String {
+        serve_listener(String::new(), client_document).await
+    }
+
+    async fn serve_login(auth_url: String) -> String {
+        serve_listener(auth_url, None).await
+    }
+
+    async fn serve_listener(auth_url: String, client_document: Option<LocalDocument>) -> String {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let router = callback_router(CallbackState {
             tx: Arc::new(Mutex::new(Some(tx))),
             expected_state: None,
-            auth_url: String::new(),
+            auth_url,
             client_document,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1930,6 +1958,69 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(free);
+    }
+
+    const HOSTILE_URLS: [&str; 7] = [
+        "https://idp.test/a'+alert(1)+'",
+        "https://idp.test/\"><script>alert(1)</script>",
+        "https://idp.test/</script><script>alert(1)</script>",
+        "https://idp.test/a\u{2028}b\u{2029}c\\'\\\\",
+        "https://idp.test/\"onmouseover=\"alert(1)",
+        "https://idp.test/?a=1&b=<img src=x onerror=alert(1)>",
+        "javascript:alert(1)//",
+    ];
+
+    #[test]
+    fn the_start_page_holds_the_url_only_as_an_escaped_attribute() {
+        for url in HOSTILE_URLS {
+            let page = start_page(url, "N0NCE");
+            assert!(page.contains(&format!("href=\"{}\"", html_escape(url))), "{url}");
+            assert_eq!(page.matches("<script").count(), 1, "{url}");
+            assert_eq!(page.matches("</script>").count(), 1, "{url}");
+            assert!(page.contains("<script nonce=\"N0NCE\">"));
+            assert!(!page.contains("<img"), "{url}");
+            // Nothing from the URL reaches the script.
+            let script = page.split("<script").nth(1).unwrap().split("</script>").next().unwrap();
+            assert!(!script.contains("idp.test") && !script.contains("alert"), "{url}");
+            // Nothing can end the attribute early.
+            let attribute = page.split("href=\"").nth(1).unwrap().split('"').next().unwrap();
+            assert_eq!(attribute, html_escape(url), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_start_response_carries_a_policy_with_a_new_nonce_each_time() {
+        let base = serve_login(HOSTILE_URLS[2].to_string()).await;
+        let mut nonces = Vec::new();
+        for _ in 0..2 {
+            let response = reqwest::get(format!("{base}/start")).await.unwrap();
+            let policy = response.headers()["content-security-policy"].to_str().unwrap().to_string();
+            assert!(policy.starts_with("default-src 'none'") && !policy.contains("unsafe-inline"), "{policy}");
+            assert!(policy.contains("base-uri 'none'") && policy.contains("frame-ancestors 'none'"), "{policy}");
+            let nonce = policy.split("'nonce-").nth(1).unwrap().split('\'').next().unwrap().to_string();
+            let page = response.text().await.unwrap();
+            assert!(page.contains(&format!("<script nonce=\"{nonce}\">")));
+            assert_eq!(page.matches("<script").count(), 1);
+            nonces.push(nonce);
+        }
+        assert_ne!(nonces[0], nonces[1]);
+    }
+
+    #[tokio::test]
+    async fn a_login_a_user_starts_opens_no_browser_for_a_script_address() {
+        for address in ["javascript:alert(1)//", " javascript:alert(1)", "data:text/html,x", "file:///etc/hosts", "/authorize", ""] {
+            let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = opened.clone();
+            let settings = settings(move |_| seen.store(true, std::sync::atomic::Ordering::SeqCst));
+            let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+            let mut config = login_config("http://127.0.0.1:1");
+            config.authorization_url = address.to_string();
+            let net = Net::default();
+            let login = Login { net: &net, settings: &settings, started_by: StartedBy::User, cancelled, on_phase: &|_| {} };
+            let error = authorize_code_flow(config, login, &mut Vec::new()).await.unwrap_err();
+            assert!(error.message().contains("http or https"), "{address:?}: {}", error.message());
+            assert!(!opened.load(std::sync::atomic::Ordering::SeqCst), "{address:?}");
+        }
     }
 
     #[tokio::test]
