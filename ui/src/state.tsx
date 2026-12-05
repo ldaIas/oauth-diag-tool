@@ -4,6 +4,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createApi, type Api } from "./api";
 import { events, type ResourceAccessInfo_Serialize, type ServerConfig } from "./bindings";
+import { debounced, RELOAD_DELAY_MS, RELOAD_MAX_WAIT_MS } from "./lib/debounce";
 import { keepServers, recordMetadataFetch, type ClientMetadataFetch } from "./lib/serverEvents";
 import { reloadDelayMs, type WaitingApproval } from "./lib/approvals";
 import { NO_TOOL_CHANGES, recordToolChange, type ToolChanges } from "./lib/toolChanges";
@@ -125,11 +126,16 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    return listenTo("server-clients-changed", events.serverClientsChanged, () => void api.loadServerConfigs(), setLastError);
-  }, [api]);
-
-  useEffect(() => {
-    return listenTo("server-users-changed", events.serverUsersChanged, () => void api.loadServerConfigs(), setLastError);
+    // Anyone who can reach a server can register clients and users, so the reload for a burst of
+    // them is one reload.
+    const reload = debounced(() => void api.loadServerConfigs(), RELOAD_DELAY_MS, RELOAD_MAX_WAIT_MS);
+    const stopClients = listenTo("server-clients-changed", events.serverClientsChanged, reload.call, setLastError);
+    const stopUsers = listenTo("server-users-changed", events.serverUsersChanged, reload.call, setLastError);
+    return () => {
+      stopClients();
+      stopUsers();
+      reload.cancel();
+    };
   }, [api]);
 
   const reloadApprovals = useCallback(async () => {

@@ -7,6 +7,8 @@
 
 use serde_json::Value;
 
+use crate::limits;
+
 pub const AUTH_METHOD_NONE: &str = "none";
 pub const AUTH_METHOD_POST: &str = "client_secret_post";
 pub const AUTH_METHOD_BASIC: &str = "client_secret_basic";
@@ -110,6 +112,16 @@ pub fn validate_registration(body: &Value) -> Result<ClientRegistration, Registr
             "redirect_uris is required and must not be empty for the authorization_code grant",
         ));
     }
+    if redirect_uris.len() > limits::MAX_REDIRECT_URIS {
+        return Err(invalid_redirect_uri(format!(
+            "redirect_uris has {} entries; this server accepts at most {}",
+            redirect_uris.len(),
+            limits::MAX_REDIRECT_URIS
+        )));
+    }
+    if redirect_uris.iter().any(|uri| limits::exceeds(uri, limits::MAX_REDIRECT_URI_CHARS)) {
+        return Err(invalid_redirect_uri(limits::too_long("A redirect URI", limits::MAX_REDIRECT_URI_CHARS)));
+    }
     for uri in &redirect_uris {
         check_redirect_uri(uri)?;
     }
@@ -122,12 +134,21 @@ pub fn validate_registration(body: &Value) -> Result<ClientRegistration, Registr
 
     let scope = match object.get("scope") {
         None | Some(Value::Null) => None,
+        Some(Value::String(scope)) if limits::exceeds(scope, limits::MAX_SCOPE_CHARS) => {
+            return Err(invalid_metadata(limits::too_long("scope", limits::MAX_SCOPE_CHARS)));
+        }
         Some(Value::String(scope)) => Some(scope.clone()),
         Some(_) => return Err(invalid_metadata("scope must be a string")),
     };
 
     let id_token_signed_response_alg = match object.get("id_token_signed_response_alg") {
         None | Some(Value::Null) => None,
+        Some(Value::String(alg)) if limits::exceeds(alg, limits::MAX_ALGORITHM_CHARS) => {
+            return Err(invalid_metadata(limits::too_long(
+                "id_token_signed_response_alg",
+                limits::MAX_ALGORITHM_CHARS,
+            )));
+        }
         Some(Value::String(alg)) => Some(alg.clone()),
         Some(_) => return Err(invalid_metadata("id_token_signed_response_alg must be a string")),
     };
@@ -308,5 +329,45 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(reg.client_name.chars().count(), 200);
+    }
+
+    fn uris(count: usize, chars: usize) -> Value {
+        let uri = format!("http://localhost/{}", "a".repeat(chars - "http://localhost/".len()));
+        json!(vec![uri; count])
+    }
+
+    #[test]
+    fn redirect_uri_count_is_limited() {
+        let at_limit = json!({ "redirect_uris": uris(limits::MAX_REDIRECT_URIS, 30) });
+        assert!(validate_registration(&at_limit).is_ok());
+
+        let (code, description) = error_code(json!({ "redirect_uris": uris(limits::MAX_REDIRECT_URIS + 1, 30) }));
+        assert_eq!(code, "invalid_redirect_uri");
+        assert!(description.contains("at most 20"), "{description}");
+    }
+
+    #[test]
+    fn redirect_uri_length_is_limited() {
+        let at_limit = json!({ "redirect_uris": uris(1, limits::MAX_REDIRECT_URI_CHARS) });
+        assert!(validate_registration(&at_limit).is_ok());
+
+        let (code, description) = error_code(json!({ "redirect_uris": uris(1, limits::MAX_REDIRECT_URI_CHARS + 1) }));
+        assert_eq!(code, "invalid_redirect_uri");
+        assert!(description.contains("2000 characters"), "{description}");
+    }
+
+    #[test]
+    fn scope_and_signing_algorithm_lengths_are_limited() {
+        let base = json!({ "redirect_uris": ["http://localhost/cb"] });
+        for (key, limit) in [("scope", limits::MAX_SCOPE_CHARS), ("id_token_signed_response_alg", limits::MAX_ALGORITHM_CHARS)] {
+            let mut body = base.clone();
+            body[key] = json!("x".repeat(limit));
+            assert!(validate_registration(&body).is_ok(), "{key} at the limit");
+
+            body[key] = json!("x".repeat(limit + 1));
+            let (code, description) = error_code(body);
+            assert_eq!(code, "invalid_client_metadata", "{key}");
+            assert!(description.contains(key) && description.contains(&limit.to_string()), "{description}");
+        }
     }
 }

@@ -14,6 +14,7 @@
 - Add an OpenID Connect setting so a server signs with RS256, ML-DSA-65 or both and publishes a JWKS, with per-client signing algorithms, key rotation, a Verify Token check and AI tools for both [PR](https://github.com/ldaIas/oauth-diag-tool/pull/52)
 - Add token introspection (RFC 7662): `POST /introspect` on servers behind a setting, an Introspect button on client configs, and AI tools that inspect and introspect tokens with identifying claims hidden [PR](https://github.com/ldaIas/oauth-diag-tool/pull/53)
 - Fix the local login start page so an authorization URL from a server's metadata can no longer run script in the browser, and refuse non-web authorization URLs [Advisory](https://github.com/ldaIas/oauth-diag-tool/security/advisories/GHSA-6p93-5whg-5f3r)
+- Limit request sizes, registered clients, users created from the login page, and in-memory codes, tokens and cached documents on OAuth servers, and reload the server list once for a burst of registrations [Advisory](https://github.com/ldaIas/oauth-diag-tool/security/advisories/GHSA-jfvv-m3pj-wp8h)
 
 ## [0.1.2] - 2026-11-18
 - Add a per-server Public URL that replaces the loopback issuer in metadata, challenges and tokens, so a server can be used through a tunnel [PR](https://github.com/ldaIas/oauth-diag-tool/pull/31)

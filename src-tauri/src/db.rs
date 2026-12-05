@@ -50,6 +50,7 @@ const SCHEMA: &str = "
         username TEXT NOT NULL,
         password TEXT NOT NULL,
         user_data TEXT NOT NULL,
+        self_registered INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY (auth_server_id) REFERENCES server_configs(id) ON DELETE CASCADE,
         UNIQUE (auth_server_id, username)
     );
@@ -146,6 +147,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
           ALTER TABLE oauth_client_configs ADD COLUMN signing_algs_supported TEXT NOT NULL DEFAULT '';"),
     (22, "ALTER TABLE server_configs ADD COLUMN introspection_enabled INTEGER NOT NULL DEFAULT 1;
           ALTER TABLE oauth_client_configs ADD COLUMN introspection_url TEXT NOT NULL DEFAULT '';"),
+    (23, "ALTER TABLE server_users ADD COLUMN self_registered INTEGER NOT NULL DEFAULT 0;"),
 ];
 
 const LATEST_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -312,7 +314,7 @@ mod tests {
     #[test]
     fn latest_version_reflects_last_migration() {
         // Pins the intentional version-2 gap: last entry decides, not array length.
-        assert_eq!(LATEST_VERSION, 22);
+        assert_eq!(LATEST_VERSION, 23);
     }
 
     #[test]
@@ -431,6 +433,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE server_configs (id INTEGER PRIMARY KEY AUTOINCREMENT);
+             CREATE TABLE server_users (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE auth_server_clients (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE oauth_client_configs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -456,6 +459,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE server_configs (id INTEGER PRIMARY KEY AUTOINCREMENT, config_name TEXT NOT NULL);
+             CREATE TABLE server_users (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE auth_server_clients (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE oauth_client_configs (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
@@ -482,6 +486,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE server_configs (id INTEGER PRIMARY KEY AUTOINCREMENT);
+             CREATE TABLE server_users (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE auth_server_clients (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 client_id TEXT NOT NULL,
@@ -516,6 +521,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE server_configs (id INTEGER PRIMARY KEY AUTOINCREMENT);
+             CREATE TABLE server_users (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE auth_server_clients (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE oauth_client_configs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
              CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
@@ -542,6 +548,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE server_configs (id INTEGER PRIMARY KEY AUTOINCREMENT);
+             CREATE TABLE server_users (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE auth_server_clients (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE oauth_client_configs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
              CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
@@ -566,6 +573,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE server_configs (id INTEGER PRIMARY KEY AUTOINCREMENT, config_name TEXT NOT NULL);
+             CREATE TABLE server_users (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE auth_server_clients (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE oauth_client_configs (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
@@ -588,6 +596,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE server_configs (id INTEGER PRIMARY KEY AUTOINCREMENT, config_name TEXT NOT NULL);
+             CREATE TABLE server_users (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE auth_server_clients (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE oauth_client_configs (id INTEGER PRIMARY KEY AUTOINCREMENT);
              CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
@@ -609,7 +618,8 @@ mod tests {
     fn upgrade_from_version_twenty_adds_the_openid_settings() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN introspection_enabled;
+            "ALTER TABLE server_users DROP COLUMN self_registered;
+             ALTER TABLE server_configs DROP COLUMN introspection_enabled;
              ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;
              ALTER TABLE server_configs DROP COLUMN oidc_enabled;
              ALTER TABLE server_configs DROP COLUMN rsa_signing;
@@ -643,7 +653,8 @@ mod tests {
     fn upgrade_from_version_twenty_one_turns_introspection_on() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN introspection_enabled;
+            "ALTER TABLE server_users DROP COLUMN self_registered;
+             ALTER TABLE server_configs DROP COLUMN introspection_enabled;
              ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;
              UPDATE schema_version SET version = 21 WHERE id = 1;
              INSERT INTO server_configs (config_name, auth_server_url, token_url)
@@ -663,10 +674,30 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_from_version_twenty_two_marks_existing_users_as_added_in_the_app() {
+        let conn = open_test_connection();
+        conn.execute_batch(
+            "ALTER TABLE server_users DROP COLUMN self_registered;
+             UPDATE schema_version SET version = 22 WHERE id = 1;
+             INSERT INTO server_configs (config_name, auth_server_url, token_url)
+             VALUES ('old', 'http://localhost:9500', 'http://localhost:9500/token');
+             INSERT INTO server_users (auth_server_id, username, password, user_data) VALUES (1, 'ada', 'pw', 'data');",
+        )
+        .unwrap();
+
+        init_connection(&conn).unwrap();
+
+        assert_eq!(schema_version(&conn), LATEST_VERSION);
+        let self_registered: i64 = conn.query_row("SELECT self_registered FROM server_users", [], |row| row.get(0)).unwrap();
+        assert_eq!(self_registered, 0);
+    }
+
+    #[test]
     fn upgrade_from_version_eighteen_adds_the_control_mcp_settings() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN introspection_enabled;
+            "ALTER TABLE server_users DROP COLUMN self_registered;
+             ALTER TABLE server_configs DROP COLUMN introspection_enabled;
              ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;
              ALTER TABLE server_configs DROP COLUMN oidc_enabled;
              ALTER TABLE server_configs DROP COLUMN rsa_signing;
@@ -704,7 +735,8 @@ mod tests {
     fn upgrade_from_version_nineteen_keeps_the_control_mcp_server_read_only() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE server_configs DROP COLUMN introspection_enabled;
+            "ALTER TABLE server_users DROP COLUMN self_registered;
+             ALTER TABLE server_configs DROP COLUMN introspection_enabled;
              ALTER TABLE oauth_client_configs DROP COLUMN introspection_url;
              ALTER TABLE server_configs DROP COLUMN oidc_enabled;
              ALTER TABLE server_configs DROP COLUMN rsa_signing;

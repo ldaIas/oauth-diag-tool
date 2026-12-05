@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 use crate::cimd::{self, ClientIdKind};
 use crate::dcr::ClientRegistration;
 use crate::jws;
+use crate::limits;
 use crate::oauth_server;
 use crate::request_log::RequestLog;
 
@@ -430,6 +431,19 @@ pub fn set_client_signing_alg(conn: &Connection, id: i64, alg: &str) -> Result<(
     Ok(())
 }
 
+/// Whether the server holds as many clients registered through `/register` as it keeps.
+/// Clients added in the app do not count. Check it under the same lock as the insert.
+pub fn dynamic_client_limit_reached(conn: &Connection, auth_server_id: i64) -> Result<bool, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM auth_server_clients WHERE auth_server_id = ?1 AND registration = ?2",
+            rusqlite::params![auth_server_id, Registration::Dynamic.as_db()],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(count >= limits::MAX_DYNAMIC_CLIENTS_PER_SERVER as i64)
+}
+
 /// Credentials issued by a dynamic registration.
 pub struct RegisteredClient {
     pub client_id: String,
@@ -505,6 +519,42 @@ pub fn add_user(
     password: &str,
     user_data: Option<&str>,
 ) -> Result<i64, String> {
+    insert_user(conn, server_id, username, password, user_data, false)
+}
+
+/// Creates a user from the login page. These count toward `MAX_SELF_REGISTERED_USERS_PER_SERVER`,
+/// which the login page's callers can reach without credentials; users added in the app do not.
+pub fn add_self_registered_user(
+    conn: &Connection,
+    server_id: i64,
+    username: &str,
+    password: &str,
+    user_data: Option<&str>,
+) -> Result<i64, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM server_users WHERE auth_server_id = ?1 AND self_registered = 1",
+            rusqlite::params![server_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if count >= limits::MAX_SELF_REGISTERED_USERS_PER_SERVER as i64 {
+        return Err(format!(
+            "This server already has {} users created from the login page, which is the most it keeps. Users added in the app do not count toward this limit: delete some of the others, or add the user in the app.",
+            limits::MAX_SELF_REGISTERED_USERS_PER_SERVER
+        ));
+    }
+    insert_user(conn, server_id, username, password, user_data, true)
+}
+
+fn insert_user(
+    conn: &Connection,
+    server_id: i64,
+    username: &str,
+    password: &str,
+    user_data: Option<&str>,
+    self_registered: bool,
+) -> Result<i64, String> {
     let username = username.trim();
     if username.is_empty() {
         return Err("Username must not be empty".to_string());
@@ -526,8 +576,8 @@ pub fn add_user(
     }
 
     conn.execute(
-        "INSERT INTO server_users (auth_server_id, username, password, user_data) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![server_id, username, password, resolve_user_data(user_data, username)],
+        "INSERT INTO server_users (auth_server_id, username, password, user_data, self_registered) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![server_id, username, password, resolve_user_data(user_data, username), self_registered],
     )
     .map_err(|e| {
         log::error!("failed to insert user: {}", e);

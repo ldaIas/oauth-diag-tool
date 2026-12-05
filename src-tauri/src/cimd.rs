@@ -249,8 +249,8 @@ impl DocumentCache {
             return;
         }
         if let Ok(mut cache) = self.0.lock() {
+            crate::limits::make_room(&mut cache, crate::limits::MAX_CIMD_CACHE_ENTRIES, Instant::now(), |entry| entry.expires_at);
             let now = Instant::now();
-            cache.retain(|_, entry| entry.expires_at > now);
             cache.insert(url.to_string(), CachedDocument { doc, expires_at: now + ttl });
         }
     }
@@ -548,5 +548,18 @@ mod tests {
         assert_eq!(cache.get("b"), None);
         assert_eq!(cache.get("c"), None);
         assert_eq!(cache.get("missing"), None);
+    }
+
+    #[test]
+    fn document_cache_holds_a_bounded_number_of_documents() {
+        let cache = DocumentCache::default();
+        for i in 0..crate::limits::MAX_CIMD_CACHE_ENTRIES + 10 {
+            // Later entries expire later, so the earliest ones are the ones evicted.
+            cache.put(&format!("https://c{i}.example/doc"), json!(i), Duration::from_secs(60 + i as u64));
+        }
+        assert_eq!(cache.0.lock().unwrap().len(), crate::limits::MAX_CIMD_CACHE_ENTRIES);
+        assert_eq!(cache.get("https://c0.example/doc"), None);
+        let newest = crate::limits::MAX_CIMD_CACHE_ENTRIES + 9;
+        assert_eq!(cache.get(&format!("https://c{newest}.example/doc")), Some(json!(newest)));
     }
 }

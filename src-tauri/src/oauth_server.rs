@@ -9,11 +9,13 @@
 //! Metadata Document URL. Access tokens are JWTs signed with a per-server HMAC
 //! key, or, when the server is an OpenID Provider, with RS256 or ML-DSA-65 keys it
 //! publishes at `/jwks`; it then also issues ID tokens and serves OpenID discovery.
-//! Auth codes and refresh tokens live in memory with TTLs.
+//! Auth codes and refresh tokens live in memory with TTLs. Callers need no credentials, so
+//! request bodies, the fields the server stores, the registered clients and users, and
+//! every in-memory store are bounded (see `limits`).
 
 use axum::{
     body::Bytes,
-    extract::{Query, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
@@ -34,6 +36,7 @@ use crate::auth_server;
 use crate::cimd::{self, ClientIdKind, ClientMetadata, DocumentCache};
 use crate::dcr::{self, ClientRegistration};
 use crate::jws::{self, KeyRing};
+use crate::limits;
 use crate::mcp;
 use crate::net;
 use crate::request_log::{self, RequestLog, ServerIdentity};
@@ -326,6 +329,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/introspect", post(introspect_endpoint))
         .route("/resource", get(resource_endpoint))
         .route("/mcp", post(mcp_post).get(mcp_method_not_allowed).delete(mcp_method_not_allowed))
+        .layer(DefaultBodyLimit::max(limits::MAX_REQUEST_BODY_BYTES))
         .with_state(state);
     request_log::record_server(router, log, server)
 }
@@ -555,6 +559,9 @@ async fn load_client_metadata(
     url: &reqwest::Url,
     redirect_uri: Option<&str>,
 ) -> Result<ClientMetadata, String> {
+    if limits::exceeds(client_id, limits::MAX_CLIENT_ID_CHARS) {
+        return Err(limits::too_long("A client ID URL", limits::MAX_CLIENT_ID_CHARS));
+    }
     let client = net::Client::new(state.http.clone(), request_log::current_inbound());
     if let Some(doc) = state.cimd_cache.get(client_id) {
         client.recorder().cache_hit(client_id, &doc.to_string());
@@ -682,6 +689,39 @@ fn token_error(status: StatusCode, error: &str, description: &str) -> TokenError
     )
 }
 
+/// The first authorization request field that is longer than this server accepts, as an
+/// explanation. These values are shown on the pages and kept in the authorization code.
+fn authorize_field_problem(fields: [(&str, &str, usize); 7]) -> Option<String> {
+    fields
+        .into_iter()
+        .find(|(_, value, limit)| limits::exceeds(value, *limit))
+        .map(|(name, _, limit)| limits::too_long(&format!("The {name} parameter"), limit))
+}
+
+fn check_authorize_fields(
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    scope: &str,
+    code_challenge: &str,
+    code_challenge_method: &str,
+    nonce: &str,
+) -> Result<(), Box<Response>> {
+    let problem = authorize_field_problem([
+        ("client_id", client_id, limits::MAX_CLIENT_ID_CHARS),
+        ("redirect_uri", redirect_uri, limits::MAX_REDIRECT_URI_CHARS),
+        ("state", state, limits::MAX_STATE_CHARS),
+        ("scope", scope, limits::MAX_SCOPE_CHARS),
+        ("code_challenge", code_challenge, limits::MAX_CODE_CHALLENGE_CHARS),
+        ("code_challenge_method", code_challenge_method, limits::MAX_CODE_CHALLENGE_METHOD_CHARS),
+        ("nonce", nonce, limits::MAX_NONCE_CHARS),
+    ]);
+    match problem {
+        Some(message) => Err(Box::new(error_page(StatusCode::BAD_REQUEST, "Authorization request too large", &message, &[]))),
+        None => Ok(()),
+    }
+}
+
 async fn authorize_endpoint(
     State(state): State<ServerState>,
     Query(params): Query<AuthorizeQuery>,
@@ -702,6 +742,11 @@ async fn authorize_endpoint(
     let code_challenge_method = params.code_challenge_method.as_deref().unwrap_or("");
     let nonce = params.nonce.as_deref().unwrap_or("");
 
+    if let Err(response) =
+        check_authorize_fields(client_id, redirect_uri, request_state, scope, code_challenge, code_challenge_method, nonce)
+    {
+        return *response;
+    }
     let (_, client) = match resolve_authorize_client(&state, client_id, redirect_uri, code_challenge).await {
         Ok(resolved) => resolved,
         Err(response) => return *response,
@@ -848,6 +893,21 @@ fn render_request_details(request: &AuthRequest) -> String {
     )
 }
 
+/// Why the login page's username, password or user data cannot be accepted, if they cannot.
+fn user_field_problem(username: &str, password: &str, user_data: Option<&str>) -> Option<String> {
+    let too_long = |field: &str, limit| Some(limits::too_long(field, limit));
+    if limits::exceeds(username, limits::MAX_USERNAME_CHARS) {
+        return too_long("The username", limits::MAX_USERNAME_CHARS);
+    }
+    if limits::exceeds(password, limits::MAX_PASSWORD_CHARS) {
+        return too_long("The password", limits::MAX_PASSWORD_CHARS);
+    }
+    if user_data.is_some_and(|data| limits::exceeds(data, limits::MAX_USER_DATA_CHARS)) {
+        return too_long("The user data", limits::MAX_USER_DATA_CHARS);
+    }
+    None
+}
+
 /// A page explaining why the request cannot proceed, with the request values that matter.
 fn error_page(status: StatusCode, title: &str, message: &str, details: &[(&str, &str)]) -> Response {
     let details_html: String = details
@@ -923,6 +983,18 @@ async fn authorize_submit(
     let code_challenge_method = params.get("code_challenge_method").cloned().unwrap_or_default();
     let nonce = params.get("nonce").cloned().unwrap_or_default();
 
+    if let Err(response) = check_authorize_fields(
+        &client_id,
+        &client_redirect_uri,
+        &request_state,
+        &scope,
+        &code_challenge,
+        &code_challenge_method,
+        &nonce,
+    ) {
+        return Ok(*response);
+    }
+
     // The consent form's hidden fields are attacker-controllable; re-validate the client
     // against them rather than trusting them.
     let client = match resolve_authorize_client(&state, &client_id, &client_redirect_uri, &code_challenge).await {
@@ -955,7 +1027,10 @@ async fn authorize_submit(
     let username = if state.user_based {
         let username = params.get("username").map(|u| u.trim()).unwrap_or_default();
         let password = params.get("password").map(String::as_str).unwrap_or_default();
+        let user_data = params.get("user_data").map(String::as_str);
+        let field_problem = user_field_problem(username, password, user_data.filter(|_| action == "register"));
         let login_error = match action.as_str() {
+            "login" | "register" if field_problem.is_some() => field_problem,
             "login" => {
                 let conn = state.db.lock().map_err(|_| server_error())?;
                 match auth_server::verify_user(&conn, state.server_id, username, password) {
@@ -968,9 +1043,8 @@ async fn authorize_submit(
                 }
             }
             "register" => {
-                let user_data = params.get("user_data").map(String::as_str);
                 let conn = state.db.lock().map_err(|_| server_error())?;
-                auth_server::add_user(&conn, state.server_id, username, password, user_data).err()
+                auth_server::add_self_registered_user(&conn, state.server_id, username, password, user_data).err()
             }
             _ => {
                 return Err(token_error(
@@ -1009,9 +1083,8 @@ async fn authorize_submit(
 
     {
         let mut codes = state.auth_codes.lock().map_err(|_| server_error())?;
-        // Abandoned flows never consume their codes; drop expired ones here so the
-        // map doesn't grow without bound.
-        codes.retain(|_, entry| entry.expires_at > now);
+        // Abandoned flows never consume their codes, so the map is pruned and capped here.
+        limits::make_room(&mut codes, limits::MAX_AUTH_CODES, now, |entry| entry.expires_at);
         codes.insert(code.clone(), AuthCodeEntry {
             client_id: client_id.clone(),
             redirect_uri: redirect_uri.clone(),
@@ -1064,6 +1137,22 @@ async fn register_endpoint(State(state): State<ServerState>, body: Bytes) -> Res
         let Ok(conn) = state.db.lock() else {
             return server_error().into_response();
         };
+        match auth_server::dynamic_client_limit_reached(&conn, state.server_id) {
+            Ok(false) => {}
+            Ok(true) => {
+                return registration_error(
+                    "invalid_client_metadata",
+                    &format!(
+                        "This server already has {} registered clients, which is the most it keeps. Clients added in the app do not count toward this limit: delete some of the registered ones in the app, then register again.",
+                        limits::MAX_DYNAMIC_CLIENTS_PER_SERVER
+                    ),
+                );
+            }
+            Err(e) => {
+                log::error!("failed to count registered clients: {}", e);
+                return server_error().into_response();
+            }
+        }
         match auth_server::add_dynamic_client(&conn, state.server_id, &registration) {
             Ok(issued) => issued,
             Err(e) => {
@@ -1215,7 +1304,7 @@ fn create_refresh_token(
 
     let mut tokens = state.refresh_tokens.lock().map_err(|_| server_error())?;
     // Expired tokens are otherwise only removed when a client tries to use them.
-    tokens.retain(|_, entry| entry.expires_at > now);
+    limits::make_room(&mut tokens, limits::MAX_REFRESH_TOKENS, now, |entry| entry.expires_at);
     tokens.insert(token.clone(), RefreshTokenEntry {
         client_id: client_id.to_string(),
         scope: scope.to_string(),
@@ -1274,6 +1363,13 @@ async fn token_client_credentials(
     }
 
     let scope = param(params, "scope").unwrap_or("");
+    if limits::exceeds(scope, limits::MAX_SCOPE_CHARS) {
+        return Err(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            &limits::too_long("The scope parameter", limits::MAX_SCOPE_CHARS),
+        ));
+    }
     let resource = param(params, "resource");
 
     let access_token = create_jwt_access_token(state, &client, scope, resource, None)?;
@@ -3806,5 +3902,332 @@ pub(crate) mod tests {
         let (access, _) = confidential_tokens(&ts, "c").await;
         let (_, _, body) = ts.introspect(&[("token", &access)], Some(("c", "secret"))).await;
         assert_eq!(body["iss"], "https://tunnel.example");
+    }
+
+    fn long(chars: usize) -> String {
+        "a".repeat(chars)
+    }
+
+    fn auth_code_entry(client_id: &str, expires_at: i64) -> AuthCodeEntry {
+        AuthCodeEntry {
+            client_id: client_id.to_string(),
+            redirect_uri: REDIRECT.to_string(),
+            scope: String::new(),
+            code_challenge: None,
+            code_challenge_method: None,
+            username: None,
+            nonce: None,
+            auth_time: 0,
+            expires_at,
+        }
+    }
+
+    fn refresh_token_entry(expires_at: i64) -> RefreshTokenEntry {
+        RefreshTokenEntry { client_id: "c".to_string(), scope: String::new(), username: None, auth_time: 0, expires_at }
+    }
+
+    #[tokio::test]
+    async fn bodies_over_the_limit_are_refused_with_413_on_every_endpoint() {
+        let ts = start(|state| state.mcp_enabled = true).await;
+        let oversized = long(limits::MAX_REQUEST_BODY_BYTES + 1);
+        for (path, content_type) in [
+            ("/register", "application/json"),
+            ("/token", "application/x-www-form-urlencoded"),
+            ("/authorize", "application/x-www-form-urlencoded"),
+            ("/introspect", "application/x-www-form-urlencoded"),
+            ("/mcp", "application/json"),
+        ] {
+            let response = ts
+                .http
+                .post(format!("{}{}", ts.base, path))
+                .header("content-type", content_type)
+                .body(oversized.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+        // The same endpoints still take ordinary bodies.
+        let (status, _) = ts.register(&serde_json::json!({ "redirect_uris": [REDIRECT] })).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn registration_stops_at_the_per_server_limit_and_ignores_clients_added_in_the_app() {
+        let ts = start(|_| {}).await;
+        {
+            let conn = ts.state.db.lock().unwrap();
+            for _ in 0..5 {
+                auth_server::add_client(&conn, 1).unwrap();
+            }
+            let registration = dcr::validate_registration(&serde_json::json!({ "redirect_uris": [REDIRECT] })).unwrap();
+            for _ in 0..limits::MAX_DYNAMIC_CLIENTS_PER_SERVER - 1 {
+                auth_server::add_dynamic_client(&conn, 1, &registration).unwrap();
+            }
+        }
+        let (status, registered) = ts.register(&serde_json::json!({ "redirect_uris": [REDIRECT] })).await;
+        assert_eq!(status, StatusCode::CREATED, "{registered}");
+
+        let (status, refused) = ts.register(&serde_json::json!({ "redirect_uris": [REDIRECT] })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(refused["error"], "invalid_client_metadata");
+        let description = refused["error_description"].as_str().unwrap();
+        assert!(description.contains("500 registered clients") && description.contains("added in the app"), "{description}");
+
+        // Room made in the app is room for registration again.
+        ts.state.db.lock().unwrap().execute("DELETE FROM auth_server_clients WHERE registration = 'dynamic' AND id = (SELECT MIN(id) FROM auth_server_clients WHERE registration = 'dynamic')", []).unwrap();
+        let (status, _) = ts.register(&serde_json::json!({ "redirect_uris": [REDIRECT] })).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn registration_refuses_oversized_fields_with_rfc_7591_errors() {
+        let ts = start(|_| {}).await;
+        let too_many = vec![REDIRECT; limits::MAX_REDIRECT_URIS + 1];
+        let (status, body) = ts.register(&serde_json::json!({ "redirect_uris": too_many })).await;
+        assert_eq!((status, &body["error"]), (StatusCode::BAD_REQUEST, &serde_json::json!("invalid_redirect_uri")));
+
+        let (status, body) = ts.register(&serde_json::json!({ "redirect_uris": [REDIRECT], "scope": long(limits::MAX_SCOPE_CHARS + 1) })).await;
+        assert_eq!((status, &body["error"]), (StatusCode::BAD_REQUEST, &serde_json::json!("invalid_client_metadata")));
+        let count: i64 = ts.state.db.lock().unwrap().query_row("SELECT COUNT(*) FROM auth_server_clients", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    async fn post_login_form(ts: &TestServer, action: &str, username: &str, password: &str, user_data: &str) -> (StatusCode, String, Option<String>) {
+        let response = ts
+            .http
+            .post(format!("{}/authorize", ts.base))
+            .form(&[
+                ("client_id", "browser-client"),
+                ("redirect_uri", REDIRECT),
+                ("state", "xyz"),
+                ("scope", "read"),
+                ("action", action),
+                ("username", username),
+                ("password", password),
+                ("user_data", user_data),
+            ])
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let location = response.headers().get("location").map(|v| v.to_str().unwrap().to_string());
+        (status, response.text().await.unwrap(), location)
+    }
+
+    async fn user_based_server() -> TestServer {
+        let ts = start(|state| state.user_based = true).await;
+        insert_client(&ts.state, "browser-client", "secret", "client_secret_basic");
+        ts
+    }
+
+    fn user_count(ts: &TestServer) -> i64 {
+        ts.state.db.lock().unwrap().query_row("SELECT COUNT(*) FROM server_users", [], |r| r.get(0)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn creating_users_from_the_login_page_stops_at_the_per_server_limit() {
+        let ts = user_based_server().await;
+        {
+            let conn = ts.state.db.lock().unwrap();
+            for i in 0..5 {
+                auth_server::add_user(&conn, 1, &format!("added-in-app-{i}"), "pw", None).unwrap();
+            }
+            for i in 0..limits::MAX_SELF_REGISTERED_USERS_PER_SERVER - 1 {
+                auth_server::add_self_registered_user(&conn, 1, &format!("self-{i}"), "pw", None).unwrap();
+            }
+        }
+        let (status, _, location) = post_login_form(&ts, "register", "last-one", "pw", "").await;
+        assert!(status.is_redirection() && location.unwrap().contains("code="));
+
+        let before = user_count(&ts);
+        let (status, page, location) = post_login_form(&ts, "register", "one-too-many", "pw", "").await;
+        assert_eq!((status, location), (StatusCode::OK, None));
+        assert!(page.contains("500 users created from the login page") && page.contains("Users added in the app do not count"), "{page}");
+        assert_eq!(user_count(&ts), before);
+
+        // Signing in with an existing user still works, and the app can still add users.
+        let (status, _, location) = post_login_form(&ts, "login", "last-one", "pw", "").await;
+        assert!(status.is_redirection() && location.unwrap().contains("code="));
+        auth_server::add_user(&ts.state.db.lock().unwrap(), 1, "added-later", "pw", None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_page_fields_are_limited_and_the_error_is_shown_escaped() {
+        let ts = user_based_server().await;
+        for (username, password, user_data, expected) in [
+            (long(limits::MAX_USERNAME_CHARS + 1), "pw".to_string(), String::new(), "The username is longer than the 256 characters"),
+            ("ada".to_string(), long(limits::MAX_PASSWORD_CHARS + 1), String::new(), "The password is longer than the 1024 characters"),
+            ("ada".to_string(), "pw".to_string(), long(limits::MAX_USER_DATA_CHARS + 1), "The user data is longer than the 10000 characters"),
+        ] {
+            let (status, page, location) = post_login_form(&ts, "register", &username, &password, &user_data).await;
+            assert_eq!((status, location), (StatusCode::OK, None));
+            assert!(page.contains(expected), "{expected}: {page}");
+        }
+        assert_eq!(user_count(&ts), 0);
+
+        let (_, page, _) = post_login_form(&ts, "login", &long(limits::MAX_USERNAME_CHARS + 1), "pw", "").await;
+        assert!(page.contains("The username is longer than"));
+
+        let at_limit = post_login_form(&ts, "register", &long(limits::MAX_USERNAME_CHARS), &long(limits::MAX_PASSWORD_CHARS), &long(limits::MAX_USER_DATA_CHARS)).await;
+        assert!(at_limit.0.is_redirection());
+        assert_eq!(user_count(&ts), 1);
+    }
+
+    #[test]
+    fn limit_messages_reach_the_login_page_escaped() {
+        let page = render_login_page(&sample_request(), user_field_problem("<b>", &long(limits::MAX_PASSWORD_CHARS + 1), None).as_deref());
+        assert!(page.contains("The password is longer than"));
+        let message = format!("{}<script>", limits::too_long("A <field>", 3));
+        let page = render_login_page(&sample_request(), Some(&message));
+        assert!(page.contains("A &lt;field&gt; is longer") && page.contains("&lt;script&gt;"));
+        assert!(!page.contains("<script>"));
+    }
+
+    #[tokio::test]
+    async fn oversized_authorization_parameters_are_refused_before_anything_is_stored() {
+        let ts = start(|_| {}).await;
+        let (_, registered) = register_public(&ts, None).await;
+        let client_id = registered["client_id"].as_str().unwrap().to_string();
+        let fields = [
+            ("redirect_uri", limits::MAX_REDIRECT_URI_CHARS),
+            ("state", limits::MAX_STATE_CHARS),
+            ("scope", limits::MAX_SCOPE_CHARS),
+            ("code_challenge", limits::MAX_CODE_CHALLENGE_CHARS),
+            ("code_challenge_method", limits::MAX_CODE_CHALLENGE_METHOD_CHARS),
+            ("nonce", limits::MAX_NONCE_CHARS),
+            ("client_id", limits::MAX_CLIENT_ID_CHARS),
+        ];
+        for (field, limit) in fields {
+            let mut form: Vec<(&str, String)> = vec![
+                ("response_type", "code".to_string()),
+                ("client_id", client_id.clone()),
+                ("redirect_uri", REDIRECT.to_string()),
+                ("code_challenge", challenge()),
+                ("code_challenge_method", "S256".to_string()),
+                ("action", "approve".to_string()),
+            ];
+            form.retain(|(name, _)| *name != field);
+            form.push((field, long(limit + 1)));
+
+            let response = ts.http.get(format!("{}/authorize", ts.base)).query(&form).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "GET {field}");
+            let page = response.text().await.unwrap();
+            assert!(page.contains(&format!("The {field} parameter is longer than the {limit} characters")), "{field}: {page}");
+            assert!(!page.contains(&long(limit + 1)), "the page does not echo the value");
+
+            let response = ts.http.post(format!("{}/authorize", ts.base)).form(&form).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "POST {field}");
+        }
+        assert!(ts.state.auth_codes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn parameters_at_the_limits_are_accepted() {
+        let ts = start(|_| {}).await;
+        let (_, registered) = register_public(&ts, None).await;
+        let client_id = registered["client_id"].as_str().unwrap();
+        let response = ts
+            .http
+            .post(format!("{}/authorize", ts.base))
+            .form(&[
+                ("client_id", client_id),
+                ("redirect_uri", REDIRECT),
+                ("state", &long(limits::MAX_STATE_CHARS)),
+                ("scope", &long(limits::MAX_SCOPE_CHARS)),
+                ("code_challenge", &challenge()),
+                ("code_challenge_method", "S256"),
+                ("nonce", &long(limits::MAX_NONCE_CHARS)),
+                ("action", "approve"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_redirection());
+        assert_eq!(ts.state.auth_codes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn client_credentials_refuses_an_oversized_scope_without_storing_a_refresh_token() {
+        let ts = start(|_| {}).await;
+        insert_client(&ts.state, "c", "secret", "client_secret_basic");
+        let scope = format!("offline_access {}", long(limits::MAX_SCOPE_CHARS));
+        let (status, body) = ts
+            .token(&[("grant_type", "client_credentials"), ("client_id", "c"), ("client_secret", "secret"), ("scope", &scope)])
+            .await;
+        assert_eq!((status, &body["error"]), (StatusCode::BAD_REQUEST, &serde_json::json!("invalid_scope")));
+        assert!(ts.state.refresh_tokens.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_full_auth_code_store_drops_expired_codes_then_the_oldest() {
+        let ts = start(|_| {}).await;
+        let (_, registered) = register_public(&ts, None).await;
+        let client_id = registered["client_id"].as_str().unwrap().to_string();
+        let now = Utc::now().timestamp();
+        {
+            let mut codes = ts.state.auth_codes.lock().unwrap();
+            for i in 0..limits::MAX_AUTH_CODES - 1 {
+                codes.insert(format!("live-{i}"), auth_code_entry("other", now + 100 + i as i64));
+            }
+            codes.insert("expired".to_string(), auth_code_entry("other", now - 1));
+        }
+
+        // The expired code is what makes room; nothing live is lost.
+        let first = ts.approve(&client_id, REDIRECT, &challenge()).await.unwrap();
+        {
+            let codes = ts.state.auth_codes.lock().unwrap();
+            assert_eq!(codes.len(), limits::MAX_AUTH_CODES);
+            assert!(!codes.contains_key("expired") && codes.contains_key("live-0") && codes.contains_key(&first));
+        }
+
+        // Now full of live codes: the oldest goes.
+        let second = ts.approve(&client_id, REDIRECT, &challenge()).await.unwrap();
+        let codes = ts.state.auth_codes.lock().unwrap();
+        assert_eq!(codes.len(), limits::MAX_AUTH_CODES);
+        assert!(!codes.contains_key("live-0") && codes.contains_key("live-1"));
+        assert!(codes.contains_key(&first) && codes.contains_key(&second));
+    }
+
+    #[tokio::test]
+    async fn a_full_refresh_token_store_drops_expired_tokens_then_the_oldest() {
+        let ts = start(|_| {}).await;
+        insert_client(&ts.state, "c", "secret", "client_secret_basic");
+        let now = Utc::now().timestamp();
+        {
+            let mut tokens = ts.state.refresh_tokens.lock().unwrap();
+            for i in 0..limits::MAX_REFRESH_TOKENS - 1 {
+                tokens.insert(format!("live-{i}"), refresh_token_entry(now + 100 + i as i64));
+            }
+            tokens.insert("expired".to_string(), refresh_token_entry(now - 1));
+        }
+        let issue = || async {
+            let (status, body) = ts
+                .token(&[("grant_type", "client_credentials"), ("client_id", "c"), ("client_secret", "secret"), ("scope", "offline_access")])
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["refresh_token"].as_str().unwrap().to_string()
+        };
+
+        let first = issue().await;
+        {
+            let tokens = ts.state.refresh_tokens.lock().unwrap();
+            assert_eq!(tokens.len(), limits::MAX_REFRESH_TOKENS);
+            assert!(!tokens.contains_key("expired") && tokens.contains_key("live-0") && tokens.contains_key(&first));
+        }
+        let second = issue().await;
+        let tokens = ts.state.refresh_tokens.lock().unwrap();
+        assert_eq!(tokens.len(), limits::MAX_REFRESH_TOKENS);
+        assert!(!tokens.contains_key("live-0") && tokens.contains_key(&first) && tokens.contains_key(&second));
+    }
+
+    #[tokio::test]
+    async fn the_metadata_document_cache_is_capped_while_the_server_runs() {
+        let ts = start(|_| {}).await;
+        for i in 0..limits::MAX_CIMD_CACHE_ENTRIES + 1 {
+            ts.state.cimd_cache.put(&format!("https://c{i}.example/doc"), doc_for("x"), std::time::Duration::from_secs(600 + i as u64));
+        }
+        assert_eq!(ts.state.cimd_cache.get("https://c0.example/doc"), None);
+        assert!(ts.state.cimd_cache.get(&format!("https://c{}.example/doc", limits::MAX_CIMD_CACHE_ENTRIES)).is_some());
     }
 }
