@@ -1370,6 +1370,15 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 
 .settings-menu-item:disabled { opacity: 0.6; cursor: default; }
 
+.settings-menu-version {
+  margin: 6px 0 0;
+  padding: 8px 10px 2px;
+  border-top: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 10px;
+  user-select: text;
+}
+
 /* MCP server section */
 .control-mcp {
   margin-top: 6px;

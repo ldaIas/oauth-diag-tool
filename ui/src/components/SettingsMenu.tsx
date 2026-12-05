@@ -1,6 +1,7 @@
 // Copyright 2026 Sam Sovereign
 // SPDX-License-Identifier: Apache-2.0
 
+import { getVersion } from "@tauri-apps/api/app";
 import { useEffect, useId, useRef, useState } from "react";
 import { useControlMcp } from "../hooks/useControlMcp";
 import { useControlMcpActivity } from "../hooks/useControlMcpActivity";
@@ -14,6 +15,7 @@ export function SettingsMenu() {
   const activity = useControlMcpActivity();
   const [open, setOpen] = useState(false);
   const [keyWarning, setKeyWarning] = useState(false);
+  const [version, setVersion] = useState<string | null>(null);
   const container = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const panelId = useId();
@@ -35,6 +37,10 @@ export function SettingsMenu() {
     setOpen(false);
     return true;
   }
+
+  useEffect(() => {
+    getVersion().then(setVersion, (e: unknown) => console.error("Could not read the app version:", e));
+  }, []);
 
   // The listeners outlive renders, so they call the newest `close`.
   const latestClose = useRef(close);
@@ -100,6 +106,7 @@ export function SettingsMenu() {
             activity={activity}
             keyWarning={keyWarning && controlMcp.newKey !== null && !controlMcp.newKey.copied}
           />
+          {version !== null && <p className="settings-menu-version">Version {version}</p>}
         </div>
       )}
     </div>
