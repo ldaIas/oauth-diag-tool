@@ -32,6 +32,10 @@ export function parseClientConfig(raw: ClientConfig): ParsedClientConfig {
     signingAlg: raw.signingAlg,
     signingAlgsSupported: raw.signingAlgsSupported,
     introspectionUrl: raw.introspectionUrl,
+    assertionAudience: raw.assertionAudience,
+    assertionKeyAlg: raw.assertionKeyAlg,
+    assertionJwks: raw.assertionJwks,
+    assertionJwksUrl: raw.assertionJwksUrl,
   };
 }
 
@@ -60,5 +64,6 @@ export function toClientConfigInput(fields: ClientConfigFields): ClientConfigInp
     signingAlg: fields.signingAlg,
     signingAlgsSupported: fields.signingAlgsSupported,
     introspectionUrl: fields.introspectionUrl,
+    assertionAudience: fields.assertionAudience,
   };
 }

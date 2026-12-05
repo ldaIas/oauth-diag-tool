@@ -2165,7 +2165,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::net::Net;
     use crate::auth_client::{callback_url, code_exchange_request, post_token_request, refresh_token_flow, AuthResponse, ResolvedClientConfig};
-    use crate::client_registration::{self, RegistrationMode, TokenAuthMethod};
+    use crate::client_registration::{self, AssertionAudience, RegistrationMode, TokenAuthMethod};
     use std::collections::HashSet;
 
     static NO_CLIENT_DISPLAY: ClientDisplay = ClientDisplay { name: None, host: None, logo_uri: None, client_uri: None };
@@ -3224,6 +3224,133 @@ pub(crate) mod tests {
             token_for_mcp: false,
             signing_alg: String::new(),
             introspection_url: format!("{}/introspect", ts.base),
+            issuer_url: ts.base.clone(),
+            assertion_key: String::new(),
+            assertion_audience: AssertionAudience::Endpoint,
+        }
+    }
+
+    mod client_assertion_signing {
+        use super::*;
+        use crate::jws::{Algorithm, ClientKey};
+        use serde_json::Value;
+
+        fn keyed_config(ts: &TestServer, client_id: &str, mode: RegistrationMode, key: &ClientKey) -> ResolvedClientConfig {
+            let mut config = e2e_client(ts, client_id, "", mode, TokenAuthMethod::PrivateKeyJwt);
+            config.assertion_key = key.to_pem().unwrap();
+            config
+        }
+
+        fn manual_key_client(ts: &TestServer, client_id: &str, key: &ClientKey) {
+            insert_client(&ts.state, client_id, "", "private_key_jwt");
+            ts.state
+                .db
+                .lock()
+                .unwrap()
+                .execute("UPDATE auth_server_clients SET jwks = ?1 WHERE client_id = ?2", rusqlite::params![key.jwks().to_string(), client_id])
+                .unwrap();
+        }
+
+        fn ok(response: &AuthResponse) -> Value {
+            assert_eq!(response.status_code, 200, "{}", response.body);
+            serde_json::from_str(&response.body).unwrap()
+        }
+
+        #[tokio::test]
+        async fn private_key_jwt_logs_in_refreshes_and_introspects_with_either_key_and_audience() {
+            let ts = start(|_| {}).await;
+            for (n, algorithm) in [Algorithm::Rs256, Algorithm::MlDsa65].into_iter().enumerate() {
+                let key = ClientKey::generate(algorithm).unwrap();
+                let client_id = format!("keyed-{n}");
+                manual_key_client(&ts, &client_id, &key);
+                for audience in [AssertionAudience::Endpoint, AssertionAudience::Issuer] {
+                    let mut config = keyed_config(&ts, &client_id, RegistrationMode::Preregistered, &key);
+                    config.assertion_audience = audience;
+                    let (tokens, refreshed) = run_client_flow(&ts, &config).await;
+                    let access = ok(&tokens)["access_token"].as_str().unwrap().to_string();
+                    ok(&refreshed);
+
+                    let introspected = crate::auth_client::introspect_token(&Net::default(), &config, &access).await.unwrap();
+                    assert_eq!(ok(&introspected)["active"], true, "{audience:?}");
+
+                    config.grant_type = "client_credentials".to_string();
+                    ok(&crate::auth_client::authorize_client_credentials(&Net::default(), config).await.unwrap());
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn client_secret_jwt_signs_with_the_configs_secret() {
+            let ts = start(|_| {}).await;
+            insert_client(&ts.state, "shared", "the-secret", "client_secret_basic");
+            let config = e2e_client(&ts, "shared", "the-secret", RegistrationMode::Preregistered, TokenAuthMethod::ClientSecretJwt);
+            let (tokens, refreshed) = run_client_flow(&ts, &config).await;
+            ok(&tokens);
+            ok(&refreshed);
+
+            let wrong = e2e_client(&ts, "shared", "not-it", RegistrationMode::Preregistered, TokenAuthMethod::ClientSecretJwt);
+            let mut wrong = wrong;
+            wrong.grant_type = "client_credentials".to_string();
+            let refused = crate::auth_client::authorize_client_credentials(&Net::default(), wrong).await.unwrap();
+            assert_eq!(refused.status_code, 401);
+            assert!(refused.body.contains("does not match the client's secret"), "{}", refused.body);
+        }
+
+        #[tokio::test]
+        async fn a_dynamic_registration_sends_the_public_key_and_later_signs_with_it() {
+            let ts = start(|_| {}).await;
+            let key = ClientKey::generate(Algorithm::MlDsa65).unwrap();
+            let request = client_registration::with_private_key_jwt(
+                client_registration::registration_request("E2E", &callback_url(), TokenAuthMethod::PrivateKeyJwt, "", ""),
+                &key.jwks(),
+            );
+            let response = client_registration::register_client(&Net::default(), &format!("{}/register", ts.base), &request).await.unwrap();
+            assert_eq!(response.status_code, 201, "{}", response.body);
+            let registered: Value = serde_json::from_str(&response.body).unwrap();
+            assert!(registered.get("client_secret").is_none());
+
+            let config = keyed_config(&ts, registered["client_id"].as_str().unwrap(), RegistrationMode::Dcr, &key);
+            let (tokens, refreshed) = run_client_flow(&ts, &config).await;
+            ok(&tokens);
+            ok(&refreshed);
+        }
+
+        #[tokio::test]
+        async fn a_metadata_document_client_declares_its_key_and_signs_with_it() {
+            let ts = start(|_| {}).await;
+            let key = ClientKey::generate(Algorithm::Rs256).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_id = format!("http://127.0.0.1:{}/client-metadata/1", listener.local_addr().unwrap().port());
+            let doc = client_registration::with_private_key_jwt(
+                client_registration::client_metadata_document(&client_id, "E2E", &callback_url(), "read offline_access", ""),
+                &key.jwks(),
+            );
+            let router = axum::Router::new().route("/client-metadata/1", axum::routing::get(move || {
+                let doc = doc.clone();
+                async move { Json(doc) }
+            }));
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+            let config = keyed_config(&ts, &client_id, RegistrationMode::Cimd, &key);
+            let (tokens, refreshed) = run_client_flow(&ts, &config).await;
+            ok(&tokens);
+            ok(&refreshed);
+        }
+
+        #[tokio::test]
+        async fn a_config_without_a_key_or_issuer_says_what_is_missing() {
+            let ts = start(|_| {}).await;
+            let mut config = e2e_client(&ts, "c", "", RegistrationMode::Preregistered, TokenAuthMethod::PrivateKeyJwt);
+            config.grant_type = "client_credentials".to_string();
+            let error = crate::auth_client::authorize_client_credentials(&Net::default(), config).await.unwrap_err();
+            assert!(error.contains("generate or import one"), "{error}");
+
+            let mut config = keyed_config(&ts, "c", RegistrationMode::Preregistered, &ClientKey::generate(Algorithm::MlDsa65).unwrap());
+            config.grant_type = "client_credentials".to_string();
+            config.assertion_audience = AssertionAudience::Issuer;
+            config.issuer_url = String::new();
+            let error = crate::auth_client::authorize_client_credentials(&Net::default(), config).await.unwrap_err();
+            assert!(error.contains("no issuer URL"), "{error}");
         }
     }
 
@@ -3232,7 +3359,7 @@ pub(crate) mod tests {
     async fn run_client_flow(ts: &TestServer, config: &ResolvedClientConfig) -> (AuthResponse, AuthResponse) {
         let redirect = callback_url();
         let code = ts.approve(&config.client_id, &redirect, &challenge()).await.unwrap();
-        let request = code_exchange_request(config, &code, &redirect, VERIFIER);
+        let request = code_exchange_request(config, &code, &redirect, VERIFIER).unwrap();
         let tokens = post_token_request(&Net::default(), &config.token_url, &request).await.unwrap();
         let body: serde_json::Value = serde_json::from_str(&tokens.body).unwrap();
         let refresh = body["refresh_token"].as_str().expect("offline_access was requested").to_string();
@@ -3296,7 +3423,7 @@ pub(crate) mod tests {
         // The same client without its secret is refused, so the flow above did authenticate.
         let secretless = e2e_client(&ts, client_id, secret, RegistrationMode::Dcr, TokenAuthMethod::None);
         let code = ts.approve(client_id, &callback_url(), &challenge()).await.unwrap();
-        let refused = post_token_request(&Net::default(), &secretless.token_url, &code_exchange_request(&secretless, &code, &callback_url(), VERIFIER))
+        let refused = post_token_request(&Net::default(), &secretless.token_url, &code_exchange_request(&secretless, &code, &callback_url(), VERIFIER).unwrap())
             .await
             .unwrap();
         assert_eq!(refused.status_code, 401, "{}", refused.body);

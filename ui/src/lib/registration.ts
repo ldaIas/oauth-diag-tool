@@ -4,12 +4,15 @@
 import type { AuthResponse, RegistrationMode, ServerMetadataResponse, TokenAuthMethod } from "../bindings";
 
 /** Where token requests carry the client's credentials; mirrors `CredentialStyle` in client_registration.rs. */
-export type CredentialStyle = "public" | "post" | "basic";
+export type CredentialStyle = "public" | "post" | "basic" | "secretJwt" | "keyJwt";
 
 export function credentialStyle(mode: RegistrationMode, method: TokenAuthMethod): CredentialStyle {
+  if (method === "private_key_jwt") {
+    return "keyJwt";
+  }
   switch (mode) {
     case "preregistered":
-      return "post";
+      return method === "client_secret_jwt" ? "secretJwt" : "post";
     case "cimd":
       return "public";
     case "dcr":
@@ -20,6 +23,8 @@ export function credentialStyle(mode: RegistrationMode, method: TokenAuthMethod)
           return "basic";
         case "client_secret_post":
           return "post";
+        case "client_secret_jwt":
+          return "secretJwt";
         default: {
           const exhaustive: never = method;
           return exhaustive;
@@ -27,6 +32,45 @@ export function credentialStyle(mode: RegistrationMode, method: TokenAuthMethod)
       }
     default: {
       const exhaustive: never = mode;
+      return exhaustive;
+    }
+  }
+}
+
+/** Whether token requests carry a client assertion instead of the secret itself. */
+export function usesAssertion(style: CredentialStyle): boolean {
+  return style === "secretJwt" || style === "keyJwt";
+}
+
+/** The methods a mode offers. In the preregistered mode `none` stands for the secret in the body. */
+export function methodOptions(mode: RegistrationMode): TokenAuthMethod[] {
+  switch (mode) {
+    case "preregistered":
+      return ["none", "client_secret_jwt", "private_key_jwt"];
+    case "cimd":
+      return ["none", "private_key_jwt"];
+    case "dcr":
+      return ["none", "client_secret_basic", "client_secret_post", "client_secret_jwt", "private_key_jwt"];
+    default: {
+      const exhaustive: never = mode;
+      return exhaustive;
+    }
+  }
+}
+
+export function methodLabel(mode: RegistrationMode, method: TokenAuthMethod): string {
+  switch (method) {
+    case "none":
+      return mode === "preregistered" ? "client_secret_post (secret in the body)" : "none (public client)";
+    case "client_secret_jwt":
+      return "client_secret_jwt (JWT signed with the secret)";
+    case "private_key_jwt":
+      return "private_key_jwt (JWT signed with this app's key)";
+    case "client_secret_basic":
+    case "client_secret_post":
+      return method;
+    default: {
+      const exhaustive: never = method;
       return exhaustive;
     }
   }
@@ -41,6 +85,9 @@ export function credentialParamNames(style: CredentialStyle): string[] {
       return ["client_id", "client_secret"];
     case "basic":
       return ["client_secret"];
+    case "secretJwt":
+    case "keyJwt":
+      return ["client_id", "client_assertion"];
     default: {
       const exhaustive: never = style;
       return exhaustive;
@@ -48,8 +95,9 @@ export function credentialParamNames(style: CredentialStyle): string[] {
   }
 }
 
+/** Whether the config needs its secret: sent as it is, or to sign assertions. */
 export function sendsClientSecret(style: CredentialStyle): boolean {
-  return style !== "public";
+  return style === "post" || style === "basic" || style === "secretJwt";
 }
 
 export function sendParamNames(style: CredentialStyle): string[] {
@@ -101,22 +149,27 @@ export function registrationWarnings(
   if (support === null) {
     return [];
   }
+  const unlisted =
+    support.tokenAuthMethods.length > 0 && !support.tokenAuthMethods.includes(method)
+      ? [`The server's token endpoint does not list ${method} in token_endpoint_auth_methods_supported.`]
+      : [];
+  const assertion = method === "client_secret_jwt" || method === "private_key_jwt";
   switch (mode) {
     case "preregistered":
-      return [];
+      return assertion ? unlisted : [];
     case "cimd":
-      return support.clientIdMetadataDocument
-        ? []
-        : ["The server does not advertise client_id_metadata_document_supported, so it may not accept a metadata document URL as a client ID."];
+      return [
+        ...(support.clientIdMetadataDocument
+          ? []
+          : ["The server does not advertise client_id_metadata_document_supported, so it may not accept a metadata document URL as a client ID."]),
+        ...(method === "private_key_jwt" ? unlisted : []),
+      ];
     case "dcr": {
       const warnings: string[] = [];
       if (support.registrationEndpoint === "") {
         warnings.push("The server advertises no registration_endpoint, so dynamic client registration may not be available.");
       }
-      if (support.tokenAuthMethods.length > 0 && !support.tokenAuthMethods.includes(method)) {
-        warnings.push(`The server's token endpoint does not list ${method} in token_endpoint_auth_methods_supported.`);
-      }
-      return warnings;
+      return [...warnings, ...unlisted];
     }
     default: {
       const exhaustive: never = mode;
@@ -129,7 +182,7 @@ export type RegistrationResult =
   | { kind: "registered"; clientId: string; clientSecret: string; tokenAuthMethod: TokenAuthMethod | null }
   | { kind: "rejected"; message: string };
 
-const AUTH_METHODS: readonly TokenAuthMethod[] = ["none", "client_secret_basic", "client_secret_post"];
+const AUTH_METHODS: readonly TokenAuthMethod[] = ["none", "client_secret_basic", "client_secret_post", "client_secret_jwt", "private_key_jwt"];
 
 function isTokenAuthMethod(value: unknown): value is TokenAuthMethod {
   return AUTH_METHODS.some((method) => method === value);

@@ -31,11 +31,22 @@ const sampleConfig: ParsedClientConfig = {
   signingAlg: "",
   signingAlgsSupported: "",
   introspectionUrl: "",
+  assertionAudience: "issuer",
+  assertionKeyAlg: "ML-DSA-65",
+  assertionJwks: '{"keys":[]}',
+  assertionJwksUrl: "http://127.0.0.1:5757/client-jwks/7",
 };
 
-/** The input payload omits id and refreshToken, so supply them to rebuild a full row. */
+/** The input payload omits the read-only fields, so supply them to rebuild a full row. */
 function toRow(config: ParsedClientConfig): ClientConfig {
-  return { ...toClientConfigInput(config), id: config.id, refreshToken: config.refreshToken };
+  return {
+    ...toClientConfigInput(config),
+    id: config.id,
+    refreshToken: config.refreshToken,
+    assertionKeyAlg: config.assertionKeyAlg,
+    assertionJwks: config.assertionJwks,
+    assertionJwksUrl: config.assertionJwksUrl,
+  };
 }
 
 const emptyRow: ClientConfig = {
@@ -63,6 +74,10 @@ const emptyRow: ClientConfig = {
   signingAlg: "",
   signingAlgsSupported: "",
   introspectionUrl: "",
+  assertionAudience: "endpoint",
+  assertionKeyAlg: "",
+  assertionJwks: "",
+  assertionJwksUrl: "",
 };
 
 describe("parseClientConfig / toClientConfigInput", () => {

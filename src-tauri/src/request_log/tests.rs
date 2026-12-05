@@ -76,6 +76,7 @@ fn config_for(ctx: &AppContext, base: &str, client: i64, grant: &str) -> i64 {
         signing_alg: String::new(),
         signing_algs_supported: String::new(),
         introspection_url: format!("{base}/introspect"),
+        assertion_audience: crate::client_registration::AssertionAudience::Endpoint,
     };
     ctx.with_db(|conn| auth_client::create(conn, &config)).unwrap()
 }
@@ -264,7 +265,7 @@ fn discovery_and_registration_join_their_own_flows() {
         |ctx| async move {
             let (ts, _) = own_server(&ctx, |_| {}).await;
             actions::discover(&ctx, &format!("{}/resource", ts.base), ResourceKind::Resource, "").await.ok().unwrap();
-            actions::register_client(&ctx, &format!("{}/register", ts.base), "Reg", "", TokenAuthMethod::ClientSecretBasic, "").await.unwrap();
+            actions::register_client(&ctx, &format!("{}/register", ts.base), "Reg", "", TokenAuthMethod::ClientSecretBasic, "", "").await.unwrap();
             let view = settled(&ctx.request_log, |view| count(view, EntryKind::ServerRequest) == 4).await;
             assert_eq!(view.flows.len(), 2, "{view:?}");
             assert_eq!(in_flow(&view, flows(&view, FlowKind::Discovery)[0].id).len(), 6);
@@ -998,7 +999,7 @@ fn secrets_in_the_urls_of_an_operation_are_hidden_in_its_answers() {
         |ctx| async move {
             let echo = serve(Router::new().fallback(|| async { (axum::http::StatusCode::BAD_REQUEST, "you sent PLANTEDkey1") })).await;
             actions::discover(&ctx, "", ResourceKind::Resource, &format!("{echo}/?custom=PLANTEDkey1")).await.err().unwrap();
-            actions::register_client(&ctx, &format!("{echo}/register?custom=PLANTEDkey1"), "Reg", "", TokenAuthMethod::None, "").await.unwrap();
+            actions::register_client(&ctx, &format!("{echo}/register?custom=PLANTEDkey1"), "Reg", "", TokenAuthMethod::None, "", "").await.unwrap();
             assert!(revealed(&ctx.request_log).contains("you sent PLANTEDkey1"));
             let hidden = redacted(&ctx);
             assert!(!hidden.contains("PLANTEDkey1"), "{hidden}");

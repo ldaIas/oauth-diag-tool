@@ -177,10 +177,10 @@
       "description": "Permission identifier",
       "oneOf": [
         {
-          "description": "Default app permissions - allows all custom commands\n#### This default permission set includes:\n\n- `allow-create-server-config`\n- `allow-get-server-configs`\n- `allow-delete-server-config`\n- `allow-add-client-to-server`\n- `allow-delete-client`\n- `allow-get-client-configs`\n- `allow-create-client-config`\n- `allow-update-client-config`\n- `allow-delete-client-config`\n- `allow-update-server-settings`\n- `allow-add-user-to-server`\n- `allow-update-user`\n- `allow-delete-user`\n- `allow-start-server`\n- `allow-stop-server`\n- `allow-restart-server`\n- `allow-get-callback-url`\n- `allow-authorize-client`\n- `allow-refresh-token`\n- `allow-cancel-authorization`\n- `allow-fetch-server-metadata`\n- `allow-call-resource`\n- `allow-probe-mcp`\n- `allow-register-client`\n- `allow-verify-client-document`\n- `allow-verify-token`\n- `allow-introspect-token`\n- `allow-set-server-client-signing-alg`\n- `allow-set-server-client-keys`\n- `allow-rotate-server-keys`\n- `allow-get-control-mcp-status`\n- `allow-set-control-mcp-enabled`\n- `allow-set-control-mcp-port`\n- `allow-replace-control-mcp-key`\n- `allow-set-control-mcp-access-mode`\n- `allow-get-waiting-approvals`\n- `allow-approve-change`\n- `allow-deny-change`\n- `allow-get-control-mcp-activity`\n- `allow-clear-control-mcp-activity`\n- `allow-get-request-log`\n- `allow-get-request-log-details`\n- `allow-clear-request-log`",
+          "description": "Default app permissions - allows all custom commands\n#### This default permission set includes:\n\n- `allow-create-server-config`\n- `allow-get-server-configs`\n- `allow-delete-server-config`\n- `allow-add-client-to-server`\n- `allow-delete-client`\n- `allow-get-client-configs`\n- `allow-create-client-config`\n- `allow-update-client-config`\n- `allow-delete-client-config`\n- `allow-update-server-settings`\n- `allow-add-user-to-server`\n- `allow-update-user`\n- `allow-delete-user`\n- `allow-start-server`\n- `allow-stop-server`\n- `allow-restart-server`\n- `allow-get-callback-url`\n- `allow-authorize-client`\n- `allow-refresh-token`\n- `allow-cancel-authorization`\n- `allow-fetch-server-metadata`\n- `allow-call-resource`\n- `allow-probe-mcp`\n- `allow-register-client`\n- `allow-verify-client-document`\n- `allow-verify-token`\n- `allow-introspect-token`\n- `allow-set-server-client-signing-alg`\n- `allow-set-server-client-keys`\n- `allow-generate-client-key`\n- `allow-import-client-key`\n- `allow-remove-client-key`\n- `allow-rotate-server-keys`\n- `allow-get-control-mcp-status`\n- `allow-set-control-mcp-enabled`\n- `allow-set-control-mcp-port`\n- `allow-replace-control-mcp-key`\n- `allow-set-control-mcp-access-mode`\n- `allow-get-waiting-approvals`\n- `allow-approve-change`\n- `allow-deny-change`\n- `allow-get-control-mcp-activity`\n- `allow-clear-control-mcp-activity`\n- `allow-get-request-log`\n- `allow-get-request-log-details`\n- `allow-clear-request-log`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Default app permissions - allows all custom commands\n#### This default permission set includes:\n\n- `allow-create-server-config`\n- `allow-get-server-configs`\n- `allow-delete-server-config`\n- `allow-add-client-to-server`\n- `allow-delete-client`\n- `allow-get-client-configs`\n- `allow-create-client-config`\n- `allow-update-client-config`\n- `allow-delete-client-config`\n- `allow-update-server-settings`\n- `allow-add-user-to-server`\n- `allow-update-user`\n- `allow-delete-user`\n- `allow-start-server`\n- `allow-stop-server`\n- `allow-restart-server`\n- `allow-get-callback-url`\n- `allow-authorize-client`\n- `allow-refresh-token`\n- `allow-cancel-authorization`\n- `allow-fetch-server-metadata`\n- `allow-call-resource`\n- `allow-probe-mcp`\n- `allow-register-client`\n- `allow-verify-client-document`\n- `allow-verify-token`\n- `allow-introspect-token`\n- `allow-set-server-client-signing-alg`\n- `allow-set-server-client-keys`\n- `allow-rotate-server-keys`\n- `allow-get-control-mcp-status`\n- `allow-set-control-mcp-enabled`\n- `allow-set-control-mcp-port`\n- `allow-replace-control-mcp-key`\n- `allow-set-control-mcp-access-mode`\n- `allow-get-waiting-approvals`\n- `allow-approve-change`\n- `allow-deny-change`\n- `allow-get-control-mcp-activity`\n- `allow-clear-control-mcp-activity`\n- `allow-get-request-log`\n- `allow-get-request-log-details`\n- `allow-clear-request-log`"
+          "markdownDescription": "Default app permissions - allows all custom commands\n#### This default permission set includes:\n\n- `allow-create-server-config`\n- `allow-get-server-configs`\n- `allow-delete-server-config`\n- `allow-add-client-to-server`\n- `allow-delete-client`\n- `allow-get-client-configs`\n- `allow-create-client-config`\n- `allow-update-client-config`\n- `allow-delete-client-config`\n- `allow-update-server-settings`\n- `allow-add-user-to-server`\n- `allow-update-user`\n- `allow-delete-user`\n- `allow-start-server`\n- `allow-stop-server`\n- `allow-restart-server`\n- `allow-get-callback-url`\n- `allow-authorize-client`\n- `allow-refresh-token`\n- `allow-cancel-authorization`\n- `allow-fetch-server-metadata`\n- `allow-call-resource`\n- `allow-probe-mcp`\n- `allow-register-client`\n- `allow-verify-client-document`\n- `allow-verify-token`\n- `allow-introspect-token`\n- `allow-set-server-client-signing-alg`\n- `allow-set-server-client-keys`\n- `allow-generate-client-key`\n- `allow-import-client-key`\n- `allow-remove-client-key`\n- `allow-rotate-server-keys`\n- `allow-get-control-mcp-status`\n- `allow-set-control-mcp-enabled`\n- `allow-set-control-mcp-port`\n- `allow-replace-control-mcp-key`\n- `allow-set-control-mcp-access-mode`\n- `allow-get-waiting-approvals`\n- `allow-approve-change`\n- `allow-deny-change`\n- `allow-get-control-mcp-activity`\n- `allow-clear-control-mcp-activity`\n- `allow-get-request-log`\n- `allow-get-request-log-details`\n- `allow-clear-request-log`"
         },
         {
           "description": "Allow adding clients to server configurations",
@@ -279,6 +279,12 @@
           "markdownDescription": "Allow fetching OAuth authorization server metadata"
         },
         {
+          "description": "Allow generating a client configuration's private key",
+          "type": "string",
+          "const": "allow-generate-client-key",
+          "markdownDescription": "Allow generating a client configuration's private key"
+        },
+        {
           "description": "Allow getting the OAuth callback URL",
           "type": "string",
           "const": "allow-get-callback-url",
@@ -327,6 +333,12 @@
           "markdownDescription": "Allow listing the changes from AI tools that wait for approval"
         },
         {
+          "description": "Allow importing a client configuration's private key",
+          "type": "string",
+          "const": "allow-import-client-key",
+          "markdownDescription": "Allow importing a client configuration's private key"
+        },
+        {
           "description": "Allow introspecting a token at its server's introspection endpoint",
           "type": "string",
           "const": "allow-introspect-token",
@@ -349,6 +361,12 @@
           "type": "string",
           "const": "allow-register-client",
           "markdownDescription": "Allow registering a client with an authorization server's dynamic registration endpoint"
+        },
+        {
+          "description": "Allow removing a client configuration's private key",
+          "type": "string",
+          "const": "allow-remove-client-key",
+          "markdownDescription": "Allow removing a client configuration's private key"
         },
         {
           "description": "Allow replacing the control MCP server's access key",

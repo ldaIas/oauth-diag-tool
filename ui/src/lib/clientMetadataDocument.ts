@@ -9,6 +9,16 @@ export interface ClientMetadataSubject {
   scopes: string;
   /** `id_token_signed_response_alg`; empty for none. */
   signingAlg: string;
+  /** The public JWK Set of a `private_key_jwt` client; empty for a public client. */
+  jwks: string;
+}
+
+function parsedJwks(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -18,15 +28,17 @@ export interface ClientMetadataSubject {
 export function clientMetadataDocument(subject: ClientMetadataSubject): Record<string, unknown> {
   const scope = subject.scopes.trim();
   const signingAlg = subject.signingAlg.trim();
+  const jwks = subject.jwks === "" ? null : parsedJwks(subject.jwks);
   return {
     client_id: subject.clientId,
     client_name: subject.name,
     redirect_uris: [subject.redirectUri],
     grant_types: ["authorization_code", "refresh_token"],
     response_types: ["code"],
-    token_endpoint_auth_method: "none",
+    token_endpoint_auth_method: jwks === null ? "none" : "private_key_jwt",
     ...(scope === "" ? {} : { scope }),
     ...(signingAlg === "" ? {} : { id_token_signed_response_alg: signingAlg }),
+    ...(jwks === null ? {} : { jwks }),
   };
 }
 

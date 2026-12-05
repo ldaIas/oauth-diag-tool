@@ -505,6 +505,22 @@ fn a_secret_held_back_so_far_needs_approval_to_be_sent() {
 }
 
 #[test]
+fn a_private_key_is_a_saved_secret_for_approvals() {
+    let app = App::full();
+    let made = json!({ "name": "n", "grantType": "client_credentials", "tokenUrl": "https://a.test/t", "clientId": "c" });
+    let id = app.ok("create_client_config", made)["configId"].as_i64().unwrap();
+    actions::set_client_key(&app.ctx, id, actions::ClientKeySource::Generate("ML-DSA-65")).unwrap();
+
+    let answer = app.update(id, json!({ "tokenUrl": "https://b.test/t" }));
+    assert_eq!(answer["status"], "waiting_for_approval", "{answer}");
+    assert!(answer["reasons"].to_string().contains("private key"), "{answer}");
+    app.deny_all();
+
+    app.update_done(id, json!({ "tokenUrl": "https://b.test/t", "clearSavedSecrets": true }));
+    assert_eq!(app.saved(id).assertion_key_alg, "", "clearing saved secrets removes the key");
+}
+
+#[test]
 fn the_urls_of_a_login_the_user_made_need_approval_even_without_secrets() {
     let app = App::full();
     let id = app.user_login();
@@ -556,6 +572,7 @@ fn a_login_an_ai_tool_made_changes_freely_until_the_user_edits_it_or_it_holds_to
         signing_alg: saved.signing_alg,
         signing_algs_supported: saved.signing_algs_supported,
         introspection_url: saved.introspection_url,
+        assertion_audience: saved.assertion_audience,
     };
     actions::update_client_config(&app.ctx, id, &edited).unwrap();
     app.update_waits(id, json!({ "tokenUrl": "https://c.test/t" }));

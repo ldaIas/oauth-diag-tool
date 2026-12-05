@@ -18,6 +18,7 @@ use crate::auth_server::{self, RunningServers};
 use crate::client_registration::{self, CheckResult, RegistrationMode, TokenAuthMethod};
 use crate::discovery::{self, DiscoveryFailure, ResourceKind, ServerMetadataResponse};
 use crate::jwks_verify;
+use crate::jws;
 use crate::mcp_probe::{self, ProbeReport};
 use crate::net::{Net, Resolver, REQUEST_TIMEOUT};
 use crate::redact::{self, Redactor};
@@ -238,6 +239,29 @@ pub fn update_client_config(ctx: &AppContext, id: i64, config: &auth_client::Cli
         ctx.tool_made_configs.lock().map_err(|e| e.to_string())?.remove(&id);
         auth_client::update(conn, id, config)
     })
+}
+
+/// Gives a config a new key for `private_key_jwt`: generated for `algorithm` (`RS256` or
+/// `ML-DSA-65`), or read from `pem`. Not for async code: generating an RSA key takes a moment.
+pub fn set_client_key(ctx: &AppContext, id: i64, source: ClientKeySource<'_>) -> Result<(), String> {
+    let pem = match source {
+        ClientKeySource::Generate(name) => {
+            let algorithm = jws::Algorithm::from_name(name).ok_or_else(|| format!("Unsupported key algorithm \"{}\"; use RS256 or ML-DSA-65", name))?;
+            jws::ClientKey::generate(algorithm)?.to_pem()?
+        }
+        ClientKeySource::Import(pem) => jws::ClientKey::from_pem(pem)?.to_pem()?,
+        ClientKeySource::Remove => String::new(),
+    };
+    ctx.with_db(|conn| {
+        ctx.tool_made_configs.lock().map_err(|e| e.to_string())?.remove(&id);
+        auth_client::set_assertion_key(conn, id, &pem)
+    })
+}
+
+pub enum ClientKeySource<'a> {
+    Generate(&'a str),
+    Import(&'a str),
+    Remove,
 }
 
 /// Deletes a client config with its results and token.
@@ -538,6 +562,7 @@ async fn run_verify_client_document(config: &ResolvedClientConfig, net: &Net) ->
         scopes: &config.scopes,
         signing_alg: &config.signing_alg,
         serve_locally: config.serve_client_metadata,
+        jwks: auth_client::document_jwks(config)?,
     };
     Ok(client_registration::verify_client_document(net, &subject).await)
 }
@@ -616,9 +641,15 @@ pub async fn register_client(
     scopes: &str,
     token_auth_method: TokenAuthMethod,
     signing_alg: &str,
+    jwks: &str,
 ) -> Result<AuthResponse, String> {
     log::info!("register_client called: endpoint={}", registration_endpoint);
-    let body = client_registration::registration_request(client_name, &auth_client::callback_url(), token_auth_method, scopes, signing_alg);
+    let mut body = client_registration::registration_request(client_name, &auth_client::callback_url(), token_auth_method, scopes, signing_alg);
+    if token_auth_method == TokenAuthMethod::PrivateKeyJwt {
+        let jwks: serde_json::Value = serde_json::from_str(jwks)
+            .map_err(|_| "private_key_jwt registers the configuration's public key: generate or import a key and save the configuration first".to_string())?;
+        body = client_registration::with_private_key_jwt(body, &jwks);
+    }
     let net = Caller::user(ctx).begin_flow(ctx, FlowKind::Registration, None, &[registration_endpoint]);
     let result = client_registration::register_client(&net, registration_endpoint, &body).await;
     log_failure(&net, result.as_ref().err().map(String::as_str));
@@ -669,6 +700,7 @@ pub async fn discover_as(
 mod tests {
     use super::*;
     use crate::auth_client::ClientConfigInput;
+    use crate::client_registration::AssertionAudience;
     use axum::routing::{get, post};
     use axum::Router;
     use serde_json::{json, Value};
@@ -720,6 +752,7 @@ mod tests {
             signing_alg: String::new(),
             signing_algs_supported: String::new(),
             introspection_url: format!("{base}/introspect"),
+            assertion_audience: AssertionAudience::Endpoint,
         }
     }
 
@@ -927,9 +960,9 @@ mod tests {
             ))
             .await;
             let endpoint = format!("{base}/register?token=plantedquery");
-            let response = register_client(&ctx, &endpoint, "n", "", TokenAuthMethod::None, "").await.unwrap();
+            let response = register_client(&ctx, &endpoint, "n", "", TokenAuthMethod::None, "", "").await.unwrap();
             assert!(response.body.contains("plantedreg1"));
-            register_client(&ctx, "ftp://u:plantedpw@h.test", "n", "", TokenAuthMethod::None, "").await.unwrap_err();
+            register_client(&ctx, "ftp://u:plantedpw@h.test", "n", "", TokenAuthMethod::None, "", "").await.unwrap_err();
             discover(&ctx, "", ResourceKind::Resource, &base).await.err().expect("no metadata is served");
 
             let results = ctx.results.without_config();

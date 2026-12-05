@@ -1,7 +1,7 @@
 // Copyright 2026 Sam Sovereign
 // SPDX-License-Identifier: Apache-2.0
 
-import type { RegistrationMode, TokenAuthMethod } from "../bindings";
+import type { AssertionAudience, RegistrationMode, TokenAuthMethod } from "../bindings";
 
 /** The persistable client config fields, with param maps already parsed. */
 export interface ClientConfigFields {
@@ -25,7 +25,7 @@ export interface ClientConfigFields {
   /** With both URLs set, whether tokens are requested for the MCP URL. */
   tokenForMcp: boolean;
   registrationMode: RegistrationMode;
-  /** The method a DCR client registered with; only `dcr` mode reads it. */
+  /** The method a DCR client registered with, or the client assertion a config signs. */
   tokenAuthMethod: TokenAuthMethod;
   /** In `cimd` mode, whether the callback listener serves the config's metadata document. */
   serveClientMetadata: boolean;
@@ -35,9 +35,17 @@ export interface ClientConfigFields {
   signingAlgsSupported: string;
   /** Where "Introspect" sends the access token; empty means the config cannot introspect. */
   introspectionUrl: string;
+  /** What client assertions name as their `aud`. */
+  assertionAudience: AssertionAudience;
 }
 
 export interface ParsedClientConfig extends ClientConfigFields {
   id: number;
   refreshToken: string;
+  /** The algorithm of the config's `private_key_jwt` key; empty when it has none. Set on its card, not in the form. */
+  assertionKeyAlg: string;
+  /** The key's public JWK Set, compact JSON; empty when there is no key. */
+  assertionJwks: string;
+  /** Where this app serves that JWK Set while its callback listener is up; empty when there is no key. */
+  assertionJwksUrl: string;
 }

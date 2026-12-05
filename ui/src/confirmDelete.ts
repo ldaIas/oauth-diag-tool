@@ -24,3 +24,7 @@ export function confirmFullControl(message: string): Promise<boolean> {
 export function confirmReplaceKey(message: string): Promise<boolean> {
   return ask(message, "Replace access key", "Replace");
 }
+
+export function confirmReplaceClientKey(message: string): Promise<boolean> {
+  return ask(message, "Replace private key", "Replace");
+}

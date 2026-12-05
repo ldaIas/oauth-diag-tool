@@ -4,7 +4,8 @@
 //! Asymmetric signing for OpenID Connect servers: RS256 and ML-DSA-65 key pairs, JWS compact
 //! serialization, and the JWK Set (RFC 7517) that publishes the public keys. ML-DSA follows
 //! the JOSE draft for it (draft-ietf-cose-dilithium): key type `AKP` with the encoded public
-//! key in `pub`, signed as pure ML-DSA with an empty context. Keys live in memory only.
+//! key in `pub`, signed as pure ML-DSA with an empty context. A server's keys live in memory only;
+//! a client's `ClientKey` is saved as a PKCS#8 PEM.
 //!
 //! A `KeyRing` signs with its current keys. Rotating replaces them and keeps the old ones,
 //! published and accepted, until the tokens they signed have expired.
@@ -78,32 +79,47 @@ impl KeyPair {
             Algorithm::Rs256 => {
                 let private = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), RSA_BITS)
                     .map_err(|e| format!("Failed to generate an RSA key: {}", e))?;
-                let public = private.to_public_key();
-                let kid = thumbprint(&json!({
-                    "e": b64(&public.e().to_bytes_be()),
-                    "kty": "RSA",
-                    "n": b64(&public.n().to_bytes_be()),
-                }));
-                Ok(KeyPair::Rsa {
-                    signing: Box::new(pkcs1v15::SigningKey::new(private)),
-                    verifying: Box::new(pkcs1v15::VerifyingKey::new(public.clone())),
-                    public: Box::new(public),
-                    kid,
-                })
+                Ok(Self::from_rsa(private))
             }
             Algorithm::MlDsa65 => {
                 let mut seed = ml_dsa::Seed::default();
                 rand::thread_rng().fill_bytes(&mut seed[..]);
-                let signing = ml_dsa::SigningKey::<MlDsa65>::from_seed(&seed);
-                let verifying = signing.verifying_key();
-                let kid = thumbprint(&json!({
-                    "alg": Algorithm::MlDsa65.name(),
-                    "kty": "AKP",
-                    "pub": b64(&verifying.encode()),
-                }));
-                Ok(KeyPair::MlDsa { signing: Box::new(signing), verifying: Box::new(verifying), kid })
+                Ok(Self::from_ml_dsa(ml_dsa::SigningKey::<MlDsa65>::from_seed(&seed)))
             }
         }
+    }
+
+    fn from_rsa(private: rsa::RsaPrivateKey) -> Self {
+        let public = private.to_public_key();
+        let kid = thumbprint(&json!({
+            "e": b64(&public.e().to_bytes_be()),
+            "kty": "RSA",
+            "n": b64(&public.n().to_bytes_be()),
+        }));
+        KeyPair::Rsa {
+            signing: Box::new(pkcs1v15::SigningKey::new(private)),
+            verifying: Box::new(pkcs1v15::VerifyingKey::new(public.clone())),
+            public: Box::new(public),
+            kid,
+        }
+    }
+
+    fn from_ml_dsa(signing: ml_dsa::SigningKey<MlDsa65>) -> Self {
+        let verifying = signing.verifying_key();
+        let kid = thumbprint(&json!({
+            "alg": Algorithm::MlDsa65.name(),
+            "kty": "AKP",
+            "pub": b64(&verifying.encode()),
+        }));
+        KeyPair::MlDsa { signing: Box::new(signing), verifying: Box::new(verifying), kid }
+    }
+
+    /// A compact JWS of `claims` with `alg`, `typ` and `kid` in its header.
+    fn compact(&self, typ: &str, claims: &Value) -> String {
+        let header = json!({ "alg": self.algorithm().name(), "typ": typ, "kid": self.kid() });
+        let input = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
+        let signature = self.sign(input.as_bytes());
+        format!("{}.{}", input, b64(&signature))
     }
 
     fn algorithm(&self) -> Algorithm {
@@ -254,10 +270,7 @@ impl KeyRing {
             .iter()
             .find(|key| key.algorithm() == algorithm)
             .ok_or_else(|| format!("This server has no {} key", algorithm.name()))?;
-        let header = json!({ "alg": algorithm.name(), "typ": typ, "kid": key.kid() });
-        let input = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        let signature = key.sign(input.as_bytes());
-        Ok(format!("{}.{}", input, b64(&signature)))
+        Ok(key.compact(typ, claims))
     }
 
     /// Checks the signature of a compact JWS against the published keys and returns its header
@@ -300,6 +313,108 @@ impl KeyRing {
             Err(_) => Vec::new(),
         }
     }
+}
+
+/// A client's own key pair for `private_key_jwt`. Unlike a server's keys it is saved, as a
+/// PKCS#8 PEM, because servers keep its public key.
+pub struct ClientKey(KeyPair);
+
+/// RSA keys shorter than this are refused on import.
+const MIN_RSA_BITS: usize = 2048;
+
+impl ClientKey {
+    pub fn generate(algorithm: Algorithm) -> Result<Self, String> {
+        KeyPair::generate(algorithm).map(ClientKey)
+    }
+
+    /// Reads an unencrypted PKCS#8 PEM (`PRIVATE KEY`) holding an RSA or ML-DSA-65 key, or a
+    /// PKCS#1 PEM (`RSA PRIVATE KEY`).
+    pub fn from_pem(pem: &str) -> Result<Self, String> {
+        use ml_dsa::pkcs8::DecodePrivateKey as _;
+        use rsa::pkcs1::DecodeRsaPrivateKey as _;
+        use rsa::pkcs8::DecodePrivateKey as _;
+
+        let (label, der) = decode_pem(pem)?;
+        let rsa = match label.as_str() {
+            "PRIVATE KEY" => match rsa::RsaPrivateKey::from_pkcs8_der(&der) {
+                Ok(key) => key,
+                Err(_) => {
+                    let signing = ml_dsa::SigningKey::<MlDsa65>::from_pkcs8_der(&der).map_err(|_| {
+                        "The PEM holds a private key that is neither RSA nor ML-DSA-65".to_string()
+                    })?;
+                    return Ok(ClientKey(KeyPair::from_ml_dsa(signing)));
+                }
+            },
+            "RSA PRIVATE KEY" => rsa::RsaPrivateKey::from_pkcs1_der(&der).map_err(|e| format!("The RSA private key cannot be read: {}", e))?,
+            "ENCRYPTED PRIVATE KEY" => {
+                return Err("The private key is encrypted. Remove the passphrase first, for example with: openssl pkcs8 -in key.pem -nocrypt -out plain.pem".to_string());
+            }
+            other => return Err(format!("The PEM holds a \"{}\", not a private key (expected \"PRIVATE KEY\" or \"RSA PRIVATE KEY\")", other)),
+        };
+        let bits = rsa.size() * 8;
+        if bits < MIN_RSA_BITS {
+            return Err(format!("The RSA key has {} bits; at least {} are needed", bits, MIN_RSA_BITS));
+        }
+        Ok(ClientKey(KeyPair::from_rsa(rsa)))
+    }
+
+    /// The private key as a PKCS#8 PEM.
+    pub fn to_pem(&self) -> Result<String, String> {
+        use ml_dsa::pkcs8::EncodePrivateKey as _;
+        use rsa::pkcs8::EncodePrivateKey as _;
+        let der = match &self.0 {
+            KeyPair::Rsa { signing, .. } => {
+                let private: &rsa::RsaPrivateKey = signing.as_ref().as_ref();
+                private.to_pkcs8_der().map_err(|e| e.to_string())?.as_bytes().to_vec()
+            }
+            KeyPair::MlDsa { signing, .. } => signing.to_pkcs8_der().map_err(|e| e.to_string())?.as_bytes().to_vec(),
+        };
+        Ok(encode_pem("PRIVATE KEY", &der))
+    }
+
+    pub fn algorithm(&self) -> Algorithm {
+        self.0.algorithm()
+    }
+
+    /// The public key as a JWK Set.
+    pub fn jwks(&self) -> Value {
+        json!({ "keys": [self.0.jwk()] })
+    }
+
+    pub fn sign(&self, claims: &Value) -> String {
+        self.0.compact("JWT", claims)
+    }
+}
+
+fn decode_pem(pem: &str) -> Result<(String, Vec<u8>), String> {
+    let text = pem.trim();
+    let first = text.lines().next().unwrap_or_default().trim();
+    let label = first
+        .strip_prefix("-----BEGIN ")
+        .and_then(|rest| rest.strip_suffix("-----"))
+        .ok_or_else(|| "Not a PEM: it must start with a -----BEGIN ...----- line".to_string())?
+        .to_string();
+    let end = format!("-----END {}-----", label);
+    let body: String = text
+        .lines()
+        .skip(1)
+        .take_while(|line| line.trim() != end)
+        .filter(|line| !line.contains(':'))
+        .collect::<Vec<_>>()
+        .concat();
+    if !text.lines().any(|line| line.trim() == end) {
+        return Err(format!("The PEM has no {} line", end));
+    }
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body.split_whitespace().collect::<String>())
+        .map_err(|_| "The PEM body is not valid base64".to_string())?;
+    Ok((label, der))
+}
+
+fn encode_pem(label: &str, der: &[u8]) -> String {
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = body.as_bytes().chunks(64).map(|chunk| std::str::from_utf8(chunk).unwrap_or_default()).collect();
+    format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
 }
 
 /// The parts of a compact JWS, with header and payload decoded.
@@ -352,6 +467,39 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_000_000;
+
+    #[test]
+    fn client_keys_survive_a_pem_round_trip_and_sign_verifiably() {
+        for algorithm in [Algorithm::Rs256, Algorithm::MlDsa65] {
+            let key = ClientKey::generate(algorithm).unwrap();
+            let pem = key.to_pem().unwrap();
+            assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"), "{pem}");
+            let loaded = ClientKey::from_pem(&pem).unwrap();
+            assert_eq!((loaded.algorithm(), loaded.jwks()), (algorithm, key.jwks()));
+            let token = loaded.sign(&json!({ "sub": "c" }));
+            let verified = crate::jwks_verify::verify_signature(&token, &key.jwks()).unwrap();
+            assert_eq!(verified.alg, algorithm.name());
+        }
+    }
+
+    #[test]
+    fn client_keys_also_load_from_pkcs1_and_refuse_the_unusable() {
+        use rsa::pkcs1::EncodeRsaPrivateKey as _;
+        let rsa = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let pkcs1 = encode_pem("RSA PRIVATE KEY", rsa.to_pkcs1_der().unwrap().as_bytes());
+        assert_eq!(ClientKey::from_pem(&pkcs1).unwrap().algorithm(), Algorithm::Rs256);
+
+        let small = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+        let small = encode_pem("RSA PRIVATE KEY", small.to_pkcs1_der().unwrap().as_bytes());
+        assert!(ClientKey::from_pem(&small).err().unwrap().contains("at least 2048"));
+
+        let encrypted = encode_pem("ENCRYPTED PRIVATE KEY", b"x");
+        assert!(ClientKey::from_pem(&encrypted).err().unwrap().contains("encrypted"));
+        assert!(ClientKey::from_pem(&encode_pem("CERTIFICATE", b"x")).err().unwrap().contains("not a private key"));
+        assert!(ClientKey::from_pem(&encode_pem("PRIVATE KEY", b"junk")).err().unwrap().contains("neither RSA nor ML-DSA-65"));
+        assert!(ClientKey::from_pem("hello").err().unwrap().contains("Not a PEM"));
+        assert!(ClientKey::from_pem("-----BEGIN PRIVATE KEY-----\nAAAA").err().unwrap().contains("no -----END"));
+    }
 
     fn keys() -> std::sync::Arc<KeyRing> {
         test_keys::both()

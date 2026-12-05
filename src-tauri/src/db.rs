@@ -82,7 +82,9 @@ const SCHEMA: &str = "
         token_for_mcp INTEGER NOT NULL DEFAULT 0,
         signing_alg TEXT NOT NULL DEFAULT '',
         signing_algs_supported TEXT NOT NULL DEFAULT '',
-        introspection_url TEXT NOT NULL DEFAULT ''
+        introspection_url TEXT NOT NULL DEFAULT '',
+        assertion_key TEXT NOT NULL DEFAULT '',
+        assertion_audience TEXT NOT NULL DEFAULT 'endpoint'
     );
 
     CREATE TABLE IF NOT EXISTS control_mcp_settings (
@@ -154,6 +156,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (24, "ALTER TABLE server_configs ADD COLUMN cimd_allowed_hosts TEXT NOT NULL DEFAULT '[]';"),
     (25, "ALTER TABLE auth_server_clients ADD COLUMN jwks TEXT NOT NULL DEFAULT '';
           ALTER TABLE auth_server_clients ADD COLUMN jwks_uri TEXT NOT NULL DEFAULT '';"),
+    (26, "ALTER TABLE oauth_client_configs ADD COLUMN assertion_key TEXT NOT NULL DEFAULT '';
+          ALTER TABLE oauth_client_configs ADD COLUMN assertion_audience TEXT NOT NULL DEFAULT 'endpoint';"),
 ];
 
 const LATEST_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -320,7 +324,7 @@ mod tests {
     #[test]
     fn latest_version_reflects_last_migration() {
         // Pins the intentional version-2 gap: last entry decides, not array length.
-        assert_eq!(LATEST_VERSION, 25);
+        assert_eq!(LATEST_VERSION, 26);
     }
 
     #[test]
@@ -624,7 +628,9 @@ mod tests {
     fn upgrade_from_version_twenty_adds_the_openid_settings() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+            "ALTER TABLE oauth_client_configs DROP COLUMN assertion_key;
+             ALTER TABLE oauth_client_configs DROP COLUMN assertion_audience;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks;
              ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
              ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              ALTER TABLE server_users DROP COLUMN self_registered;
@@ -659,10 +665,33 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_from_version_twenty_five_gives_configs_no_key() {
+        let conn = open_test_connection();
+        conn.execute_batch(
+            "ALTER TABLE oauth_client_configs DROP COLUMN assertion_key;
+             ALTER TABLE oauth_client_configs DROP COLUMN assertion_audience;
+             UPDATE schema_version SET version = 25 WHERE id = 1;
+             INSERT INTO oauth_client_configs (name, issuer_url, authorization_url, token_url, client_id, client_secret)
+             VALUES ('kept', '', '', '', 'c', 's');",
+        )
+        .unwrap();
+
+        init_connection(&conn).unwrap();
+
+        assert_eq!(schema_version(&conn), LATEST_VERSION);
+        let row: (String, String) = conn
+            .query_row("SELECT assertion_key, assertion_audience FROM oauth_client_configs", [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        assert_eq!(row, (String::new(), "endpoint".to_string()));
+    }
+
+    #[test]
     fn upgrade_from_version_twenty_four_gives_existing_clients_no_keys() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+            "ALTER TABLE oauth_client_configs DROP COLUMN assertion_key;
+             ALTER TABLE oauth_client_configs DROP COLUMN assertion_audience;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks;
              ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
              UPDATE schema_version SET version = 24 WHERE id = 1;
              INSERT INTO server_configs (config_name, auth_server_url, token_url)
@@ -683,7 +712,9 @@ mod tests {
     fn upgrade_from_version_twenty_three_adds_an_empty_allowed_hosts_list() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+            "ALTER TABLE oauth_client_configs DROP COLUMN assertion_key;
+             ALTER TABLE oauth_client_configs DROP COLUMN assertion_audience;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks;
              ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
              ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              UPDATE schema_version SET version = 23 WHERE id = 1;
@@ -703,7 +734,9 @@ mod tests {
     fn upgrade_from_version_twenty_one_turns_introspection_on() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+            "ALTER TABLE oauth_client_configs DROP COLUMN assertion_key;
+             ALTER TABLE oauth_client_configs DROP COLUMN assertion_audience;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks;
              ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
              ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              ALTER TABLE server_users DROP COLUMN self_registered;
@@ -730,7 +763,9 @@ mod tests {
     fn upgrade_from_version_twenty_two_marks_existing_users_as_added_in_the_app() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+            "ALTER TABLE oauth_client_configs DROP COLUMN assertion_key;
+             ALTER TABLE oauth_client_configs DROP COLUMN assertion_audience;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks;
              ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
              ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              ALTER TABLE server_users DROP COLUMN self_registered;
@@ -752,7 +787,9 @@ mod tests {
     fn upgrade_from_version_eighteen_adds_the_control_mcp_settings() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+            "ALTER TABLE oauth_client_configs DROP COLUMN assertion_key;
+             ALTER TABLE oauth_client_configs DROP COLUMN assertion_audience;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks;
              ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
              ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              ALTER TABLE server_users DROP COLUMN self_registered;
@@ -794,7 +831,9 @@ mod tests {
     fn upgrade_from_version_nineteen_keeps_the_control_mcp_server_read_only() {
         let conn = open_test_connection();
         conn.execute_batch(
-            "ALTER TABLE auth_server_clients DROP COLUMN jwks;
+            "ALTER TABLE oauth_client_configs DROP COLUMN assertion_key;
+             ALTER TABLE oauth_client_configs DROP COLUMN assertion_audience;
+             ALTER TABLE auth_server_clients DROP COLUMN jwks;
              ALTER TABLE auth_server_clients DROP COLUMN jwks_uri;
              ALTER TABLE server_configs DROP COLUMN cimd_allowed_hosts;
              ALTER TABLE server_users DROP COLUMN self_registered;
