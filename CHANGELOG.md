@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Add the OpenID Connect UserInfo endpoint and list `scopes_supported` in an OpenID Provider's discovery document [PR](https://github.com/ldaIas/oauth-diag-tool/pull/55)
 
 ## [0.2.0] - 2026-12-04
 - Name the problem when a 401 challenge's `resource_metadata` is not an absolute http(s) URL, instead of showing "builder error" [PR](https://github.com/ldaIas/oauth-diag-tool/pull/39)

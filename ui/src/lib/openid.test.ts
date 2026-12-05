@@ -9,6 +9,7 @@ describe("openIdUrls", () => {
     expect(openIdUrls("https://tunnel.example")).toEqual({
       discovery: "https://tunnel.example/.well-known/openid-configuration",
       jwks: "https://tunnel.example/jwks",
+      userinfo: "https://tunnel.example/userinfo",
     });
   });
 });

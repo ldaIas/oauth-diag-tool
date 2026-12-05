@@ -6,10 +6,15 @@ import type { PublishedKey_Deserialize, ServerConfig } from "../bindings";
 export interface OpenIdUrls {
   discovery: string;
   jwks: string;
+  userinfo: string;
 }
 
 export function openIdUrls(issuerUrl: string): OpenIdUrls {
-  return { discovery: `${issuerUrl}/.well-known/openid-configuration`, jwks: `${issuerUrl}/jwks` };
+  return {
+    discovery: `${issuerUrl}/.well-known/openid-configuration`,
+    jwks: `${issuerUrl}/jwks`,
+    userinfo: `${issuerUrl}/userinfo`,
+  };
 }
 
 /** The algorithms the saved settings sign with, in the order the JWKS lists them; empty without OpenID Connect. */

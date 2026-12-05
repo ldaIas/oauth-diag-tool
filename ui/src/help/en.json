@@ -15,7 +15,7 @@
     "authMethod": "How the client authenticates at the token endpoint. none means a public client: it sends only its client ID and must use PKCE.",
     "dynamicClient": "Registered by the client itself with POST /register (RFC 7591).",
     "signingAlg": "The id_token_signed_response_alg of this client: the algorithm this server signs its ID and access tokens with. Server default means RS256 when that key is on, else ML-DSA-65. A dynamic client sets it when it registers; you can change it here for any client.",
-    "openid": "This server is an OpenID Provider. Verifiers fetch its public keys from the JWKS URL, and clients find every endpoint at the discovery URL. Tokens are signed with the key the client chose (id_token_signed_response_alg), else RS256 when that key is on.",
+    "openid": "This server is an OpenID Provider. Verifiers fetch its public keys from the JWKS URL, and clients find every endpoint at the discovery URL. The UserInfo URL returns the subject (and the signed-in user's name and data on user-based servers) for an access token issued with the openid scope. Tokens are signed with the key the client chose (id_token_signed_response_alg), else RS256 when that key is on.",
     "metadataFetches": "Recent fetches of Client ID Metadata Documents, newest first. A client whose client_id is an https URL is identified by the JSON document served at that URL. Documents served from the cache are not listed.",
     "users": "Accounts that can sign in on the login page when user-based access is on.",
     "mcpEndpoint": "The MCP endpoint and a command that registers it with Claude Code. Tokens must be issued for the /mcp resource, which MCP clients request automatically.",
