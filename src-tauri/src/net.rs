@@ -313,7 +313,9 @@ impl OwnPorts {
     /// What the URL leads to, or why AI tools cannot use it. Looks nothing up.
     ///
     /// The other paths of the app's own servers are closed because `/authorize` fetches whatever
-    /// URL is given as the client ID, which would reach places nobody approved.
+    /// URL is given as the client ID, which would reach places nobody approved. `/token` and
+    /// `/introspect` fetch that document too, and the JWKS it names, but a document's JWKS URL
+    /// follows the same rules as a client ID URL, so it reaches no other kind of place.
     pub fn classify(&self, url: &Url) -> Result<Host, String> {
         if !matches!(url.scheme(), "http" | "https") {
             return Err("Only http and https URLs can be used.".to_string());

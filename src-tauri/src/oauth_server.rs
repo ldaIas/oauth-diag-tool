@@ -34,6 +34,7 @@ use tauri_specta::Event;
 
 use crate::auth_server;
 use crate::cimd::{self, ClientIdKind, ClientMetadata, DocumentCache};
+use crate::client_assertion::{self, Assertion, ReplayCache};
 use crate::dcr::{self, ClientRegistration};
 use crate::jws::{self, KeyRing};
 use crate::limits;
@@ -78,6 +79,10 @@ pub struct ServerState {
     pub introspection_enabled: bool,
     /// Fetched client metadata documents, keyed by client ID URL
     pub cimd_cache: DocumentCache,
+    /// Fetched client JWKS, keyed by `jwks_uri`
+    pub jwks_cache: DocumentCache,
+    /// The `jti`s of accepted client assertions
+    pub assertion_jtis: ReplayCache,
     /// Client used to fetch metadata documents; does not follow redirects
     pub http: reqwest::Client,
     /// Which hosts documents may be fetched from; restricted when the server has a public URL
@@ -282,6 +287,9 @@ struct AuthorizationServerMetadata {
     introspection_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     introspection_endpoint_auth_methods_supported: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    introspection_endpoint_auth_signing_alg_values_supported: Option<Vec<String>>,
+    token_endpoint_auth_signing_alg_values_supported: Vec<String>,
     /// The fields below are present only on OpenID Providers.
     #[serde(skip_serializing_if = "Option::is_none")]
     jwks_uri: Option<String>,
@@ -459,11 +467,8 @@ fn build_metadata(
             "refresh_token".to_string(),
         ],
         response_types_supported: vec!["code".to_string()],
-        token_endpoint_auth_methods_supported: vec![
-            "client_secret_post".to_string(),
-            "client_secret_basic".to_string(),
-            "none".to_string(),
-        ],
+        token_endpoint_auth_methods_supported: client_auth_methods(),
+        token_endpoint_auth_signing_alg_values_supported: client_assertion::signing_algorithms(),
         code_challenge_methods_supported: vec![
             "S256".to_string(),
             "plain".to_string(),
@@ -471,9 +476,8 @@ fn build_metadata(
         registration_endpoint: dcr_enabled.then(|| format!("{}/register", issuer_url)),
         client_id_metadata_document_supported: cimd_enabled.then_some(true),
         introspection_endpoint: introspection_enabled.then(|| format!("{}/introspect", issuer_url)),
-        introspection_endpoint_auth_methods_supported: introspection_enabled.then(|| {
-            vec!["client_secret_basic".to_string(), "client_secret_post".to_string(), "none".to_string()]
-        }),
+        introspection_endpoint_auth_methods_supported: introspection_enabled.then(client_auth_methods),
+        introspection_endpoint_auth_signing_alg_values_supported: introspection_enabled.then(client_assertion::signing_algorithms),
         jwks_uri: openid.map(|_| format!("{}/jwks", issuer_url)),
         subject_types_supported: openid.map(|_| vec!["public".to_string()]),
         id_token_signing_alg_values_supported: openid
@@ -483,14 +487,24 @@ fn build_metadata(
     }
 }
 
+/// How clients may authenticate at `/token` and `/introspect`.
+fn client_auth_methods() -> Vec<String> {
+    ["client_secret_post", "client_secret_basic", client_assertion::CLIENT_SECRET_JWT, client_assertion::PRIVATE_KEY_JWT, "none"]
+        .iter()
+        .map(|method| method.to_string())
+        .collect()
+}
+
 /// The kind of client behind a `client_id`, which decides how it authenticates at `/token`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ClientKind {
-    /// Registered with a secret; authenticates with `client_secret_basic` or `client_secret_post`.
+    /// Registered with a secret or public keys; authenticates with `client_secret_basic`,
+    /// `client_secret_post` or a client assertion.
     Confidential,
     /// Registered with `token_endpoint_auth_method` "none"; identified by `client_id` alone.
     Public,
-    /// Identified by a metadata document URL; always public.
+    /// Identified by a metadata document URL. Treated as public even when its document makes it
+    /// sign client assertions, because anyone can publish a document.
     MetadataDocument,
 }
 
@@ -515,6 +529,8 @@ struct RegisteredRow {
     redirect_uris: Vec<String>,
     token_endpoint_auth_method: String,
     id_token_signed_response_alg: String,
+    jwks: String,
+    jwks_uri: String,
 }
 
 impl RegisteredRow {
@@ -526,7 +542,7 @@ impl RegisteredRow {
 fn lookup_registered_client(state: &ServerState, client_id: &str) -> Result<Option<RegisteredRow>, TokenError> {
     let conn = state.db.lock().map_err(|_| server_error())?;
     let result = conn.query_row(
-        "SELECT client_secret, client_name, redirect_uris, token_endpoint_auth_method, id_token_signed_response_alg
+        "SELECT client_secret, client_name, redirect_uris, token_endpoint_auth_method, id_token_signed_response_alg, jwks, jwks_uri
          FROM auth_server_clients WHERE auth_server_id = ?1 AND client_id = ?2",
         rusqlite::params![state.server_id, client_id],
         |row| {
@@ -537,6 +553,8 @@ fn lookup_registered_client(state: &ServerState, client_id: &str) -> Result<Opti
                 redirect_uris: serde_json::from_str(&redirect_uris).unwrap_or_default(),
                 token_endpoint_auth_method: row.get(3)?,
                 id_token_signed_response_alg: row.get(4)?,
+                jwks: row.get(5)?,
+                jwks_uri: row.get(6)?,
             })
         },
     );
@@ -1219,6 +1237,12 @@ fn registration_response(
     if let Some(alg) = &registration.id_token_signed_response_alg {
         body["id_token_signed_response_alg"] = serde_json::json!(alg);
     }
+    if let Some(jwks) = &registration.jwks {
+        body["jwks"] = jwks.clone();
+    }
+    if let Some(jwks_uri) = &registration.jwks_uri {
+        body["jwks_uri"] = serde_json::json!(jwks_uri);
+    }
     body
 }
 
@@ -1371,7 +1395,7 @@ async fn token_client_credentials(
     headers: &HeaderMap,
     params: &[(String, String)],
 ) -> Result<Json<TokenResponse>, TokenError> {
-    let client = authenticate_client(state, headers, params).await?;
+    let client = authenticate_client(state, headers, params, Endpoint::Token).await?;
     if client.kind.is_public() {
         return Err(token_error(
             StatusCode::BAD_REQUEST,
@@ -1469,7 +1493,7 @@ async fn token_authorization_code(
             token_error(StatusCode::BAD_REQUEST, "invalid_grant", "Invalid or expired authorization code")
         })?;
 
-    let client = authenticate_client(state, headers, params).await?;
+    let client = authenticate_client(state, headers, params, Endpoint::Token).await?;
 
     // Verify client_id matches the one from the authorize step
     if client.client_id != entry.client_id {
@@ -1539,7 +1563,7 @@ async fn token_refresh(
         return Err(token_error(StatusCode::BAD_REQUEST, "invalid_grant", "Refresh token has expired"));
     }
 
-    let client = authenticate_client(state, headers, params).await?;
+    let client = authenticate_client(state, headers, params, Endpoint::Token).await?;
 
     // Verify client_id matches
     if client.client_id != entry.client_id {
@@ -1575,7 +1599,7 @@ async fn introspect_endpoint(State(state): State<ServerState>, headers: HeaderMa
         return StatusCode::NOT_FOUND.into_response();
     }
     let params: Vec<(String, String)> = form_urlencoded::parse(body.as_bytes()).into_owned().collect();
-    let caller = match authenticate_client(&state, &headers, &params).await {
+    let caller = match authenticate_client(&state, &headers, &params, Endpoint::Introspection).await {
         Ok(caller) => caller,
         Err(error) => return no_store(error.into_response()),
     };
@@ -1652,16 +1676,46 @@ fn extract_client_credentials(headers: &HeaderMap, params: &[(String, String)]) 
         .or_else(|| param(params, "client_id").map(|id| (id.to_string(), None)))
 }
 
+/// The endpoints where clients authenticate; a client assertion names one of them, or the
+/// issuer, as its audience.
+#[derive(Clone, Copy, Debug)]
+enum Endpoint {
+    Token,
+    Introspection,
+}
+
+impl Endpoint {
+    fn url(self, state: &ServerState) -> String {
+        match self {
+            Endpoint::Token => state.token_url.clone(),
+            Endpoint::Introspection => format!("{}/introspect", state.issuer_url),
+        }
+    }
+}
+
 /// Authenticates the client of a token request and reports what kind of client it is.
 /// Metadata-document clients are identified by a client ID URL whose document is
 /// (re)validated here; registered public clients by their client ID alone; confidential
-/// clients by their secret.
+/// clients by their secret or a client assertion.
 async fn authenticate_client(
     state: &ServerState,
     headers: &HeaderMap,
     params: &[(String, String)],
+    endpoint: Endpoint,
 ) -> Result<AuthenticatedClient, TokenError> {
     let invalid_client = |description: &str| token_error(StatusCode::UNAUTHORIZED, "invalid_client", description);
+
+    if let Some(assertion) = client_assertion::from_params(params) {
+        let assertion = assertion.map_err(|message| invalid_client(&message))?;
+        if extract_credentials_from_body(params).is_some() || extract_credentials_from_basic_auth(headers).is_some() {
+            return Err(token_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "The request authenticates the client twice, with a client_assertion and with a client_secret; send only one",
+            ));
+        }
+        return authenticate_assertion(state, assertion, endpoint).await;
+    }
 
     let (client_id, client_secret) = extract_client_credentials(headers, params)
         .ok_or_else(|| invalid_client("Client credentials not provided"))?;
@@ -1674,6 +1728,11 @@ async fn authenticate_client(
             let metadata = load_client_metadata(state, &client_id, &url, None)
                 .await
                 .map_err(|message| invalid_client(&format!("Client metadata document rejected: {}", message)))?;
+            if metadata.private_key_jwt {
+                return Err(invalid_client(
+                    "The client's metadata document sets token_endpoint_auth_method \"private_key_jwt\", so the request must carry a client_assertion",
+                ));
+            }
             return Ok(AuthenticatedClient {
                 client_id,
                 kind: ClientKind::MetadataDocument,
@@ -1697,14 +1756,142 @@ async fn authenticate_client(
     }
     // This tool exists to diagnose failures, so it says which part of the credentials is wrong.
     match client_secret {
+        None if row.client_secret.is_empty() => Err(invalid_client(&format!(
+            "This client authenticates with {}, but the request has no client_assertion",
+            row.token_endpoint_auth_method
+        ))),
         None => Err(invalid_client(
             "This client is confidential, but the request presented no client_secret (send it in the body or an Authorization: Basic header)",
         )),
-        Some(secret) if secret == row.client_secret => {
+        Some(secret) if !row.client_secret.is_empty() && secret == row.client_secret => {
             Ok(AuthenticatedClient { client_id, kind: ClientKind::Confidential, signing_alg })
         }
         Some(_) => Err(invalid_client("Invalid client_secret")),
     }
+}
+
+/// Authenticates a client by its assertion (RFC 7523): the signature with the client's secret
+/// or public keys, then the claims, then that the assertion is new.
+async fn authenticate_assertion(
+    state: &ServerState,
+    assertion: Assertion,
+    endpoint: Endpoint,
+) -> Result<AuthenticatedClient, TokenError> {
+    let invalid_client = |description: &str| token_error(StatusCode::UNAUTHORIZED, "invalid_client", description);
+    let client_id = assertion.client_id.clone();
+
+    let (kind, signing_alg) = match cimd::classify_client_id(&client_id, state.cimd_allow_http) {
+        ClientIdKind::MetadataDocument(url) => {
+            if !state.cimd_enabled {
+                return Err(invalid_client(disabled_cimd_message()));
+            }
+            let metadata = load_client_metadata(state, &client_id, &url, None)
+                .await
+                .map_err(|message| invalid_client(&format!("Client metadata document rejected: {}", message)))?;
+            if !metadata.private_key_jwt {
+                return Err(invalid_client(
+                    "The client's metadata document does not set token_endpoint_auth_method \"private_key_jwt\", so it cannot authenticate with a client_assertion",
+                ));
+            }
+            if assertion.uses_secret() {
+                return Err(invalid_client(&format!(
+                    "The client_assertion is signed with {}, which needs a shared secret; a metadata-document client has none, so it must sign with its private key",
+                    assertion.alg
+                )));
+            }
+            let keys = ClientKeys { jwks: metadata.jwks.as_ref(), jwks_uri: metadata.jwks_uri.as_deref(), allow_http: state.cimd_allow_http };
+            verify_with_client_keys(state, &assertion, keys).await.map_err(|message| invalid_client(&message))?;
+            (ClientKind::MetadataDocument, metadata.id_token_signed_response_alg)
+        }
+        ClientIdKind::Ineligible(_) | ClientIdKind::NotAUrl => {
+            let row = lookup_registered_client(state, &client_id)?.ok_or_else(|| {
+                invalid_client(&format!("Unknown client: the client_assertion's sub \"{}\" is not a client of this server", client_id))
+            })?;
+            if assertion.uses_secret() {
+                if row.client_secret.is_empty() {
+                    return Err(invalid_client(&format!(
+                        "The client_assertion is signed with {}, which needs the client's secret, but this client has none",
+                        assertion.alg
+                    )));
+                }
+                client_assertion::verify_with_secret(&assertion, &row.client_secret).map_err(|message| invalid_client(&message))?;
+            } else {
+                let jwks = match row.jwks.as_str() {
+                    "" => None,
+                    text => Some(serde_json::from_str::<serde_json::Value>(text).map_err(|_| server_error())?),
+                };
+                let jwks_uri = Some(row.jwks_uri.as_str()).filter(|uri| !uri.is_empty());
+                if jwks.is_none() && jwks_uri.is_none() {
+                    return Err(invalid_client(&format!(
+                        "The client_assertion is signed with {}, but this client has no public keys registered (no JWKS and no JWKS URL)",
+                        assertion.alg
+                    )));
+                }
+                let keys = ClientKeys { jwks: jwks.as_ref(), jwks_uri, allow_http: true };
+                verify_with_client_keys(state, &assertion, keys).await.map_err(|message| invalid_client(&message))?;
+            }
+            let signing_alg = (!row.id_token_signed_response_alg.is_empty()).then(|| row.id_token_signed_response_alg.clone());
+            (ClientKind::Confidential, signing_alg)
+        }
+    };
+
+    let now = Utc::now().timestamp();
+    let endpoint_url = endpoint.url(state);
+    client_assertion::check_claims(&assertion, &[&state.issuer_url, &endpoint_url], now)
+        .and_then(|()| state.assertion_jtis.record(&assertion, now))
+        .map_err(|message| invalid_client(&message))?;
+    Ok(AuthenticatedClient { client_id, kind, signing_alg })
+}
+
+/// Where a client's public keys are: given inline, or at a URL the server fetches.
+struct ClientKeys<'a> {
+    jwks: Option<&'a serde_json::Value>,
+    jwks_uri: Option<&'a str>,
+    /// Whether `jwks_uri` may be http on a loopback host
+    allow_http: bool,
+}
+
+async fn verify_with_client_keys(state: &ServerState, assertion: &Assertion, keys: ClientKeys<'_>) -> Result<(), String> {
+    if let Some(jwks) = keys.jwks {
+        return client_assertion::verify_with_jwks(assertion, jwks).map(|_| ());
+    }
+    let Some(uri) = keys.jwks_uri else {
+        return Err("The client has no public keys".to_string());
+    };
+    let url = client_assertion::check_jwks_uri(uri, keys.allow_http)?;
+    if let Some(cached) = state.jwks_cache.get(uri) {
+        // A key the cached copy lacks may have been added since, so only then is it fetched again.
+        let rotated = assertion.kid.as_deref().is_some_and(|kid| !client_assertion::has_kid(&cached, kid));
+        if !rotated {
+            request_log::current_inbound().cache_hit(uri, &cached.to_string());
+            return client_assertion::verify_with_jwks(assertion, &cached).map(|_| ());
+        }
+    }
+    let jwks = fetch_client_jwks(state, uri, &url).await?;
+    client_assertion::verify_with_jwks(assertion, &jwks).map(|_| ())
+}
+
+/// Fetches a client's JWKS under the same rules as metadata documents, and caches it.
+async fn fetch_client_jwks(state: &ServerState, uri: &str, url: &reqwest::Url) -> Result<serde_json::Value, String> {
+    let recorder = request_log::current_inbound();
+    let http = match state.cimd_fetch.client(&state.http, url).await {
+        Ok(http) => http,
+        Err(refusal) => {
+            recorder.refused(url.as_str(), &refusal);
+            return Err(refusal);
+        }
+    };
+    let fetched = cimd::fetch_json_object(
+        &net::Client::new(http, recorder),
+        url,
+        client_assertion::MAX_JWKS_BYTES,
+        "JWKS",
+        Some(request_log::Purpose::Jwks),
+    )
+    .await?;
+    client_assertion::validate_jwks(&fetched.doc).map_err(|e| format!("The JWKS at {}: {}", uri, e))?;
+    state.jwks_cache.put(uri, fetched.doc.clone(), fetched.ttl);
+    Ok(fetched.doc)
 }
 
 fn server_error() -> TokenError {
@@ -2000,7 +2187,7 @@ pub(crate) mod tests {
         assert_eq!(json["introspection_endpoint"], "http://localhost:9500/introspect");
         assert_eq!(
             json["introspection_endpoint_auth_methods_supported"],
-            serde_json::json!(["client_secret_basic", "client_secret_post", "none"])
+            serde_json::json!(["client_secret_post", "client_secret_basic", "client_secret_jwt", "private_key_jwt", "none"])
         );
     }
 
@@ -2365,6 +2552,8 @@ pub(crate) mod tests {
             token_endpoint_auth_method: "none".to_string(),
             scope: Some("openid".to_string()),
             id_token_signed_response_alg: Some("ML-DSA-65".to_string()),
+            jwks: None,
+            jwks_uri: None,
         };
         let issued = auth_server::RegisteredClient { client_id: "abc".to_string(), client_secret: None, issued_at: 42 };
         let body = registration_response(&registration, &issued);
@@ -2389,6 +2578,8 @@ pub(crate) mod tests {
             token_endpoint_auth_method: "client_secret_basic".to_string(),
             scope: None,
             id_token_signed_response_alg: None,
+            jwks: None,
+            jwks_uri: None,
         };
         let issued = auth_server::RegisteredClient { client_id: "abc".to_string(), client_secret: Some("s".to_string()), issued_at: 1 };
         let body = registration_response(&registration, &issued);
@@ -2503,6 +2694,8 @@ pub(crate) mod tests {
                 mcp_enabled: false,
                 introspection_enabled: true,
                 cimd_cache: DocumentCache::default(),
+                jwks_cache: DocumentCache::default(),
+                assertion_jtis: ReplayCache::default(),
                 http: cimd::http_client(),
                 cimd_fetch: cimd::FetchPolicy::default(),
                 app_handle: None,
@@ -2716,7 +2909,7 @@ pub(crate) mod tests {
             ("empty redirects", |d| d["redirect_uris"] = serde_json::json!([]), "redirect_uris is empty"),
             ("missing redirects", |d| { d.as_object_mut().unwrap().remove("redirect_uris"); }, "no redirect_uris"),
             ("client_secret_basic", |d| d["token_endpoint_auth_method"] = serde_json::json!("client_secret_basic"), "shared secret"),
-            ("private_key_jwt", |d| d["token_endpoint_auth_method"] = serde_json::json!("private_key_jwt"), "not supported by this server"),
+            ("private_key_jwt without keys", |d| d["token_endpoint_auth_method"] = serde_json::json!("private_key_jwt"), "must have jwks or jwks_uri"),
             ("client_secret field", |d| d["client_secret"] = serde_json::json!("shh"), "must not carry shared secrets"),
         ];
         let ts = start(|_| {}).await;
@@ -3314,22 +3507,22 @@ pub(crate) mod tests {
 
         let body = body_params(&[("client_id", "manual"), ("client_secret", "s3cret")]);
         assert_eq!(
-            authenticate_client(&state, &HeaderMap::new(), &body).await.unwrap(),
+            authenticate_client(&state, &HeaderMap::new(), &body, Endpoint::Token).await.unwrap(),
             AuthenticatedClient { client_id: "manual".to_string(), kind: ClientKind::Confidential, signing_alg: None }
         );
 
         let encoded = base64::engine::general_purpose::STANDARD.encode("manual:s3cret");
         let basic = headers_with_authorization(&format!("Basic {}", encoded));
-        assert_eq!(authenticate_client(&state, &basic, &[]).await.unwrap().kind, ClientKind::Confidential);
+        assert_eq!(authenticate_client(&state, &basic, &[], Endpoint::Token).await.unwrap().kind, ClientKind::Confidential);
 
         let public = body_params(&[("client_id", "open")]);
         assert_eq!(
-            authenticate_client(&state, &HeaderMap::new(), &public).await.unwrap(),
+            authenticate_client(&state, &HeaderMap::new(), &public, Endpoint::Token).await.unwrap(),
             AuthenticatedClient { client_id: "open".to_string(), kind: ClientKind::Public, signing_alg: None }
         );
         // A public client that also sends a secret is still identified by its ID alone.
         let with_secret = body_params(&[("client_id", "open"), ("client_secret", "ignored")]);
-        assert_eq!(authenticate_client(&state, &HeaderMap::new(), &with_secret).await.unwrap().kind, ClientKind::Public);
+        assert_eq!(authenticate_client(&state, &HeaderMap::new(), &with_secret, Endpoint::Token).await.unwrap().kind, ClientKind::Public);
     }
 
     #[tokio::test]
@@ -3345,13 +3538,13 @@ pub(crate) mod tests {
             body_params(&[]),
         ];
         for params in cases {
-            let (status, Json(error)) = authenticate_client(&state, &HeaderMap::new(), &params).await.unwrap_err();
+            let (status, Json(error)) = authenticate_client(&state, &HeaderMap::new(), &params, Endpoint::Token).await.unwrap_err();
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{params:?}");
             assert_eq!(error.error, "invalid_client");
         }
         let description = |params: Vec<(String, String)>| {
             let state = &state;
-            async move { authenticate_client(state, &HeaderMap::new(), &params).await.unwrap_err().1.0.error_description }
+            async move { authenticate_client(state, &HeaderMap::new(), &params, Endpoint::Token).await.unwrap_err().1.0.error_description }
         };
         assert_eq!(description(vec![]).await, "Client credentials not provided");
         assert_eq!(description(body_params(&[("client_id", "ghost")])).await, "Unknown client_id");
@@ -3373,7 +3566,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let params = body_params(&[("client_id", "theirs"), ("client_secret", "s")]);
-        assert!(authenticate_client(&state, &HeaderMap::new(), &params).await.is_err());
+        assert!(authenticate_client(&state, &HeaderMap::new(), &params, Endpoint::Token).await.is_err());
     }
 
     fn mcp_token(ts: &TestServer, aud: &str, username: Option<&str>) -> String {
@@ -4522,5 +4715,247 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::OK, "{info}");
         assert_eq!(info, serde_json::json!({ "sub": "alice", "preferred_username": "alice", "user_data": "example data for user alice" }));
     }
-}
 
+    mod client_assertions {
+        use super::*;
+        use crate::client_assertion::ASSERTION_TYPE;
+        use crate::jws::{test_keys, Algorithm};
+        use jsonwebtoken::EncodingKey;
+        use serde_json::{json, Value};
+        use std::sync::atomic::Ordering;
+
+        fn claims(client_id: &str, aud: &str, jti: &str) -> Value {
+            let now = Utc::now().timestamp();
+            json!({ "iss": client_id, "sub": client_id, "aud": aud, "iat": now, "exp": now + 60, "jti": jti })
+        }
+
+        fn signed(algorithm: Algorithm, claims: &Value) -> String {
+            test_keys::both().sign(algorithm, "JWT", claims).unwrap()
+        }
+
+        fn hs256(claims: &Value, secret: &str) -> String {
+            let input = format!("{}.{}", jws::b64(br#"{"alg":"HS256","typ":"JWT"}"#), jws::b64(claims.to_string().as_bytes()));
+            let key = EncodingKey::from_secret(secret.as_bytes());
+            let signature = jsonwebtoken::crypto::sign(input.as_bytes(), &key, jsonwebtoken::Algorithm::HS256).unwrap();
+            format!("{}.{}", input, signature)
+        }
+
+        fn set_keys(state: &ServerState, client_id: &str, jwks: &str, jwks_uri: &str) {
+            state
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE auth_server_clients SET jwks = ?1, jwks_uri = ?2 WHERE client_id = ?3",
+                    rusqlite::params![jwks, jwks_uri, client_id],
+                )
+                .unwrap();
+        }
+
+        fn key_client(ts: &TestServer, client_id: &str) {
+            insert_client(&ts.state, client_id, "", "private_key_jwt");
+            set_keys(&ts.state, client_id, &test_keys::both().jwks(0).to_string(), "");
+        }
+
+        fn description(body: &Value) -> &str {
+            body["error_description"].as_str().unwrap_or_default()
+        }
+
+        impl TestServer {
+            fn token_url(&self) -> String {
+                format!("{}/token", self.base)
+            }
+
+            async fn with_assertion(&self, assertion: &str, extra: &[(&str, &str)]) -> (StatusCode, Value) {
+                let mut form = vec![
+                    ("grant_type", "client_credentials"),
+                    ("client_assertion_type", ASSERTION_TYPE),
+                    ("client_assertion", assertion),
+                ];
+                form.extend_from_slice(extra);
+                self.token(&form).await
+            }
+        }
+
+        #[tokio::test]
+        async fn private_key_jwt_works_with_rsa_and_ml_dsa_keys() {
+            let ts = start(|_| {}).await;
+            key_client(&ts, "keyed");
+            for (algorithm, jti) in [(Algorithm::Rs256, "a"), (Algorithm::MlDsa65, "b")] {
+                let assertion = signed(algorithm, &claims("keyed", &ts.token_url(), jti));
+                let (status, body) = ts.with_assertion(&assertion, &[]).await;
+                assert_eq!(status, StatusCode::OK, "{}: {body}", algorithm.name());
+                let token = body["access_token"].as_str().unwrap();
+                let claims = verify_access_token(&ts.state.keys, token, Utc::now().timestamp()).unwrap();
+                assert_eq!(claims.client_id, "keyed");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_assertion_is_accepted_once() {
+            let ts = start(|_| {}).await;
+            key_client(&ts, "keyed");
+            let assertion = signed(Algorithm::Rs256, &claims("keyed", &ts.token_url(), "once"));
+            assert_eq!(ts.with_assertion(&assertion, &[]).await.0, StatusCode::OK);
+            let (status, body) = ts.with_assertion(&assertion, &[]).await;
+            assert_eq!((status, body["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("invalid_client")));
+            assert!(description(&body).contains("already used"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn the_issuer_is_an_audience_too_and_others_are_named_when_refused() {
+            let ts = start(|_| {}).await;
+            key_client(&ts, "keyed");
+            let to_issuer = signed(Algorithm::MlDsa65, &claims("keyed", &ts.base, "i"));
+            assert_eq!(ts.with_assertion(&to_issuer, &[]).await.0, StatusCode::OK);
+
+            let elsewhere = signed(Algorithm::MlDsa65, &claims("keyed", "https://other.example/token", "e"));
+            let (status, body) = ts.with_assertion(&elsewhere, &[]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(description(&body).contains(&ts.token_url()) && description(&body).contains("other.example"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn client_secret_jwt_uses_the_clients_secret() {
+            let ts = start(|_| {}).await;
+            insert_client(&ts.state, "shared", "the-secret", "client_secret_basic");
+            let good = hs256(&claims("shared", &ts.token_url(), "1"), "the-secret");
+            let (status, body) = ts.with_assertion(&good, &[("client_id", "shared")]).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+
+            let bad = hs256(&claims("shared", &ts.token_url(), "2"), "guess");
+            let (status, body) = ts.with_assertion(&bad, &[]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(description(&body).contains("does not match the client's secret"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn failures_say_what_is_wrong() {
+            let ts = start(|_| {}).await;
+            insert_client(&ts.state, "plain", "s", "client_secret_basic");
+            key_client(&ts, "keyed");
+            let rs = |client: &str, jti: &str| signed(Algorithm::Rs256, &claims(client, &ts.token_url(), jti));
+
+            let (status, body) = ts.with_assertion(&rs("plain", "1"), &[]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(description(&body).contains("no public keys registered"), "{body}");
+
+            let (status, body) = ts.with_assertion(&rs("nobody", "2"), &[]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(description(&body).contains("not a client of this server"), "{body}");
+
+            let (status, body) = ts.with_assertion(&rs("keyed", "3"), &[("client_id", "keyed"), ("client_secret", "x")]).await;
+            assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")), "{body}");
+
+            let (status, body) = ts.token(&[("grant_type", "client_credentials"), ("client_id", "keyed")]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(description(&body).contains("private_key_jwt, but the request has no client_assertion"), "{body}");
+
+            let (status, body) = ts.token(&[("grant_type", "client_credentials"), ("client_assertion", &rs("keyed", "4"))]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(description(&body).contains("no client_assertion_type"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn keys_are_fetched_from_the_jwks_url_and_cached() {
+            let jwks = test_keys::both().jwks(0).to_string().into_bytes();
+            let (mock, hits) = start_mock(vec![MockRoute { path: "/jwks.json", status: StatusCode::OK, headers: vec![], body: jwks }]).await;
+            let ts = start(|_| {}).await;
+            insert_client(&ts.state, "remote", "", "private_key_jwt");
+            set_keys(&ts.state, "remote", "", &format!("{}/jwks.json", mock));
+
+            for jti in ["1", "2"] {
+                let assertion = signed(Algorithm::MlDsa65, &claims("remote", &ts.token_url(), jti));
+                let (status, body) = ts.with_assertion(&assertion, &[]).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "the second assertion uses the cached JWKS");
+        }
+
+        #[tokio::test]
+        async fn an_unusable_jwks_url_is_reported() {
+            let empty = br#"{"keys":[]}"#.to_vec();
+            let (mock, _) = start_mock(vec![MockRoute { path: "/empty.json", status: StatusCode::OK, headers: vec![], body: empty }]).await;
+            let ts = start(|_| {}).await;
+            insert_client(&ts.state, "remote", "", "private_key_jwt");
+            set_keys(&ts.state, "remote", "", &format!("{}/empty.json", mock));
+            let assertion = signed(Algorithm::Rs256, &claims("remote", &ts.token_url(), "1"));
+            let (status, body) = ts.with_assertion(&assertion, &[]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(description(&body).contains("has no keys"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn dynamic_clients_register_keys_and_get_no_secret() {
+            let ts = start(|_| {}).await;
+            let response = ts
+                .http
+                .post(format!("{}/register", ts.base))
+                .json(&json!({
+                    "grant_types": ["client_credentials"],
+                    "token_endpoint_auth_method": "private_key_jwt",
+                    "jwks": test_keys::both().jwks(0)
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let registered: Value = response.json().await.unwrap();
+            assert!(registered.get("client_secret").is_none(), "{registered}");
+            assert_eq!(registered["token_endpoint_auth_method"], "private_key_jwt");
+            assert!(registered["jwks"]["keys"].is_array());
+
+            let client_id = registered["client_id"].as_str().unwrap();
+            let assertion = signed(Algorithm::MlDsa65, &claims(client_id, &ts.token_url(), "1"));
+            let (status, body) = ts.with_assertion(&assertion, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        #[tokio::test]
+        async fn metadata_document_clients_sign_with_the_documents_keys() {
+            let (client_id, _) = serve_doc("/client.json", |doc| {
+                doc["token_endpoint_auth_method"] = json!("private_key_jwt");
+                doc["jwks"] = test_keys::both().jwks(0);
+            })
+            .await;
+            let ts = start(|_| {}).await;
+            let introspect_url = format!("{}/introspect", ts.base);
+
+            let assertion = signed(Algorithm::Rs256, &claims(&client_id, &introspect_url, "1"));
+            let form = [("token", "abc"), ("client_assertion_type", ASSERTION_TYPE), ("client_assertion", assertion.as_str())];
+            let (status, _, body) = ts.introspect(&form, None).await;
+            assert_eq!((status, body), (StatusCode::OK, json!({ "active": false })));
+
+            let (status, _, body) = ts.introspect(&[("token", "abc"), ("client_id", &client_id)], None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(description(&body).contains("must carry a client_assertion"), "{body}");
+
+            let shared = hs256(&claims(&client_id, &introspect_url, "2"), "anything");
+            let form = [("token", "abc"), ("client_assertion_type", ASSERTION_TYPE), ("client_assertion", shared.as_str())];
+            let (status, _, body) = ts.introspect(&form, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(description(&body).contains("needs a shared secret"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn metadata_advertises_the_assertion_methods_and_algorithms() {
+            let ts = start(|_| {}).await;
+            let url = format!("{}/.well-known/oauth-authorization-server", ts.base);
+            let metadata: Value = ts.http.get(url).send().await.unwrap().json().await.unwrap();
+            for field in ["token_endpoint_auth_methods_supported", "introspection_endpoint_auth_methods_supported"] {
+                let methods = metadata[field].as_array().unwrap();
+                assert!(methods.contains(&json!("private_key_jwt")) && methods.contains(&json!("client_secret_jwt")), "{field}");
+            }
+            for field in ["token_endpoint_auth_signing_alg_values_supported", "introspection_endpoint_auth_signing_alg_values_supported"] {
+                let algs = metadata[field].as_array().unwrap();
+                assert!(algs.contains(&json!("RS256")) && algs.contains(&json!("ML-DSA-65")) && algs.contains(&json!("HS256")), "{field}");
+            }
+        }
+
+        #[test]
+        fn assertions_are_redacted_by_name() {
+            assert!(crate::redact::is_secret_name("client_assertion"));
+            assert!(!crate::redact::is_secret_name("client_assertion_type"));
+        }
+    }
+}

@@ -86,6 +86,7 @@ pub fn stored(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     read("SELECT extra_params FROM oauth_client_configs", &in_extra_params)?;
     read("SELECT issuer_url, authorization_url, token_url, resource_url, mcp_url, client_id FROM oauth_client_configs", &in_url)?;
     read("SELECT auth_server_url, token_url, redirect_url_override, public_url FROM server_configs", &in_url)?;
+    read("SELECT jwks_uri FROM auth_server_clients", &in_url)?;
     read("SELECT redirect_uris FROM auth_server_clients", &|json| {
         serde_json::from_str::<Vec<String>>(json).unwrap_or_default().iter().flat_map(|uri| in_url(uri)).collect()
     })?;
@@ -158,5 +159,17 @@ mod tests {
         let many: Vec<String> = (0..MAX_REMEMBERED + 50).map(|i| format!("s{i}")).collect();
         assert!(memory.add(many.clone()).len() >= many.len(), "current secrets are never dropped");
         assert_eq!(memory.add(Vec::new()).len(), MAX_REMEMBERED);
+    }
+
+    #[test]
+    fn a_server_clients_jwks_url_can_carry_secrets() {
+        let conn = crate::db::open_test_connection();
+        conn.execute_batch(
+            "INSERT INTO server_configs (config_name, auth_server_url, token_url) VALUES ('s', 'http://localhost:1', 'http://localhost:1/token');
+             INSERT INTO auth_server_clients (client_id, client_secret, auth_server_id, jwks_uri)
+             VALUES ('c', '', 1, 'https://keys.example/jwks?access=KEY-IN-URL');",
+        )
+        .unwrap();
+        assert!(stored(&conn).unwrap().contains(&"KEY-IN-URL".to_string()));
     }
 }

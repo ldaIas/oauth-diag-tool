@@ -11,6 +11,8 @@ export const commands = {
 	addClientToServer: (authServerId: number) => typedError<null, string>(__TAURI_INVOKE("add_client_to_server", { authServerId })),
 	deleteClient: (id: number) => typedError<null, string>(__TAURI_INVOKE("delete_client", { id })),
 	setServerClientSigningAlg: (id: number, alg: string) => typedError<null, string>(__TAURI_INVOKE("set_server_client_signing_alg", { id, alg })),
+	/**  Sets the public keys a server's client signs its assertions with: a JWKS, or a JWKS URL. */
+	setServerClientKeys: (id: number, jwks: string, jwksUri: string) => typedError<null, string>(__TAURI_INVOKE("set_server_client_keys", { id, jwks, jwksUri })),
 	rotateServerKeys: (id: number) => typedError<null, string>(__TAURI_INVOKE("rotate_server_keys", { id })),
 	getClientConfigs: () => typedError<ClientConfig[], string>(__TAURI_INVOKE("get_client_configs")),
 	createClientConfig: (config: ClientConfigInput) => typedError<null, string>(__TAURI_INVOKE("create_client_config", { config })),
@@ -405,7 +407,7 @@ export type LogHeader = {
 export type OAuthClient = {
 	id: number,
 	clientId: string,
-	/**  Empty for public clients (`token_endpoint_auth_method` "none"). */
+	/**  Empty for public clients (`token_endpoint_auth_method` "none") and `private_key_jwt` clients. */
 	clientSecret: string,
 	authServerId: number,
 	clientName: string,
@@ -415,6 +417,10 @@ export type OAuthClient = {
 	registration: Registration,
 	/**  The algorithm a dynamic client registered for its tokens; empty for the server's default. */
 	idTokenSignedResponseAlg: string,
+	/**  The client's public keys for `private_key_jwt`, as compact JSON; empty for none. */
+	jwks: string,
+	/**  Where the server fetches the client's public keys; empty for none. */
+	jwksUri: string,
 };
 
 export type ProbeReport = {
@@ -483,7 +489,7 @@ export type PublishedKey_Serialize = {
 
 /**  What a request is for, where its URL does not say. */
 export type Purpose = "challenge" | "resourceMetadata" | "serverMetadata" | 
-/**  A JWK Set fetched to verify a token */
+/**  A JWK Set fetched to verify a token or a client assertion */
 "jwks" | "mcpInitialize" | "mcpInitialized" | "mcpToolsList";
 
 /**  How a client came to exist on a server. */
